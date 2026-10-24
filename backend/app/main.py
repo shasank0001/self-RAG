@@ -8,13 +8,15 @@ from app.api.middleware.request_context import RequestContextMiddleware
 from app.api.dependencies.security import BodySizeLimitMiddleware
 from app.api.v1.routes.auth import router as auth_router
 from app.api.v1.routes.bins import router as bins_router
-from app.api.v1.routes.chat import router as chat_router
+from app.api.v1.routes.documents import router as documents_router
+from app.api.v1.routes.chat import router as chat_router, shutdown_chat_streams
 from app.api.v1.routes.health import router as health_router
 from app.api.v1.routes.ingestion import router as ingestion_router
 from app.api.v1.routes.messages import router as messages_router
 from app.api.v1.routes.observability import router as observability_router
 from app.api.v1.routes.sessions import router as sessions_router
 from app.api.v1.routes.webhooks import router as webhooks_router
+from app.api.v1.routes.workspaces import router as workspaces_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_error_handlers
 from app.core.logging import setup_logging
@@ -30,6 +32,7 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        await shutdown_chat_streams()
         await shutdown_ingestion_worker()
 
 
@@ -68,6 +71,8 @@ def create_app() -> FastAPI:
     api_v1.include_router(health_router)
     api_v1.include_router(auth_router)
     api_v1.include_router(bins_router)
+    api_v1.include_router(documents_router)
+    api_v1.include_router(workspaces_router)
     api_v1.include_router(ingestion_router)
     api_v1.include_router(sessions_router)
     api_v1.include_router(messages_router)

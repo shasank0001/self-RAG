@@ -580,6 +580,8 @@ async def test_relevance_threshold_routes_to_rewrite_and_caps() -> None:
                 '{"relevant":false,"score":0.1}',
                 '{"relevant":false,"score":0.2}',
                 '{"relevant":false,"score":0.1}',
+                '{"relevant":false,"score":0.2}',
+                '{"relevant":false,"score":0.1}',
             ],
             "query_rewriter": [
                 '{"rewritten_query":"r1"}',
@@ -596,7 +598,7 @@ async def test_relevance_threshold_routes_to_rewrite_and_caps() -> None:
 
     assert result.state.rewrite_attempts == 3
     assert result.state.final_answer == "fallback answer"
-    assert result.state.edge_transitions.count("relevance_grader:rewrite") == 3
+    assert result.state.edge_transitions.count("relevance_grader:rewrite") == 4
 
 
 @pytest.mark.asyncio
@@ -650,6 +652,7 @@ async def test_empty_retrieval_caps_and_falls_back_to_parametric_answer() -> Non
     result = await run_self_rag_graph(runtime=runtime, user_query="question", selected_bins=[selected_bin])
 
     assert vector_index.calls == [
+        selected_bin.vector_namespace,
         selected_bin.vector_namespace,
         selected_bin.vector_namespace,
         selected_bin.vector_namespace,

@@ -1,5 +1,10 @@
-import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo } from "react";
+import {
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useCallback, useMemo, useRef } from "react";
 
 import { apiFetch, apiUpload } from "@/lib/api/client";
 import { useSSE } from "@/hooks/useSSE";
@@ -29,23 +34,34 @@ type UpdateSessionBinsArgs = {
 };
 
 const RETRY_MAX = Number(import.meta.env.CHAT_STREAM_RETRY_MAX_ATTEMPTS ?? "5");
-const RETRY_BASE_MS = Number(import.meta.env.CHAT_STREAM_RETRY_BASE_MS ?? "500");
+const RETRY_BASE_MS = Number(
+  import.meta.env.CHAT_STREAM_RETRY_BASE_MS ?? "500",
+);
 const mockMode = import.meta.env.VITE_MOCK_API === "true";
 
-const mockBins = [
+const mockBins: BinRecord[] = [
   {
+    user_id: "00000000-0000-0000-0000-000000000001",
+    can_edit: true,
+    can_manage: true,
     id: "11111111-1111-1111-1111-111111111111",
     title: "Policy Bin",
     description: "HR and compliance documents",
     vector_namespace: "ns-policy",
   },
   {
+    user_id: "00000000-0000-0000-0000-000000000001",
+    can_edit: true,
+    can_manage: true,
     id: "22222222-2222-2222-2222-222222222222",
     title: "Engineering Bin",
     description: "Architecture notes and runbooks",
     vector_namespace: "ns-engineering",
   },
   {
+    user_id: "00000000-0000-0000-0000-000000000001",
+    can_edit: true,
+    can_manage: true,
     id: "33333333-3333-3333-3333-333333333333",
     title: "Product Bin",
     description: "Roadmap, PRDs, and release notes",
@@ -92,13 +108,15 @@ const mockMessagesBySession: Record<string, MessageRecord[]> = {
       session_id: mockSessionA,
       user_id: "00000000-0000-0000-0000-000000000001",
       role: "assistant",
-      content: "The policy requires annual review, notice delivery within 30 days, and explicit renewal confirmation.",
+      content:
+        "The policy requires annual review, notice delivery within 30 days, and explicit renewal confirmation.",
       bin_ids_used: [mockBins[0].id],
       retrieval_mode: "grounded",
       citations: [
         {
           item_name: "policy_v3.pdf",
-          chunk_excerpt: "Section 3 states annual review and 30-day notice requirements.",
+          chunk_excerpt:
+            "Section 3 states annual review and 30-day notice requirements.",
           bin_title: "Policy Bin",
           chunk_id: "policy_chunk_1",
           score: 0.94,
@@ -126,7 +144,8 @@ const mockMessagesBySession: Record<string, MessageRecord[]> = {
       session_id: mockSessionB,
       user_id: "00000000-0000-0000-0000-000000000001",
       role: "assistant",
-      content: "Launch update: rollout is on schedule, QA completed, and onboarding docs are ready.",
+      content:
+        "Launch update: rollout is on schedule, QA completed, and onboarding docs are ready.",
       bin_ids_used: [],
       retrieval_mode: "parametric",
       citations: [],
@@ -136,9 +155,16 @@ const mockMessagesBySession: Record<string, MessageRecord[]> = {
   ],
 };
 
-function toSessionListItem(session: SessionRecord, messages: MessageRecord[]): SessionListItem {
-  const sessionMessages = messages.filter((item) => item.session_id === session.id);
-  const last = sessionMessages.length ? sessionMessages[sessionMessages.length - 1] : undefined;
+function toSessionListItem(
+  session: SessionRecord,
+  messages: MessageRecord[],
+): SessionListItem {
+  const sessionMessages = messages.filter(
+    (item) => item.session_id === session.id,
+  );
+  const last = sessionMessages.length
+    ? sessionMessages[sessionMessages.length - 1]
+    : undefined;
   return {
     id: session.id,
     title: session.title,
@@ -150,7 +176,10 @@ function normalizeCitations(value: MessageRecord["citations"]): Citation[] {
   if (!Array.isArray(value)) {
     return [];
   }
-  return value.filter((item): item is Citation => typeof item === "object" && item !== null && "chunk_id" in item);
+  return value.filter(
+    (item): item is Citation =>
+      typeof item === "object" && item !== null && "chunk_id" in item,
+  );
 }
 
 function normalizeThinkingSteps(value: unknown): ThinkingStep[] {
@@ -167,20 +196,6 @@ function normalizeThinkingSteps(value: unknown): ThinkingStep[] {
       "status" in item &&
       "detail" in item,
   );
-}
-
-function slugifyNamespacePart(value: string): string {
-  const normalized = value
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-
-  return normalized || "bin";
-}
-
-function createVectorNamespace(title: string): string {
-  return `bin-${slugifyNamespacePart(title)}-${Date.now().toString(36)}`;
 }
 
 export function useSessions() {
@@ -202,7 +217,10 @@ export function useSession(sessionId: string | undefined) {
     return useQuery({
       queryKey: ["session", sessionId],
       enabled: Boolean(sessionId),
-      queryFn: async () => mockSessions.find((session) => session.id === sessionId) as SessionRecord,
+      queryFn: async () =>
+        mockSessions.find(
+          (session) => session.id === sessionId,
+        ) as SessionRecord,
     });
   }
 
@@ -218,18 +236,24 @@ export function useSessionMessages(sessionId: string | undefined) {
     return useQuery({
       queryKey: ["messages", sessionId],
       enabled: Boolean(sessionId),
-      queryFn: async () => (sessionId ? (mockMessagesBySession[sessionId] ?? []) : []),
+      queryFn: async () =>
+        sessionId ? (mockMessagesBySession[sessionId] ?? []) : [],
     });
   }
 
   return useQuery({
     queryKey: ["messages", sessionId],
     enabled: Boolean(sessionId),
-    queryFn: () => apiFetch<MessageRecord[]>(`/api/v1/sessions/${sessionId}/messages`),
+    queryFn: () =>
+      apiFetch<MessageRecord[]>(`/api/v1/sessions/${sessionId}/messages`),
   });
 }
 
-export function useBins() {
+export function useBins(options?: {
+  search: string;
+  visibility: string;
+  offset: number;
+}) {
   if (mockMode) {
     return useQuery({
       queryKey: ["bins"],
@@ -237,9 +261,16 @@ export function useBins() {
     });
   }
 
+  const params = new URLSearchParams({
+    limit: options ? "50" : "500",
+    offset: String(options?.offset ?? 0),
+  });
+  if (options?.search) params.set("q", options.search);
+  if (options?.visibility && options.visibility !== "all")
+    params.set("visibility", options.visibility);
   return useQuery({
-    queryKey: ["bins"],
-    queryFn: () => apiFetch<BinRecord[]>("/api/v1/bins"),
+    queryKey: options ? ["bins", options] : ["bins"],
+    queryFn: () => apiFetch<BinRecord[]>(`/api/v1/bins?${params}`),
   });
 }
 
@@ -247,13 +278,17 @@ export function useCreateBin() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: (payload: { title: string; description?: string | null }) =>
+    mutationFn: (payload: {
+      title: string;
+      description?: string | null;
+      visibility?: "private" | "workspace" | "restricted";
+    }) =>
       apiFetch<BinRecord>("/api/v1/bins", {
         method: "POST",
         body: {
           title: payload.title,
           description: payload.description || null,
-          vector_namespace: createVectorNamespace(payload.title),
+          visibility: payload.visibility ?? "private",
         },
       }),
     onSuccess: async () => {
@@ -263,12 +298,18 @@ export function useCreateBin() {
 }
 
 export function useUploadBinFile() {
+  const client = useQueryClient();
   return useMutation({
     mutationFn: async ({ binId, file }: { binId: string; file: File }) => {
       const formData = new FormData();
       formData.append("file", file);
-      return apiUpload<IngestionAcceptedResponse>(`/api/v1/bins/${binId}/items/upload`, formData);
+      return apiUpload<IngestionAcceptedResponse>(
+        `/api/v1/bins/${binId}/items/upload`,
+        formData,
+      );
     },
+    onSuccess: (result) =>
+      client.invalidateQueries({ queryKey: ["documents", result.bin_id] }),
   });
 }
 
@@ -277,7 +318,11 @@ export function useCreateSession() {
 
   if (mockMode) {
     return useMutation({
-      mutationFn: async (payload: { title: string; initial_bin_ids: string[]; last_active_bin_ids: string[] }) => ({
+      mutationFn: async (payload: {
+        title: string;
+        initial_bin_ids: string[];
+        last_active_bin_ids: string[];
+      }) => ({
         id: `mock-${Date.now()}`,
         user_id: "00000000-0000-0000-0000-000000000001",
         title: payload.title,
@@ -291,7 +336,11 @@ export function useCreateSession() {
   }
 
   return useMutation({
-    mutationFn: (payload: { title: string; initial_bin_ids: string[]; last_active_bin_ids: string[] }) =>
+    mutationFn: (payload: {
+      title: string;
+      initial_bin_ids: string[];
+      last_active_bin_ids: string[];
+    }) =>
       apiFetch<SessionRecord>("/api/v1/sessions", {
         method: "POST",
         body: payload,
@@ -327,7 +376,9 @@ export function useDeleteSession() {
         useChatStore.getState().setActiveSession(null);
       }
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      await queryClient.invalidateQueries({ queryKey: ["history-sessions-messages"] });
+      await queryClient.invalidateQueries({
+        queryKey: ["history-sessions-messages"],
+      });
     },
   });
 }
@@ -346,7 +397,9 @@ export function useUpdateSessionBins() {
         } as SessionRecord;
       },
       onSuccess: async (_data, vars) => {
-        await queryClient.invalidateQueries({ queryKey: ["session", vars.sessionId] });
+        await queryClient.invalidateQueries({
+          queryKey: ["session", vars.sessionId],
+        });
       },
     });
   }
@@ -358,7 +411,9 @@ export function useUpdateSessionBins() {
         body: { bin_ids: binIds },
       }),
     onSuccess: async (_data, vars) => {
-      await queryClient.invalidateQueries({ queryKey: ["session", vars.sessionId] });
+      await queryClient.invalidateQueries({
+        queryKey: ["session", vars.sessionId],
+      });
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
     },
   });
@@ -367,6 +422,8 @@ export function useUpdateSessionBins() {
 export function useChatStream() {
   const queryClient = useQueryClient();
   const { connect, cancel } = useSSE();
+  const operationRef = useRef(0);
+  const operationControllerRef = useRef<AbortController | null>(null);
   const setStatus = useChatStore((state) => state.setStatus);
   const upsertThinkingStep = useChatStore((state) => state.upsertThinkingStep);
   const appendDraft = useChatStore((state) => state.appendDraft);
@@ -403,6 +460,12 @@ export function useChatStream() {
 
   const sendMessage = useCallback(
     async ({ sessionId, message, binIds, cursor }: SendMessageArgs) => {
+      operationControllerRef.current?.abort();
+      const controller = new AbortController();
+      operationControllerRef.current = controller;
+      const operation = ++operationRef.current;
+      const isCurrent = () =>
+        operationRef.current === operation && !controller.signal.aborted;
       if (mockMode) {
         const key = ["messages", sessionId];
         queryClient.setQueryData<MessageRecord[]>(key, (prev = []) => [
@@ -443,9 +506,16 @@ export function useChatStream() {
         for (const step of mockThinking) {
           upsertThinkingStep(step, `mock:${Date.now()}`);
         }
-        const chunks = ["Sure, ", "here is ", "a mock ", "streamed ", "answer."];
+        const chunks = [
+          "Sure, ",
+          "here is ",
+          "a mock ",
+          "streamed ",
+          "answer.",
+        ];
         for (const chunk of chunks) {
           await new Promise((resolve) => setTimeout(resolve, 60));
+          if (!isCurrent()) return;
           appendDraft(chunk, `mock:${Date.now()}`);
         }
         const payload: StreamDonePayload = {
@@ -503,7 +573,11 @@ export function useChatStream() {
         });
       }
 
-      const attemptConnect = async (attempt: number, activeCursor: string | null): Promise<void> => {
+      const attemptConnect = async (
+        attempt: number,
+        activeCursor: string | null,
+      ): Promise<void> => {
+        if (!isCurrent()) return;
         let streamError: StreamErrorPayload | null = null;
 
         try {
@@ -516,42 +590,73 @@ export function useChatStream() {
             },
             {
               onThinking: (payload, eventCursor) => {
+                if (!isCurrent()) return;
                 upsertThinkingStep(payload, eventCursor);
               },
               onToken: (payload, eventCursor) => {
+                if (!isCurrent()) return;
                 appendDraft(payload.text, eventCursor);
               },
               onCitations: (payload, eventCursor) => {
+                if (!isCurrent()) return;
                 setCitations(payload.citations, eventCursor);
               },
               onDone: async (payload, eventCursor) => {
+                if (!isCurrent()) return;
                 await applyDone(payload, eventCursor);
+                if (!isCurrent()) return;
                 markDone(payload, eventCursor);
                 await queryClient.invalidateQueries({ queryKey: ["sessions"] });
-                await queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+                await queryClient.invalidateQueries({
+                  queryKey: ["session", sessionId],
+                });
               },
               onHeartbeat: () => {
+                if (!isCurrent()) return;
                 setStatus("streaming");
               },
               onError: (payload) => {
+                if (!isCurrent()) return;
                 streamError = payload;
                 markError(payload);
+                if (payload.code === "access_changed") {
+                  queryClient.setQueryData(["messages", sessionId], []);
+                  void queryClient.invalidateQueries({
+                    queryKey: ["messages", sessionId],
+                  });
+                  void queryClient.invalidateQueries({ queryKey: ["bins"] });
+                  void queryClient.invalidateQueries({
+                    queryKey: ["workspaces"],
+                  });
+                }
               },
               onUnknown: () => {
                 // Non-fatal diagnostics only.
               },
             },
-            { cursor: activeCursor },
+            { cursor: activeCursor, signal: controller.signal },
           );
         } catch (error) {
+          if (
+            !isCurrent() ||
+            (error instanceof DOMException && error.name === "AbortError")
+          )
+            return;
           streamError = toStreamError(error);
           markError(streamError);
         }
 
-        if (!streamError) {
+        if (!isCurrent() || !streamError) {
           return;
         }
-        if (streamError.code === "cursor_invalid") {
+        if (
+          [
+            "cursor_invalid",
+            "access_changed",
+            "not_found",
+            "forbidden",
+          ].includes(streamError.code)
+        ) {
           return;
         }
         if (attempt >= RETRY_MAX) {
@@ -564,13 +669,33 @@ export function useChatStream() {
         }
 
         incrementRetry();
-        await new Promise((resolve) => setTimeout(resolve, RETRY_BASE_MS * (attempt + 1)));
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            clearTimeout(timer);
+            controller.signal.removeEventListener("abort", finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, RETRY_BASE_MS * (attempt + 1));
+          controller.signal.addEventListener("abort", finish, { once: true });
+          if (controller.signal.aborted) finish();
+        });
         await attemptConnect(attempt + 1, resumeCursor);
       };
 
       await attemptConnect(0, cursor ?? null);
     },
-    [appendDraft, applyDone, connect, incrementRetry, markDone, markError, queryClient, setCitations, setStatus, upsertThinkingStep],
+    [
+      appendDraft,
+      applyDone,
+      connect,
+      incrementRetry,
+      markDone,
+      markError,
+      queryClient,
+      setCitations,
+      setStatus,
+      upsertThinkingStep,
+    ],
   );
 
   const retryFromCursor = useCallback(
@@ -590,10 +715,13 @@ export function useChatStream() {
   );
 
   const cancelStream = useCallback(() => {
+    operationRef.current += 1;
+    operationControllerRef.current?.abort();
     cancel();
     useChatStore.setState((state) => ({
       ...state,
       status: "offline",
+      cursor: null,
       draftAssistantText: "",
       citations: [],
       thinkingSteps: [],
@@ -627,13 +755,18 @@ export function useHistoryList() {
   const messageQueries = useQueries({
     queries: sessions.map((session) => ({
       queryKey: ["messages", session.id],
-      queryFn: () => apiFetch<MessageRecord[]>(`/api/v1/sessions/${session.id}/messages`),
+      queryFn: () =>
+        apiFetch<MessageRecord[]>(`/api/v1/sessions/${session.id}/messages`),
       staleTime: 10000,
     })),
   });
 
-  const isLoading = sessionsQuery.isLoading || messageQueries.some((query) => query.isLoading);
-  const error = sessionsQuery.error ?? messageQueries.find((query) => query.error)?.error ?? null;
+  const isLoading =
+    sessionsQuery.isLoading || messageQueries.some((query) => query.isLoading);
+  const error =
+    sessionsQuery.error ??
+    messageQueries.find((query) => query.error)?.error ??
+    null;
 
   const items = useMemo(() => {
     if (!sessions.length) {
@@ -657,7 +790,10 @@ export function useMessageViewModel(messages: MessageRecord[] | undefined) {
     return (messages ?? []).map((message) => ({
       ...message,
       citationsNormalized: normalizeCitations(message.citations),
-      thinkingSteps: normalizeThinkingSteps((message.provider_metadata as { thinking_steps?: unknown } | null)?.thinking_steps),
+      thinkingSteps: normalizeThinkingSteps(
+        (message.provider_metadata as { thinking_steps?: unknown } | null)
+          ?.thinking_steps,
+      ),
     }));
   }, [messages]);
 }

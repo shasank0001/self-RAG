@@ -6,6 +6,10 @@ export type BinRecord = {
   title: string;
   description?: string | null;
   vector_namespace: string;
+  workspace_id?: string | null;
+  visibility?: "private" | "workspace" | "restricted";
+  can_edit?: boolean;
+  can_manage?: boolean;
 };
 
 export type IngestionStatus = "queued" | "running" | "succeeded" | "failed";
@@ -75,6 +79,7 @@ export type MessageRecord = {
   citations: Citation[] | Record<string, unknown>;
   provider_metadata: Record<string, unknown>;
   prompt_versions: Record<string, string>;
+  access_changed?: boolean;
 };
 
 export type StreamDonePayload = {

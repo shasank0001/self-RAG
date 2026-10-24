@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -16,7 +17,7 @@ from app.models.user import User
 from app.observability.metrics import get_metrics_registry, record_usage_rollup
 from app.pipeline.graph import GraphExecutionResult, GraphRuntime, build_graph_runtime, run_self_rag_graph
 from app.pipeline.state import GraphState, NodeOutcome, RetrievalMode, SelectedBin
-from app.services.authorization import list_owned_bins, require_session_owner
+from app.services.authorization import list_owned_bins, require_session_owner, validate_session_bins
 from app.services.usage_rollups import upsert_usage_rollup
 
 logger = logging.getLogger(__name__)
@@ -64,8 +65,9 @@ async def _resolve_active_bins(
     *,
     current_user: User,
     requested_bin_ids: list[UUID],
+    workspace_id: UUID | None = None,
 ) -> list[SelectedBin]:
-    bins = await list_owned_bins(session, owner_user_id=current_user.id, bin_ids=requested_bin_ids)
+    bins = await validate_session_bins(session, user_id=current_user.id, bin_ids=requested_bin_ids, workspace_id=workspace_id)
     return [_to_selected_bin(item) for item in bins]
 
 
@@ -176,6 +178,7 @@ async def prepare_chat_turn(
         session,
         current_user=current_user,
         requested_bin_ids=selected_bin_ids,
+        workspace_id=getattr(chat_session, "workspace_id", None),
     )
 
     session.add(
@@ -211,8 +214,13 @@ async def persist_chat_turn_result(
     assistant_message_id: UUID | None = None,
     thinking_steps: list[dict[str, Any]] | None = None,
     stream_events: list[dict[str, Any]] | None = None,
+    assistant_record: ChatMessage | None = None,
 ) -> ChatTurnResult:
     _raise_for_graph_failure(graph_state)
+    if getattr(prepared_turn.chat_session, "workspace_id", None) is not None:
+        await require_session_owner(session, session_id=session_id, owner_user_id=current_user.id)
+        await validate_session_bins(session, user_id=current_user.id, bin_ids=prepared_turn.selected_bin_ids,
+            workspace_id=prepared_turn.chat_session.workspace_id)
 
     retrieval_mode = graph_state.retrieval_mode or RetrievalMode.PARAMETRIC
     provider_metadata = _provider_metadata(graph_state, thinking_steps=thinking_steps)
@@ -222,6 +230,7 @@ async def persist_chat_turn_result(
             "assistant_message_id": str(resolved_id),
             "cursor_max": stream_events[-1]["id"],
             "events": [dict(item) for item in stream_events],
+            "status": "completed",
         }
 
     assistant_kwargs: dict[str, Any] = {
@@ -229,7 +238,7 @@ async def persist_chat_turn_result(
         "user_id": current_user.id,
         "role": MessageRole.ASSISTANT,
         "content": graph_state.final_answer or "",
-        "bin_ids_used": graph_state.bin_ids_used,
+        "bin_ids_used": prepared_turn.selected_bin_ids,
         "retrieval_mode": retrieval_mode,
         "citations": [item.model_dump(mode="json") for item in graph_state.citations],
         "provider_metadata": provider_metadata,
@@ -238,8 +247,12 @@ async def persist_chat_turn_result(
     if assistant_message_id is not None:
         assistant_kwargs["id"] = assistant_message_id
 
-    assistant_record = ChatMessage(**assistant_kwargs)
-    session.add(assistant_record)
+    if assistant_record is None:
+        assistant_record = ChatMessage(created_at=datetime.now(UTC), **assistant_kwargs)
+        session.add(assistant_record)
+    else:
+        for key, value in assistant_kwargs.items():
+            setattr(assistant_record, key, value)
 
     prepared_turn.chat_session.last_active_bin_ids = prepared_turn.selected_bin_ids
     await session.commit()

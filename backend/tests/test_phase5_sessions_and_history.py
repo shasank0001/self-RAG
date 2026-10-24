@@ -8,7 +8,7 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_update_session_bins_route_updates_last_active_bin_ids() -> None:
+async def test_update_session_bins_route_updates_last_active_bin_ids(monkeypatch) -> None:
     from app.api.v1.routes import sessions as sessions_routes
     from app.models.user import User
 
@@ -17,6 +17,7 @@ async def test_update_session_bins_route_updates_last_active_bin_ids() -> None:
         id=uuid4(),
         user_id=user.id,
         title="Session",
+        workspace_id=None,
         initial_bin_ids=[],
         last_active_bin_ids=[],
         created_at=datetime.now(UTC),
@@ -41,7 +42,13 @@ async def test_update_session_bins_route_updates_last_active_bin_ids() -> None:
         assert owner_user_id == user.id
         return record
 
-    sessions_routes.require_session_owner = fake_require_session_owner  # type: ignore[assignment]
+    async def fake_validate_bins(_session, *, user_id, bin_ids, workspace_id):
+        assert user_id == user.id
+        assert bin_ids == new_bins
+        assert workspace_id is None
+        return []
+    monkeypatch.setattr(sessions_routes, "require_session_owner", fake_require_session_owner)
+    monkeypatch.setattr(sessions_routes, "validate_session_bins", fake_validate_bins)
 
     response = await sessions_routes.update_session_bins(
         session_id=record.id,

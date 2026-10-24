@@ -1,3 +1,5 @@
+> Updated product direction: this application is for company knowledge collaboration. The [company collaboration plan](docs/company_collaboration.md) supersedes personal-only ownership assumptions below. Existing personal bins remain private; company sharing requires explicit workspace membership and permissions.
+
 # Self-RAG Knowledge Chat — Project Overview
 
 > A full-stack AI chat application where users organise their personal knowledge into named **Bins**, select any combination of bins per session, and get answers grounded in their own documents via a Self-RAG pipeline, with automatic fallback to LLM parametric memory when retrieval is not used.

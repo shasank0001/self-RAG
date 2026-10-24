@@ -1,5 +1,14 @@
+import { BinDetails } from "@/components/BinDetails";
+import { useWorkspace } from "@/lib/workspace/context";
 import { useQueries } from "@tanstack/react-query";
-import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ChangeEvent,
+  type FormEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link } from "react-router-dom";
 
 import { apiFetch } from "@/lib/api/client";
@@ -14,7 +23,35 @@ type LocalUploadEntry = {
 };
 
 export function BinListPage() {
-  const binsQuery = useBins();
+  const { workspace } = useWorkspace();
+  const canCreate = workspace?.role !== "viewer";
+  const [visibility, setVisibility] = useState<
+    "private" | "workspace" | "restricted"
+  >("private");
+  const [showCreate, setShowCreate] = useState(false);
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState("all");
+  const [offset, setOffset] = useState(0);
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setOffset(0);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [search]);
+  const binsQuery = useBins({
+    search: debouncedSearch,
+    visibility: filter,
+    offset,
+  });
+  const emptyCreate =
+    !binsQuery.isLoading &&
+    !binsQuery.error &&
+    !binsQuery.data?.length &&
+    !search &&
+    filter === "all" &&
+    offset === 0;
   const createBin = useCreateBin();
   const uploadBinFile = useUploadBinFile();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -38,15 +75,21 @@ export function BinListPage() {
   }, [binsQuery.data, selectedBinId]);
 
   const selectedBin = useMemo(
-    () => (binsQuery.data ?? []).find((bin) => bin.id === selectedBinId) ?? null,
+    () =>
+      (binsQuery.data ?? []).find((bin) => bin.id === selectedBinId) ?? null,
     [binsQuery.data, selectedBinId],
   );
 
   const uploadQueries = useQueries({
     queries: recentUploads.map((entry) => ({
       queryKey: ["ingestion-job", entry.jobId],
-      queryFn: () => apiFetch<IngestionStatusResponse>(`/api/v1/ingestion/jobs/${entry.jobId}`),
-      refetchInterval: (query: { state: { data?: IngestionStatusResponse } }) => {
+      queryFn: () =>
+        apiFetch<IngestionStatusResponse>(
+          `/api/v1/ingestion/jobs/${entry.jobId}`,
+        ),
+      refetchInterval: (query: {
+        state: { data?: IngestionStatusResponse };
+      }) => {
         const status = query.state.data?.status;
         return status === "succeeded" || status === "failed" ? false : 2000;
       },
@@ -58,7 +101,10 @@ export function BinListPage() {
   const uploadStatusMap = useMemo(
     () =>
       Object.fromEntries(
-        recentUploads.map((entry, index) => [entry.jobId, uploadQueries[index]?.data ?? null]),
+        recentUploads.map((entry, index) => [
+          entry.jobId,
+          uploadQueries[index]?.data ?? null,
+        ]),
       ) as Record<string, IngestionStatusResponse | null>,
     [recentUploads, uploadQueries],
   );
@@ -70,13 +116,19 @@ export function BinListPage() {
       return;
     }
 
-    const created = await createBin.mutateAsync({
-      title,
-      description: binDescription.trim() || null,
-    });
-    setBinTitle("");
-    setBinDescription("");
-    setSelectedBinId(created.id);
+    try {
+      const created = await createBin.mutateAsync({
+        title,
+        description: binDescription.trim() || null,
+        visibility,
+      });
+      setBinTitle("");
+      setBinDescription("");
+      setSelectedBinId(created.id);
+      setShowCreate(false);
+    } catch {
+      /* The mutation displays the server error while retaining the form. */
+    }
   };
 
   const onPickFiles = (event: ChangeEvent<HTMLInputElement>) => {
@@ -89,18 +141,28 @@ export function BinListPage() {
     }
 
     const createdEntries: LocalUploadEntry[] = [];
+    const failedFiles: File[] = [];
     for (const file of pendingFiles) {
-      const result = await uploadBinFile.mutateAsync({ binId: selectedBin.id, file });
-      createdEntries.push({
-        jobId: result.job_id,
-        itemId: result.item_id,
-        binId: result.bin_id,
-        fileName: file.name,
-      });
+      try {
+        const result = await uploadBinFile.mutateAsync({
+          binId: selectedBin.id,
+          file,
+        });
+        createdEntries.push({
+          jobId: result.job_id,
+          itemId: result.item_id,
+          binId: result.bin_id,
+          fileName: file.name,
+        });
+      } catch {
+        failedFiles.push(file);
+      }
     }
 
-    setRecentUploads((current) => [...createdEntries.reverse(), ...current].slice(0, 12));
-    setPendingFiles([]);
+    setRecentUploads((current) =>
+      [...createdEntries.reverse(), ...current].slice(0, 12),
+    );
+    setPendingFiles(failedFiles);
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
@@ -110,63 +172,240 @@ export function BinListPage() {
     <section className="bins-page page-card">
       <header className="bins-header">
         <div>
+          <span className="bin-step-kicker">
+            {workspace?.name ?? "Personal workspace"}
+          </span>
           <h2>Bins</h2>
-          <p className="bins-subtitle">Create a knowledge bin, load documents into it, then use it from chat.</p>
+          <p className="bins-subtitle">
+            Find your team’s knowledge, add documents, and ask questions with
+            sources.
+          </p>
         </div>
-        <Link to="/chat" className="bins-cta">
-          Start chat
-        </Link>
+        <div className="company-row-actions">
+          {canCreate ? (
+            <button
+              className="bins-primary-button secondary"
+              onClick={() => setShowCreate((value) => !value)}
+            >
+              {showCreate ? "Close form" : "Create bin"}
+            </button>
+          ) : null}
+          <Link to="/chat" className="bins-cta">
+            Start chat
+          </Link>
+        </div>
       </header>
 
-      <section className="bins-flow">
-        <article className="bin-workbench-card bin-create-card">
-          <div className="bin-step-kicker">Step 1</div>
-          <h3>Create a bin</h3>
-          <p className="bin-panel-copy">Each bin is a private document collection. Keep titles clear so it is easy to choose inside chat.</p>
-          <form className="bin-form" onSubmit={(event) => void onCreateBin(event)}>
-            <label>
-              <span>Bin title</span>
-              <input
-                value={binTitle}
-                onChange={(event) => setBinTitle(event.target.value)}
-                placeholder="Example: HR policies"
-                maxLength={80}
-              />
-            </label>
-            <label>
-              <span>Description</span>
-              <textarea
-                value={binDescription}
-                onChange={(event) => setBinDescription(event.target.value)}
-                placeholder="What belongs in this bin?"
-                rows={3}
-                maxLength={240}
-              />
-            </label>
-            <button type="submit" className="bins-primary-button" disabled={!binTitle.trim() || createBin.isPending}>
-              {createBin.isPending ? "Creating..." : "Create bin"}
-            </button>
-          </form>
-          {createBin.error ? <p className="bins-inline-error">{createBin.error.message}</p> : null}
-        </article>
+      {showCreate || emptyCreate ? (
+        <section className="bins-flow bins-create-flow">
+          {showCreate || emptyCreate ? (
+            <article className="bin-workbench-card bin-create-card">
+              <div className="bin-step-kicker">Step 1</div>
+              <h3>Create a bin</h3>
+              <p className="bin-panel-copy">
+                Keep related documents together. Choose who can use the
+                collection; new bins start private.
+              </p>
+              {canCreate ? (
+                <form
+                  className="bin-form"
+                  onSubmit={(event) => void onCreateBin(event)}
+                >
+                  <label>
+                    <span>Bin title</span>
+                    <input
+                      value={binTitle}
+                      onChange={(event) => setBinTitle(event.target.value)}
+                      placeholder="Example: HR policies"
+                      maxLength={80}
+                    />
+                  </label>
+                  <label>
+                    <span>Description</span>
+                    <textarea
+                      value={binDescription}
+                      onChange={(event) =>
+                        setBinDescription(event.target.value)
+                      }
+                      placeholder="What belongs in this bin?"
+                      rows={3}
+                      maxLength={240}
+                    />
+                  </label>
+                  {workspace ? (
+                    <label>
+                      <span>Who can access?</span>
+                      <select
+                        value={visibility}
+                        onChange={(event) =>
+                          setVisibility(event.target.value as typeof visibility)
+                        }
+                      >
+                        <option value="private">Private — only you</option>
+                        <option value="workspace">Company — all members</option>
+                        <option value="restricted">
+                          Restricted — choose people after creating
+                        </option>
+                      </select>
+                    </label>
+                  ) : null}
+                  <button
+                    type="submit"
+                    className="bins-primary-button"
+                    disabled={!binTitle.trim() || createBin.isPending}
+                  >
+                    {createBin.isPending ? "Creating..." : "Create bin"}
+                  </button>
+                </form>
+              ) : (
+                <p className="company-notice">
+                  Your viewer role lets you read shared documents and ask
+                  questions. Ask a contributor to create or update a bin.
+                </p>
+              )}
+              {createBin.error ? (
+                <p className="bins-inline-error">{createBin.error.message}</p>
+              ) : null}
+            </article>
+          ) : null}
+        </section>
+      ) : null}
+      <section className="bins-section">
+        <div className="bins-section-heading">
+          <h3>{workspace ? "Available bins" : "Your bins"}</h3>
+          <span>{binsQuery.data?.length ?? 0} shown</span>
+        </div>
+        <div className="company-inline-form bin-filters">
+          <label>
+            Find a bin
+            <input
+              type="search"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Search titles and descriptions"
+            />
+          </label>
+          <label>
+            Visibility
+            <select
+              value={filter}
+              onChange={(event) => {
+                setFilter(event.target.value);
+                setOffset(0);
+              }}
+            >
+              <option value="all">All accessible</option>
+              <option value="private">Private</option>
+              <option value="workspace">Company</option>
+              <option value="restricted">Restricted</option>
+            </select>
+          </label>
+        </div>
+        {binsQuery.error ? (
+          <p role="alert" className="bins-inline-error">
+            {binsQuery.error.message}
+          </p>
+        ) : null}
+        <div className="bins-grid">
+          {(binsQuery.error ? [] : (binsQuery.data ?? []))
+            .filter(
+              (bin) =>
+                (filter === "all" ||
+                  (bin.visibility ?? "private") === filter) &&
+                `${bin.title} ${bin.description ?? ""}`
+                  .toLowerCase()
+                  .includes(search.trim().toLowerCase()),
+            )
+            .map((bin) => (
+              <button
+                key={bin.id}
+                type="button"
+                className={`bin-card ${selectedBinId === bin.id ? "is-selected" : ""}`}
+                onClick={() => setSelectedBinId(bin.id)}
+              >
+                <div className="bin-card-header">
+                  <h4>{bin.title}</h4>
+                  {selectedBinId === bin.id ? (
+                    <span className="bin-card-badge">Selected</span>
+                  ) : null}
+                </div>
+                <p>{bin.description || "No description yet."}</p>
+                <small>
+                  {bin.visibility === "workspace"
+                    ? "Company"
+                    : bin.visibility === "restricted"
+                      ? "Restricted"
+                      : "Private"}{" "}
+                  · {bin.can_edit ? "Can contribute" : "Read only"}
+                </small>
+              </button>
+            ))}
+        </div>
+        <div className="company-row-actions">
+          <button
+            className="company-page-button"
+            disabled={!offset}
+            onClick={() => setOffset((value) => Math.max(0, value - 50))}
+          >
+            Previous bins
+          </button>
+          <button
+            className="company-page-button"
+            disabled={(binsQuery.data?.length ?? 0) < 50}
+            onClick={() => setOffset((value) => value + 50)}
+          >
+            More bins
+          </button>
+        </div>
+        {!binsQuery.isLoading && (binsQuery.data?.length ?? 0) === 0 ? (
+          <div className="bins-empty-state">
+            <strong>
+              {search || filter !== "all" ? "No matching bins" : "No bins yet"}
+            </strong>
+            <p>
+              {canCreate
+                ? "Create a bin above, then add documents."
+                : "Your company has not shared any bins with you yet."}
+            </p>
+          </div>
+        ) : null}
+      </section>
 
+      {selectedBin && !binsQuery.error ? (
+        <BinDetails key={selectedBin.id} bin={selectedBin} />
+      ) : null}
+
+      <section className="bins-flow">
         <article className="bin-workbench-card bin-upload-card">
           <div className="bin-step-kicker">Step 2</div>
           <h3>Upload files</h3>
-          {selectedBin ? (
+          {selectedBin?.can_edit ? (
             <>
               <p className="bin-panel-copy">
-                Adding files to <strong>{selectedBin.title}</strong> makes grounded responses available in chat.
+                Adding files to <strong>{selectedBin.title}</strong> makes
+                grounded responses available in chat.
               </p>
               <label className="bin-file-picker">
                 <span>Choose files</span>
-                <input ref={fileInputRef} type="file" multiple onChange={onPickFiles} />
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pdf,.docx,.txt"
+                  multiple
+                  onChange={onPickFiles}
+                />
               </label>
-              <p className="bin-upload-hint">Supported types depend on the backend parser. Try `.pdf`, `.docx`, `.txt`, or `.md`.</p>
+              <p className="bin-upload-hint">
+                PDF, DOCX, and TXT files · up to 15 MB each with the default
+                server configuration.
+              </p>
               {pendingFiles.length ? (
                 <div className="bin-file-list">
                   {pendingFiles.map((file) => (
-                    <span key={`${file.name}-${file.size}`} className="bin-file-pill">
+                    <span
+                      key={`${file.name}-${file.size}`}
+                      className="bin-file-pill"
+                    >
                       {file.name}
                     </span>
                   ))}
@@ -178,44 +417,22 @@ export function BinListPage() {
                 onClick={() => void onUploadFiles()}
                 disabled={pendingFiles.length === 0 || uploadBinFile.isPending}
               >
-                {uploadBinFile.isPending ? "Queueing upload..." : "Upload to selected bin"}
+                {uploadBinFile.isPending
+                  ? "Queueing upload..."
+                  : "Upload to selected bin"}
               </button>
             </>
           ) : (
-            <p className="bin-panel-copy">Create a bin first, then select it here to upload files.</p>
+            <p className="bin-panel-copy">
+              {selectedBin
+                ? "You have read-only access to this bin. Its documents are available below and in chat."
+                : "Create or select a bin to add documents."}
+            </p>
           )}
-          {uploadBinFile.error ? <p className="bins-inline-error">{uploadBinFile.error.message}</p> : null}
+          {uploadBinFile.error ? (
+            <p className="bins-inline-error">{uploadBinFile.error.message}</p>
+          ) : null}
         </article>
-      </section>
-
-      <section className="bins-section">
-        <div className="bins-section-heading">
-          <h3>Your bins</h3>
-          <span>{binsQuery.data?.length ?? 0} total</span>
-        </div>
-        <div className="bins-grid">
-          {(binsQuery.data ?? []).map((bin) => (
-            <button
-              key={bin.id}
-              type="button"
-              className={`bin-card ${selectedBinId === bin.id ? "is-selected" : ""}`}
-              onClick={() => setSelectedBinId(bin.id)}
-            >
-              <div className="bin-card-header">
-                <h4>{bin.title}</h4>
-                {selectedBinId === bin.id ? <span className="bin-card-badge">Selected</span> : null}
-              </div>
-              <p>{bin.description || "No description yet."}</p>
-              <small>{bin.vector_namespace}</small>
-            </button>
-          ))}
-        </div>
-        {!binsQuery.isLoading && (binsQuery.data?.length ?? 0) === 0 ? (
-          <div className="bins-empty-state">
-            <strong>No bins yet</strong>
-            <p>Create your first bin above, then upload documents into it.</p>
-          </div>
-        ) : null}
       </section>
 
       <section className="bins-section">
@@ -231,13 +448,22 @@ export function BinListPage() {
                 <article key={entry.jobId} className="upload-status-card">
                   <div className="upload-status-header">
                     <strong>{entry.fileName}</strong>
-                    <span className={`upload-status-badge is-${status?.status ?? "queued"}`}>
+                    <span
+                      className={`upload-status-badge is-${status?.status ?? "queued"}`}
+                    >
                       {status?.status ?? "queued"}
                     </span>
                   </div>
-                  <p>Bin: {(binsQuery.data ?? []).find((bin) => bin.id === entry.binId)?.title ?? "Selected bin"}</p>
+                  <p>
+                    Bin:{" "}
+                    {(binsQuery.data ?? []).find(
+                      (bin) => bin.id === entry.binId,
+                    )?.title ?? "Selected bin"}
+                  </p>
                   <small>Job: {entry.jobId}</small>
-                  {status?.last_error ? <p className="bins-inline-error">{status.last_error}</p> : null}
+                  {status?.last_error ? (
+                    <p className="bins-inline-error">{status.last_error}</p>
+                  ) : null}
                 </article>
               );
             })}
@@ -245,14 +471,19 @@ export function BinListPage() {
         ) : (
           <div className="bins-empty-state">
             <strong>No uploads queued yet</strong>
-            <p>When you upload a file, its ingestion job status will appear here.</p>
+            <p>
+              When you upload a file, its ingestion job status will appear here.
+            </p>
           </div>
         )}
       </section>
 
       <div className="bins-next-step">
         <span>Step 3</span>
-        <p>After at least one file finishes ingesting, open chat and select that bin for grounded answers.</p>
+        <p>
+          After at least one file finishes ingesting, open chat and select that
+          bin for grounded answers.
+        </p>
       </div>
     </section>
   );

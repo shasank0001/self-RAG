@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,10 +21,11 @@ class Settings(BaseSettings):
         alias="DATABASE_URL",
     )
     alembic_database_url: str = Field(
-        default="postgresql://postgres:postgres@localhost:5432/selfrag",
+        default="postgresql+psycopg://postgres:postgres@localhost:5432/selfrag",
         alias="ALEMBIC_DATABASE_URL",
     )
 
+    operator_clerk_user_ids: str = Field(default="", alias="OPERATOR_CLERK_USER_IDS")
     clerk_issuer: str = Field(default="", alias="CLERK_ISSUER")
     clerk_jwks_url: str = Field(default="", alias="CLERK_JWKS_URL")
     clerk_audience: str = Field(default="", alias="CLERK_AUDIENCE")
@@ -63,6 +64,7 @@ class Settings(BaseSettings):
     ingestion_batch_size: int = Field(default=32, alias="INGESTION_BATCH_SIZE")
     ingestion_max_attempts: int = Field(default=3, alias="INGESTION_MAX_ATTEMPTS")
     ingestion_retry_backoff_seconds: int = Field(default=5, alias="INGESTION_RETRY_BACKOFF_SECONDS")
+    ingestion_recovery_timeout_seconds: int = Field(default=300, alias="INGESTION_RECOVERY_TIMEOUT_SECONDS", ge=1)
     upload_max_mb: int = Field(default=15, alias="UPLOAD_MAX_MB")
     ingestion_storage_dir: str = Field(default="data/uploads", alias="INGESTION_STORAGE_DIR")
 
@@ -75,12 +77,22 @@ class Settings(BaseSettings):
     otel_tracing_enabled: bool = Field(default=True, alias="OTEL_TRACING_ENABLED")
 
     prometheus_enabled: bool = Field(default=True, alias="PROMETHEUS_ENABLED")
-    model_pricing_config: str = Field(default="backend/config/model_pricing.yaml", alias="MODEL_PRICING_CONFIG")
+    model_pricing_config: str = Field(default="config/model_pricing.yaml", alias="MODEL_PRICING_CONFIG")
 
     rate_limit_rps: float = Field(default=20.0, alias="RATE_LIMIT_RPS")
     rate_limit_burst: int = Field(default=120, alias="RATE_LIMIT_BURST")
     rate_limit_enabled: bool = Field(default=True, alias="RATE_LIMIT_ENABLED")
     request_body_limit_bytes: int = Field(default=2_097_152, alias="REQUEST_BODY_LIMIT_BYTES")
+
+    @field_validator("alembic_database_url")
+    @classmethod
+    def use_installed_postgres_driver(cls, value: str) -> str:
+        # Preserve .env files copied before the explicit psycopg driver default.
+        if value.startswith("postgresql://"):
+            return value.replace("postgresql://", "postgresql+psycopg://", 1)
+        if value.startswith("postgres://"):
+            return value.replace("postgres://", "postgresql+psycopg://", 1)
+        return value
 
 
 @lru_cache

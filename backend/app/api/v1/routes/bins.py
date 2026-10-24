@@ -1,106 +1,261 @@
-from uuid import UUID
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
+from typing import Any
 
-from fastapi import APIRouter, Depends, status
-from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Header, Query, status
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
+from app.core.config import get_settings
+from app.core.errors import AppError, BadRequestError, ForbiddenError, NotFoundError
 from app.core.pipeline_config import get_pipeline_config
 from app.db.session import get_db_session
 from app.models.bin import Bin
+from app.models.item import Item
 from app.models.user import User
-from app.services.authorization import require_bin_owner
+from app.models.workspace import BinGrant, WorkspaceGroup
+from app.services.authorization import bin_access_clause, bin_capabilities, require_bin_access, require_workspace_member
+from app.services.ingestion.vector_index import build_vector_index
+from app.services.workspaces import audit, lock_workspace, utcnow
 
 router = APIRouter(prefix="/bins", tags=["bins"])
+Visibility = Literal["private", "workspace", "restricted"]
+Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
 
 class BinCreateRequest(BaseModel):
-    title: str
-    description: str | None = None
-    vector_namespace: str
+    title: Title
+    description: str | None = Field(default=None, max_length=2000)
+    vector_namespace: str | None = None  # Accepted for legacy clients; the server chooses the namespace.
     user_id: UUID | None = None
+    visibility: Visibility = "private"
 
 
 class BinResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-
     id: UUID
     user_id: UUID
     title: str
     description: str | None
     vector_namespace: str
+    workspace_id: UUID | None = None
+    visibility: Visibility = "private"
+    can_edit: bool = False
+    can_manage: bool = False
 
 
-@router.get(
-    "",
-    response_model=list[BinResponse],
-    summary="List bins",
-    description="Lists bins owned by the authenticated user.",
-)
+class OwnershipInput(BaseModel):
+    user_id: UUID
+
+
+class GrantInput(BaseModel):
+    user_id: UUID | None = None
+    group_id: UUID | None = None
+    role: Literal["editor", "viewer"] = "viewer"
+
+
+class AccessInput(BaseModel):
+    visibility: Visibility
+    expected_updated_at: datetime
+    grants: list[GrantInput] = Field(default_factory=list, max_length=500)
+
+
+async def response_for(session: AsyncSession, record: Bin, user: User) -> BinResponse:
+    edit, manage = await bin_capabilities(session, record, user.id)
+    return BinResponse.model_validate(record).model_copy(update={"can_edit": edit, "can_manage": manage})
+
+
+@router.get("", response_model=list[BinResponse])
 async def list_bins(
     session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
+    workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
+    q: str = Query(default="", max_length=120),
+    visibility: Visibility | None = Query(default=None),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
 ) -> list[BinResponse]:
-    result = await session.execute(select(Bin).where(Bin.user_id == current_user.id).order_by(Bin.created_at.desc()))
-    bins = result.scalars().all()
-    return [BinResponse.model_validate(item) for item in bins]
+    if workspace_id:
+        await require_workspace_member(session, workspace_id, current_user.id)
+    query = select(
+        Bin, bin_access_clause(current_user.id, write=True), bin_access_clause(current_user.id, manage=True)
+    ).where(Bin.workspace_id == workspace_id, bin_access_clause(current_user.id))
+    if q.strip():
+        query = query.where(
+            or_(Bin.title.icontains(q.strip(), autoescape=True), Bin.description.icontains(q.strip(), autoescape=True))
+        )
+    if visibility:
+        query = query.where(Bin.visibility == visibility)
+    records = await session.execute(query.order_by(Bin.created_at.desc(), Bin.id).offset(offset).limit(limit))
+    return [
+        BinResponse.model_validate(record).model_copy(update={"can_edit": bool(edit), "can_manage": bool(manage)})
+        for record, edit, manage in records
+    ]
 
 
-@router.post(
-    "",
-    response_model=BinResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Create bin",
-    description="Creates a new bin owned by the authenticated user.",
-)
+@router.post("", response_model=BinResponse, status_code=status.HTTP_201_CREATED)
 async def create_bin(
     payload: BinCreateRequest,
     session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
+    workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
 ) -> BinResponse:
+    if workspace_id:
+        member = await lock_workspace(session, workspace_id, current_user.id, admin=False)
+        if member.role == "viewer":
+            raise ForbiddenError(message="Your workspace role is read-only")
+    elif payload.visibility != "private":
+        raise BadRequestError(message="Create shared bins inside a company workspace")
     pipeline_config = get_pipeline_config()
     bin_record = Bin(
         user_id=current_user.id,
+        workspace_id=workspace_id,
+        visibility=payload.visibility,
         title=payload.title,
         description=payload.description,
-        vector_namespace=payload.vector_namespace,
+        vector_namespace=f"bin-{uuid4().hex}",
         embedding_provider=pipeline_config.embedding.active_provider,
         embedding_model=pipeline_config.embedding.active_model,
         embedding_dimensions=pipeline_config.embedding.dimensions,
     )
     session.add(bin_record)
+    await session.flush()
+    if workspace_id:
+        audit(
+            session, workspace_id, current_user.id, "bin.created", "bin", bin_record.id, visibility=payload.visibility
+        )
     await session.commit()
     await session.refresh(bin_record)
-    return BinResponse.model_validate(bin_record)
+    return await response_for(session, bin_record, current_user)
 
 
-@router.get(
-    "/{bin_id}",
-    response_model=BinResponse,
-    summary="Get bin",
-    description="Returns a bin owned by the authenticated user.",
-)
+@router.get("/{bin_id}", response_model=BinResponse)
 async def get_bin(
+    bin_id: UUID, session: AsyncSession = Depends(get_db_session), current_user: User = Depends(get_current_user)
+) -> BinResponse:
+    record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id)
+    return await response_for(session, record, current_user)
+
+
+@router.get("/{bin_id}/access")
+async def get_access(
+    bin_id: UUID, session: AsyncSession = Depends(get_db_session), current_user: User = Depends(get_current_user)
+) -> dict[str, Any]:
+    record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
+    grants = await session.scalars(select(BinGrant).where(BinGrant.bin_id == bin_id))
+    return {
+        "visibility": record.visibility,
+        "updated_at": record.updated_at,
+        "grants": [{"user_id": grant.user_id, "group_id": grant.group_id, "role": grant.role} for grant in grants],
+    }
+
+
+@router.put("/{bin_id}/access", response_model=BinResponse)
+async def set_access(
     bin_id: UUID,
+    payload: AccessInput,
     session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> BinResponse:
-    bin_record = await require_bin_owner(session, bin_id=bin_id, owner_user_id=current_user.id)
-    return BinResponse.model_validate(bin_record)
+    record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
+    if record.workspace_id is None:
+        raise BadRequestError(message="Personal bins cannot be shared. Create a company bin first.")
+    await lock_workspace(session, record.workspace_id, current_user.id, admin=False)
+    await session.execute(select(Bin.id).where(Bin.id == bin_id).with_for_update())
+    record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
+    await session.refresh(record)
+    if payload.expected_updated_at != record.updated_at:
+        raise AppError(409, "conflict", "Access changed since you opened this panel. Refresh before saving.")
+    if payload.visibility == "private" and record.user_id != current_user.id:
+        raise ForbiddenError(message="Only the bin owner can make it private")
+    if payload.visibility != "restricted" and payload.grants:
+        raise BadRequestError(message="Individual grants apply only to restricted bins")
+    principals = set()
+    for grant in payload.grants:
+        if (grant.user_id is None) == (grant.group_id is None):
+            raise BadRequestError(message="Select exactly one person or group per grant")
+        principal = (grant.user_id, grant.group_id)
+        if principal in principals:
+            raise BadRequestError(message="Duplicate access grant")
+        principals.add(principal)
+        if grant.user_id:
+            await require_workspace_member(session, record.workspace_id, grant.user_id)
+        else:
+            group = await session.scalar(
+                select(WorkspaceGroup.id).where(
+                    WorkspaceGroup.id == grant.group_id, WorkspaceGroup.workspace_id == record.workspace_id
+                )
+            )
+            if group is None:
+                raise NotFoundError(message="Group not found")
+    await session.execute(delete(BinGrant).where(BinGrant.bin_id == bin_id))
+    session.add_all([BinGrant(bin_id=bin_id, **grant.model_dump()) for grant in payload.grants])
+    record.visibility = payload.visibility
+    record.updated_at = utcnow()
+    audit(
+        session,
+        record.workspace_id,
+        current_user.id,
+        "bin.access_changed",
+        "bin",
+        bin_id,
+        visibility=payload.visibility,
+        grant_count=len(payload.grants),
+    )
+    await session.commit()
+    return await response_for(session, record, current_user)
 
 
-@router.delete(
-    "/{bin_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-    summary="Delete bin",
-    description="Deletes a bin owned by the authenticated user.",
-)
-async def delete_bin(
+@router.put("/{bin_id}/ownership", status_code=204)
+async def transfer_ownership(
     bin_id: UUID,
+    payload: OwnershipInput,
     session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> None:
-    bin_record = await require_bin_owner(session, bin_id=bin_id, owner_user_id=current_user.id)
-    await session.delete(bin_record)
+    record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
+    if record.workspace_id is None:
+        raise BadRequestError(message="Personal bins cannot be transferred")
+    await lock_workspace(session, record.workspace_id, current_user.id, admin=False)
+    await session.execute(select(Bin.id).where(Bin.id == bin_id).with_for_update())
+    record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
+    target = await require_workspace_member(session, record.workspace_id, payload.user_id)
+    if target.role == "viewer":
+        raise BadRequestError(message="Choose a member who can maintain this bin: editor, admin, or owner")
+    previous_owner = record.user_id
+    record.user_id = payload.user_id
+    audit(
+        session,
+        record.workspace_id,
+        current_user.id,
+        "bin.ownership_transferred",
+        "bin",
+        bin_id,
+        previous_owner=str(previous_owner),
+        new_owner=str(payload.user_id),
+    )
+    await session.commit()
+
+
+@router.delete("/{bin_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_bin(
+    bin_id: UUID, session: AsyncSession = Depends(get_db_session), current_user: User = Depends(get_current_user)
+) -> None:
+    record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
+    if record.workspace_id:
+        await lock_workspace(session, record.workspace_id, current_user.id, admin=False)
+    await session.execute(select(Bin.id).where(Bin.id == bin_id).with_for_update())
+    record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
+    paths = list(await session.scalars(select(Item.storage_path).where(Item.bin_id == bin_id)))
+    await build_vector_index(get_settings()).delete_namespace(namespace=record.vector_namespace)
+    for storage_path in paths:
+        if storage_path:
+            Path(storage_path).unlink(missing_ok=True)
+    if record.workspace_id:
+        audit(session, record.workspace_id, current_user.id, "bin.deleted", "bin", bin_id)
+    await session.delete(record)
     await session.commit()

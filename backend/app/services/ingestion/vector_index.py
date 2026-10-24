@@ -31,6 +31,9 @@ class VectorIndex:
     async def delete_by_item_id(self, *, namespace: str, item_id: UUID) -> None:
         raise NotImplementedError
 
+    async def delete_namespace(self, *, namespace: str) -> None:
+        raise NotImplementedError
+
     async def query(self, *, namespace: str, vector: list[float], top_k: int) -> list[VectorSearchMatch]:
         raise NotImplementedError
 
@@ -78,6 +81,9 @@ class InMemoryVectorIndex(VectorIndex):
         for key in to_delete:
             bucket.pop(key, None)
         await asyncio.sleep(0)
+
+    async def delete_namespace(self, *, namespace: str) -> None:
+        self._store.pop(namespace, None)
 
     async def query(self, *, namespace: str, vector: list[float], top_k: int) -> list[VectorSearchMatch]:
         bucket = self._store.get(namespace, {})
@@ -149,6 +155,13 @@ class PineconeVectorIndex(VectorIndex):
                 message="Failed to delete stale vectors by item_id",
                 retriable=True,
             ) from exc
+
+    async def delete_namespace(self, *, namespace: str) -> None:
+        index = self._index(stage="delete")
+        try:
+            await asyncio.to_thread(index.delete, namespace=namespace, delete_all=True)
+        except Exception as exc:
+            raise ExternalDependencyError(stage="delete", message="Failed to delete vector namespace", retriable=True) from exc
 
     async def query(self, *, namespace: str, vector: list[float], top_k: int) -> list[VectorSearchMatch]:
         index = self._index(stage="query")

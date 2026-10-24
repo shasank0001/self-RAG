@@ -51,3 +51,12 @@ async def get_auth_context(
     sync_result = await get_or_create_user_from_claims(session, claims)
     await session.commit()
     return AuthContext(claims=claims, user=sync_result.user)
+
+
+async def require_operator(user: User = Depends(get_current_user)) -> User:
+    from app.core.config import get_settings
+    from app.core.errors import ForbiddenError
+    allowed = {value.strip() for value in get_settings().operator_clerk_user_ids.split(",") if value.strip()}
+    if user.clerk_user_id not in allowed:
+        raise ForbiddenError(message="Operator access required")
+    return user

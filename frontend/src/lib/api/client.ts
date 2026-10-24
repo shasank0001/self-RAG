@@ -19,26 +19,66 @@ export type ApiUploadOptions = {
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
 
+let selectedWorkspaceId: string | null = null;
+let scopeController = new AbortController();
+export function setApiWorkspace(id: string | null): void {
+  scopeController.abort();
+  scopeController = new AbortController();
+  selectedWorkspaceId = id;
+}
+
+function captureScope(signal?: AbortSignal): { signal: AbortSignal; headers: Record<string, string> } {
+  return {
+    signal: signal ? AbortSignal.any([scopeController.signal, signal]) : scopeController.signal,
+    headers: selectedWorkspaceId ? { "X-Workspace-ID": selectedWorkspaceId } : {},
+  };
+}
+
+async function responseError(response: Response): Promise<Error> {
+  try {
+    const body = await response.json();
+    return new Error(body.error?.message ?? `Request failed (${response.status})`);
+  } catch { return new Error(`Request failed (${response.status}). Please try again.`); }
+}
+
+export async function apiDownload(path: string, filename: string): Promise<void> {
+  const scope = captureScope();
+  const token = await getToken();
+  const response = await fetch(`${API_BASE_URL}${path}`, { headers: { ...scope.headers,
+    ...(token ? { Authorization: `Bearer ${token}` } : {}) }, signal: scope.signal });
+  if (!response.ok) throw await responseError(response);
+  const blob = await response.blob();
+  if (scope.signal.aborted) return;
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url; link.download = filename; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export async function apiFetch<T>(path: string, options: ApiClientOptions = {}): Promise<T> {
   const { method = "GET", body, headers = {}, signal } = options;
+  const scope = captureScope(signal);
   const token = await getToken();
 
   const response = await fetch(`${API_BASE_URL}${path}`, {
     method,
     headers: {
       "Content-Type": "application/json",
+      ...scope.headers,
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...headers,
     },
     body: body ? JSON.stringify(body) : undefined,
-    signal,
+    signal: scope.signal,
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Request failed: ${response.status} ${errorText || response.statusText}`);
+    throw await responseError(response);
   }
 
+  if (response.status === 204 || response.status === 205) {
+    return undefined as T;
+  }
   return (await response.json()) as T;
 }
 
@@ -48,6 +88,7 @@ export async function streamPost(
   options: StreamPostOptions = {},
 ): Promise<ReadableStream<Uint8Array> | null> {
   const { signal, headers = {} } = options;
+  const scope = captureScope(signal);
   const token = await getToken();
 
   const response = await fetch(`${API_BASE_URL}${path}`, {
@@ -55,16 +96,16 @@ export async function streamPost(
     headers: {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
+      ...scope.headers,
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...headers,
     },
     body: JSON.stringify(payload),
-    signal,
+    signal: scope.signal,
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Stream request failed: ${response.status} ${errorText || response.statusText}`);
+    throw await responseError(response);
   }
 
   return response.body;
@@ -76,21 +117,22 @@ export async function apiUpload<T>(
   options: ApiUploadOptions = {},
 ): Promise<T> {
   const { signal, headers = {} } = options;
+  const scope = captureScope(signal);
   const token = await getToken();
 
   const response = await fetch(`${API_BASE_URL}${path}`, {
     method: "POST",
     headers: {
+      ...scope.headers,
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...headers,
     },
     body,
-    signal,
+    signal: scope.signal,
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Upload failed: ${response.status} ${errorText || response.statusText}`);
+    throw await responseError(response);
   }
 
   return (await response.json()) as T;

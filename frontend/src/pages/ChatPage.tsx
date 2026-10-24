@@ -55,9 +55,12 @@ export function ChatPage() {
   }, [activeSessionId, isExplicitNewChat, navigate, sessionId]);
 
   useEffect(() => {
-    setActiveSession(sessionId ?? null);
-    resetStreamState();
-  }, [resetStreamState, sessionId, setActiveSession]);
+    if (useChatStore.getState().activeSessionId !== (sessionId ?? null)) {
+      cancelStream();
+      setActiveSession(sessionId ?? null);
+      resetStreamState();
+    }
+  }, [cancelStream, resetStreamState, sessionId, setActiveSession]);
 
   useEffect(() => {
     return () => {
@@ -97,7 +100,11 @@ export function ChatPage() {
     if (!sessionId) {
       return;
     }
-    await updateSessionBins.mutateAsync({ sessionId, binIds: next });
+    try {
+      await updateSessionBins.mutateAsync({ sessionId, binIds: next });
+    } catch (error) {
+      useChatStore.getState().markError(toStreamError(error));
+    }
   };
 
   const onSend = async () => {
@@ -115,6 +122,8 @@ export function ChatPage() {
           last_active_bin_ids: selectedBinIds,
         });
         currentSessionId = created.id;
+        resetStreamState();
+        setActiveSession(currentSessionId);
         navigate(`/chat/${currentSessionId}`, { replace: true });
       }
 
@@ -273,10 +282,10 @@ export function ChatPage() {
             disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
           />
           <div className="composer-actions">
-            <button type="button" onClick={onSend} disabled={!draft.trim()}>
+            <button type="button" onClick={onSend} disabled={!draft.trim() || createSession.isPending || status === "connecting" || status === "streaming" || status === "reconnecting"}>
               Send
             </button>
-            <button type="button" onClick={cancelStream} disabled={status !== "streaming" && status !== "connecting"}>
+            <button type="button" onClick={cancelStream} disabled={status !== "streaming" && status !== "connecting" && status !== "reconnecting"}>
               Cancel
             </button>
           </div>

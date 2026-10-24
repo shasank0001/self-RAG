@@ -85,7 +85,8 @@ export const useChatStore = create<ChatStore>()(
         set((state) => ({
           status: "error",
           lastError: payload,
-          cursor: payload.code === "cursor_invalid" ? null : state.cursor,
+          cursor: ["cursor_invalid", "access_changed"].includes(payload.code) ? null : state.cursor,
+          ...(payload.code === "access_changed" ? { draftAssistantText: "", citations: [], thinkingSteps: [] } : {}),
         })),
       incrementRetry: () =>
         set((state) => ({

@@ -14,12 +14,13 @@ from sqlalchemy.orm import joinedload
 
 from app.core.config import Settings, get_settings
 from app.core.errors import BadRequestError, NotFoundError
+from app.services.authorization import bin_access_clause
 from app.models.bin import Bin
 from app.models.ingestion_job import IngestionJob, IngestionStatus
 from app.models.item import Item, ItemSourceType
 from app.models.user import User
 from app.services.ingestion.chunking import build_chunks
-from app.services.ingestion.embeddings import EmbeddingProvider, build_embedding_provider
+from app.services.ingestion.embeddings import EmbeddingProvider, build_embedding_provider_from_values, validate_embedding_dimensions
 from app.services.ingestion.errors import IngestionError, ParserExecutionError
 from app.services.ingestion.metrics import get_ingestion_metrics_registry
 from app.services.ingestion.parsers import ParsePayload, ParserFactory
@@ -63,8 +64,7 @@ def _apply_transition(
     job.last_error = last_error
 
     if to_status == IngestionStatus.RUNNING:
-        if job.started_at is None:
-            job.started_at = now
+        job.started_at = now
         job.completed_at = None
 
     if to_status == IngestionStatus.QUEUED:
@@ -213,6 +213,26 @@ async def claim_next_queued_job(session: AsyncSession) -> UUID | None:
     return job.id
 
 
+async def recover_abandoned_jobs(session: AsyncSession, *, settings: Settings | None = None) -> int:
+    settings = settings or get_settings()
+    now = datetime.now(UTC)
+    cutoff = now - timedelta(seconds=settings.ingestion_recovery_timeout_seconds)
+    result = await session.execute(
+        select(IngestionJob)
+        .where(IngestionJob.status == IngestionStatus.RUNNING,
+               (IngestionJob.started_at <= cutoff) | IngestionJob.started_at.is_(None))
+        .with_for_update(skip_locked=True, of=IngestionJob)
+    )
+    jobs = list(result.scalars().all())
+    for job in jobs:
+        exhausted = job.attempt_count >= job.max_attempts
+        _apply_transition(job, to_status=IngestionStatus.FAILED if exhausted else IngestionStatus.QUEUED,
+                          now=now, last_error="Ingestion was interrupted", next_attempt_at=now)
+    if jobs:
+        await session.commit()
+    return len(jobs)
+
+
 def _log_stage(job: IngestionJob, stage: str, duration_ms: float) -> None:
     logger.info(
         "ingestion stage completed",
@@ -248,13 +268,19 @@ async def process_running_job(
     vector_index: VectorIndex | None = None,
 ) -> None:
     settings = settings or get_settings()
-    embedding_provider = embedding_provider or build_embedding_provider(settings)
     vector_index = vector_index or build_vector_index(settings)
 
+    # Take the bin lock first, matching deletion's lock order.
+    await session.execute(
+        select(Bin.id)
+        .where(Bin.id == select(IngestionJob.bin_id).where(IngestionJob.id == job_id).scalar_subquery())
+        .with_for_update()
+    )
     result = await session.execute(
         select(IngestionJob)
         .where(IngestionJob.id == job_id)
         .options(joinedload(IngestionJob.item), joinedload(IngestionJob.bin))
+        .with_for_update(of=IngestionJob)
     )
     job = result.scalar_one_or_none()
     if job is None:
@@ -271,6 +297,15 @@ async def process_running_job(
     if job.bin is None:
         raise IngestionError(code="missing_bin", message="Ingestion job is missing linked bin", stage="orchestrator")
 
+    if not all((job.bin.embedding_provider, job.bin.embedding_model, job.bin.embedding_dimensions)):
+        raise IngestionError(code="bin_embedding_unconfigured", message="Bin embedding configuration is missing", stage="embed", retriable=False)
+    embedding_provider = embedding_provider or build_embedding_provider_from_values(
+        provider_name=job.bin.embedding_provider,
+        model_name=job.bin.embedding_model,
+        dimensions=job.bin.embedding_dimensions,
+        settings=settings,
+    )
+
     parse_start = time.perf_counter()
     payload = ParsePayload(
         source_name=job.item.source_name,
@@ -286,7 +321,7 @@ async def process_running_job(
     content_hash = sha256(parsed.normalized_text.encode("utf-8")).hexdigest()
     job.content_hash = content_hash
 
-    if job.item.content_hash == content_hash and job.item.chunk_count > 0:
+    if job.item.content_hash == content_hash and job.item.chunk_count > 0 and job.item.last_ingested_at is not None:
         _apply_transition(job, to_status=IngestionStatus.SUCCEEDED, now=datetime.now(UTC))
         job.last_error = None
         await session.commit()
@@ -313,7 +348,7 @@ async def process_running_job(
         )
     _log_stage(job, "chunk", (time.perf_counter() - chunk_start) * 1000)
 
-    if job.item.content_hash and job.item.content_hash != content_hash and job.item.chunk_count > 0:
+    if job.item.chunk_count > 0:
         delete_start = time.perf_counter()
         await vector_index.delete_by_item_id(namespace=job.bin.vector_namespace, item_id=job.item.id)
         _log_stage(job, "delete_old_vectors", (time.perf_counter() - delete_start) * 1000)
@@ -332,6 +367,7 @@ async def process_running_job(
                 retriable=True,
             )
 
+        validate_embedding_dimensions(vectors=embeddings, expected_dimensions=job.bin.embedding_dimensions, stage="embed")
         for chunk, embedding in zip(batch, embeddings):
             vector_payloads.append(
                 VectorPayload(
@@ -353,6 +389,8 @@ async def process_running_job(
     now = datetime.now(UTC)
     job.item.content_hash = content_hash
     job.item.chunk_count = len(chunk_records)
+    job.item.embedding_provider = job.bin.embedding_provider
+    job.item.embedding_dimensions = job.bin.embedding_dimensions
     job.item.embedding_model = embedding_provider.model_name
     job.item.last_ingested_at = now
     _apply_transition(job, to_status=IngestionStatus.SUCCEEDED, now=now, last_error=None)
@@ -445,10 +483,11 @@ async def get_latest_job_for_item(
     result = await session.execute(
         select(IngestionJob)
         .join(Item, IngestionJob.item_id == Item.id)
+        .join(Bin, Bin.id == IngestionJob.bin_id)
         .where(
             IngestionJob.item_id == item_id,
             IngestionJob.bin_id == bin_id,
-            Item.user_id == user_id,
+            bin_access_clause(user_id),
             Item.bin_id == bin_id,
         )
         .order_by(IngestionJob.created_at.desc())
@@ -461,7 +500,7 @@ async def get_latest_job_for_item(
 
 
 async def get_job_for_user(session: AsyncSession, *, user_id: UUID, job_id: UUID) -> IngestionJob:
-    result = await session.execute(select(IngestionJob).where(IngestionJob.id == job_id, IngestionJob.user_id == user_id))
+    result = await session.execute(select(IngestionJob).join(Bin, Bin.id == IngestionJob.bin_id).where(IngestionJob.id == job_id, bin_access_clause(user_id)))
     job = result.scalar_one_or_none()
     if job is None:
         raise NotFoundError(message="Ingestion job not found")
@@ -474,16 +513,18 @@ async def list_recent_failures(
     user_id: UUID,
     limit: int,
     bin_id: UUID | None = None,
+    workspace_id: UUID | None = None,
 ) -> list[IngestionJob]:
     conditions = [
-        IngestionJob.user_id == user_id,
+        bin_access_clause(user_id),
+        Bin.workspace_id == workspace_id,
         IngestionJob.status == IngestionStatus.FAILED,
     ]
     if bin_id is not None:
         conditions.append(IngestionJob.bin_id == bin_id)
 
     result = await session.execute(
-        select(IngestionJob)
+        select(IngestionJob).join(Bin, Bin.id == IngestionJob.bin_id)
         .where(*conditions)
         .order_by(IngestionJob.updated_at.desc())
         .limit(limit)

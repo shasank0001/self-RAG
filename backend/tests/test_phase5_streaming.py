@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.pipeline.state import Citation, GraphState, NodeOutcome, ProviderTraceEntry, RetrievalMode
 from app.models.chat_session import ChatSession
+from app.models.chat_message import MessageRole
 from app.models.user import User
 
 
@@ -18,6 +19,12 @@ class FakeSession:
     def __init__(self, chat_session: ChatSession) -> None:
         self.chat_session = chat_session
         self.messages = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
 
     def add(self, obj) -> None:
         if getattr(obj, "id", None) is None:
@@ -91,6 +98,7 @@ async def test_stream_endpoint_emits_token_citations_done(monkeypatch) -> None:
         updated_at=datetime.now(UTC),
     )
     fake_session = FakeSession(chat_session_record)
+    monkeypatch.setattr(chat_routes, "SessionLocal", lambda: fake_session)
     selected_bin_id = uuid4()
 
     async def fake_require_session_owner(_session, *, session_id, owner_user_id):
@@ -201,6 +209,7 @@ async def test_stream_endpoint_emits_token_citations_done(monkeypatch) -> None:
         assistant_message_id=None,
         thinking_steps=None,
         stream_events=None,
+        assistant_record=None,
     ):
         from app.models.chat_message import ChatMessage
 
@@ -263,6 +272,7 @@ async def test_stream_emits_heartbeat_on_long_responses(monkeypatch) -> None:
         updated_at=datetime.now(UTC),
     )
     fake_session = FakeSession(chat_session_record)
+    monkeypatch.setattr(chat_routes, "SessionLocal", lambda: fake_session)
     selected_bin_id = uuid4()
 
     async def fake_require_session_owner(_session, *, session_id, owner_user_id):
@@ -301,6 +311,8 @@ async def test_stream_emits_heartbeat_on_long_responses(monkeypatch) -> None:
         )
 
     async def fake_stream_graph(*, runtime, user_query, selected_bins):
+        import asyncio
+        await asyncio.sleep(0.02)
         yield ("tasks", {"id": "task-1", "name": "answer_generator", "input": {"query": user_query}})
         yield (
             "tasks",
@@ -323,6 +335,7 @@ async def test_stream_emits_heartbeat_on_long_responses(monkeypatch) -> None:
         assistant_message_id=None,
         thinking_steps=None,
         stream_events=None,
+        assistant_record=None,
     ):
         from app.models.chat_message import ChatMessage
 
@@ -345,7 +358,7 @@ async def test_stream_emits_heartbeat_on_long_responses(monkeypatch) -> None:
     monkeypatch.setattr(chat_routes, "prepare_chat_turn", fake_prepare_chat_turn)
     monkeypatch.setattr(chat_routes, "stream_self_rag_graph", fake_stream_graph)
     monkeypatch.setattr(chat_routes, "persist_chat_turn_result", fake_persist_chat_turn_result)
-    monkeypatch.setattr(chat_routes, "get_settings", lambda: SimpleNamespace(chat_stream_heartbeat_interval_ms=250))
+    monkeypatch.setattr(chat_routes, "get_settings", lambda: SimpleNamespace(chat_stream_heartbeat_interval_ms=5))
 
     payload = chat_routes.ChatTurnRequest(message="What is in my docs?", bin_ids=[selected_bin_id])
     response = await chat_routes.create_chat_turn(
@@ -376,6 +389,7 @@ async def test_stream_resume_replays_from_cursor(monkeypatch) -> None:
         updated_at=datetime.now(UTC),
     )
     fake_session = FakeSession(chat_session_record)
+    monkeypatch.setattr(chat_routes, "SessionLocal", lambda: fake_session)
 
     assistant_message_id = uuid4()
     assistant_message = ChatMessage(
@@ -447,6 +461,7 @@ async def test_stream_invalid_cursor_emits_error_event(monkeypatch) -> None:
         updated_at=datetime.now(UTC),
     )
     fake_session = FakeSession(chat_session_record)
+    monkeypatch.setattr(chat_routes, "SessionLocal", lambda: fake_session)
 
     async def fake_require_session_owner(_session, *, session_id, owner_user_id):
         return chat_session_record
@@ -568,6 +583,9 @@ def test_stream_endpoint_accepts_valid_authentication(monkeypatch) -> None:
             return Result()
 
     fake_db = FakeDbSession()
+    FakeDbSession.__aenter__ = FakeSession.__aenter__
+    FakeDbSession.__aexit__ = FakeSession.__aexit__
+    monkeypatch.setattr(chat_routes, "SessionLocal", lambda: fake_db)
 
     async def override_db_session():
         yield fake_db
@@ -622,6 +640,7 @@ def test_stream_endpoint_accepts_valid_authentication(monkeypatch) -> None:
         assistant_message_id=None,
         thinking_steps=None,
         stream_events=None,
+        assistant_record=None,
     ):
         assistant = ChatMessage(
             id=assistant_message_id or uuid4(),

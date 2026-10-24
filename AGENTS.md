@@ -33,7 +33,7 @@ Run from repo root unless noted.
 - Create migration: `make db-revision m="describe change"`
 - Apply migrations: `make db-upgrade`
 - If Postgres runs on non-default host port (e.g. 5433), override URLs when running migrations:
-  - `ALEMBIC_DATABASE_URL=postgresql://postgres:postgres@localhost:5433/selfrag DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5433/selfrag make db-upgrade`
+  - `ALEMBIC_DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5433/selfrag DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5433/selfrag make db-upgrade`
 - Roll back one migration: `make db-downgrade`
 
 ### Build
@@ -43,15 +43,16 @@ Run from repo root unless noted.
 
 ### Tests
 - Full backend tests: `make test`
-- Equivalent direct command: `cd backend && uv run pytest`
-- Frontend test script is not configured yet.
+- Equivalent direct command: `cd backend && uv run --extra dev pytest`
+- Frontend regression tests: `cd frontend && npm test`.
+- Database integration tests additionally require `TEST_DATABASE_URL` pointing to an isolated migrated Postgres database.
 
 ### Single test (important)
-- Single file: `cd backend && uv run pytest tests/test_example.py`
-- Single class: `cd backend && uv run pytest tests/test_example.py::TestClass`
-- Single test: `cd backend && uv run pytest tests/test_example.py::test_case`
-- Name filter: `cd backend && uv run pytest -k "keyword"`
-- Quiet mode: `cd backend && uv run pytest -q`
+- Single file: `cd backend && uv run --extra dev pytest tests/test_example.py`
+- Single class: `cd backend && uv run --extra dev pytest tests/test_example.py::TestClass`
+- Single test: `cd backend && uv run --extra dev pytest tests/test_example.py::test_case`
+- Name filter: `cd backend && uv run --extra dev pytest -k "keyword"`
+- Quiet mode: `cd backend && uv run --extra dev pytest -q`
 - Fallback without `uv`: `cd backend && python3 -m pytest ...`
 
 ### Lint/format/typecheck status

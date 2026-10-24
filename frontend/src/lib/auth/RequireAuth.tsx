@@ -21,7 +21,7 @@ export function RequireAuth({ children }: RequireAuthProps) {
   }
 
   if (!isSignedIn) {
-    const redirectTo = `${location.pathname}${location.search}`;
+    const redirectTo = `${location.pathname}${location.search}${location.hash}`;
     return <Navigate to="/sign-in" replace state={{ redirectTo }} />;
   }
 

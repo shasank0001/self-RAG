@@ -5,6 +5,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.clerk import ClerkClaims
+from app.core.errors import UnauthorizedError
 from app.models.user import User
 
 
@@ -26,16 +27,19 @@ async def get_or_create_user_from_claims(session: AsyncSession, claims: ClerkCla
                 await session.flush()
                 return UserSyncResult(user=user, created=True)
 
-            user.email = claims.email
-            user.is_active = True
-            user.deleted_at = None
+            if not user.is_active or user.deleted_at is not None:
+                raise UnauthorizedError(code="user_inactive", message="User account is inactive or deleted")
+
+            if claims.email is not None:
+                user.email = claims.email
             await session.flush()
             return UserSyncResult(user=user, created=False)
     except IntegrityError:
         result = await session.execute(select(User).where(User.clerk_user_id == claims.sub))
         user = result.scalar_one()
-        user.email = claims.email
-        user.is_active = True
-        user.deleted_at = None
+        if not user.is_active or user.deleted_at is not None:
+            raise UnauthorizedError(code="user_inactive", message="User account is inactive or deleted")
+        if claims.email is not None:
+            user.email = claims.email
         await session.flush()
         return UserSyncResult(user=user, created=False)

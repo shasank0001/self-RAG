@@ -81,7 +81,7 @@ def test_upload_endpoint_rejects_unsupported_file_type(monkeypatch) -> None:
     async def fake_bin_owner(*_args, **_kwargs):
         return SimpleNamespace(id=uuid4(), vector_namespace="ns")
 
-    monkeypatch.setattr(ingestion_routes, "require_bin_owner", fake_bin_owner)
+    monkeypatch.setattr(ingestion_routes, "require_bin_access", fake_bin_owner)
 
     with _make_client(app_user) as client:
         response = client.post(
@@ -118,7 +118,7 @@ def test_upload_endpoint_accepts_supported_file_type_and_returns_202(monkeypatch
     def fake_persist(*_args, **_kwargs) -> str:
         return str(tmp_path / "stored.txt")
 
-    monkeypatch.setattr(ingestion_routes, "require_bin_owner", fake_bin_owner)
+    monkeypatch.setattr(ingestion_routes, "require_bin_access", fake_bin_owner)
     monkeypatch.setattr(ingestion_routes, "queue_upload_ingestion", fake_queue_upload)
     monkeypatch.setattr(ingestion_routes, "schedule_ingestion_worker", fake_schedule_worker)
     monkeypatch.setattr(ingestion_routes, "persist_uploaded_file", fake_persist)
@@ -176,7 +176,7 @@ def test_text_endpoint_queues_job_and_returns_202(monkeypatch) -> None:
     async def fake_schedule_worker() -> None:
         return None
 
-    monkeypatch.setattr(ingestion_routes, "require_bin_owner", fake_bin_owner)
+    monkeypatch.setattr(ingestion_routes, "require_bin_access", fake_bin_owner)
     monkeypatch.setattr(ingestion_routes, "queue_text_ingestion", fake_queue_text)
     monkeypatch.setattr(ingestion_routes, "schedule_ingestion_worker", fake_schedule_worker)
 
@@ -224,7 +224,7 @@ def test_item_status_endpoint_returns_ingestion_payload(monkeypatch) -> None:
     async def fake_latest_job(*_args, **_kwargs):
         return job
 
-    monkeypatch.setattr(ingestion_routes, "require_bin_owner", fake_bin_owner)
+    monkeypatch.setattr(ingestion_routes, "require_bin_access", fake_bin_owner)
     monkeypatch.setattr(ingestion_routes, "get_latest_job_for_item", fake_latest_job)
 
     with _make_client(app_user) as client:
@@ -329,6 +329,8 @@ def test_ingestion_metrics_endpoint_returns_snapshot(monkeypatch) -> None:
     monkeypatch.setattr(ingestion_routes, "get_ingestion_metrics_registry", lambda: FakeRegistry())
 
     with _make_client(app_user) as client:
+        assert client.get("/api/v1/ingestion/metrics").status_code == 403
+        client.app.dependency_overrides[ingestion_routes.require_operator] = lambda: app_user
         response = client.get("/api/v1/ingestion/metrics")
 
     assert response.status_code == 200
@@ -372,7 +374,7 @@ async def test_process_pipeline_runs_parse_chunk_embed_upsert_order(monkeypatch)
         raw_text="hello world",
         chunk_count=0,
     )
-    bin_record = Bin(id=bin_id, user_id=user_id, title="Bin", description=None, vector_namespace="bin-ns")
+    bin_record = Bin(id=bin_id, user_id=user_id, title="Bin", description=None, vector_namespace="bin-ns", embedding_provider="deterministic", embedding_model="fake", embedding_dimensions=3)
     job = IngestionJob(
         id=job_id,
         user_id=user_id,
@@ -468,8 +470,9 @@ async def test_idempotency_skip_avoids_embed_and_upsert(monkeypatch) -> None:
         raw_text=normalized,
         content_hash=content_hash,
         chunk_count=3,
+        last_ingested_at=datetime.now(UTC),
     )
-    bin_record = Bin(id=bin_id, user_id=user_id, title="Bin", description=None, vector_namespace="bin-ns")
+    bin_record = Bin(id=bin_id, user_id=user_id, title="Bin", description=None, vector_namespace="bin-ns", embedding_provider="deterministic", embedding_model="fake", embedding_dimensions=3)
     job = IngestionJob(
         id=job_id,
         user_id=user_id,
@@ -539,7 +542,7 @@ async def test_changed_content_deletes_by_item_then_upserts(monkeypatch) -> None
         content_hash="old-hash",
         chunk_count=2,
     )
-    bin_record = Bin(id=bin_id, user_id=user_id, title="Bin", description=None, vector_namespace="bin-ns")
+    bin_record = Bin(id=bin_id, user_id=user_id, title="Bin", description=None, vector_namespace="bin-ns", embedding_provider="deterministic", embedding_model="fake", embedding_dimensions=3)
     job = IngestionJob(
         id=job_id,
         user_id=user_id,

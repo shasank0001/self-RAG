@@ -4,17 +4,17 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Header, Query, UploadFile, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.dependencies import get_current_user
+from app.auth.dependencies import get_current_user, require_operator
 from app.core.config import get_settings
 from app.core.errors import BadRequestError
 from app.db.session import get_db_session
 from app.models.ingestion_job import IngestionJob, IngestionStatus
 from app.models.user import User
-from app.services.authorization import require_bin_owner
+from app.services.authorization import require_bin_access, require_workspace_member
 from app.services.ingestion.metrics import get_ingestion_metrics_registry
 from app.services.ingestion.errors import ParserUnsupportedTypeError
 from app.services.ingestion.parsers import ParserFactory
@@ -99,7 +99,7 @@ async def queue_text_item_ingestion(
     session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> IngestionAcceptedResponse:
-    bin_record = await require_bin_owner(session, bin_id=bin_id, owner_user_id=current_user.id)
+    bin_record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, write=True)
     queued = await queue_text_ingestion(
         session,
         user=current_user,
@@ -149,7 +149,7 @@ async def queue_upload_item_ingestion(
             message=f"Uploaded file exceeds {settings.upload_max_mb}MB limit",
         )
 
-    bin_record = await require_bin_owner(session, bin_id=bin_id, owner_user_id=current_user.id)
+    bin_record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, write=True)
     storage_path = persist_uploaded_file(source_name=source_name, content=content, settings=settings)
 
     try:
@@ -189,7 +189,7 @@ async def get_item_ingestion_status(
     session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> IngestionStatusResponse:
-    await require_bin_owner(session, bin_id=bin_id, owner_user_id=current_user.id)
+    await require_bin_access(session, bin_id=bin_id, user_id=current_user.id)
     job = await get_latest_job_for_item(session, user_id=current_user.id, bin_id=bin_id, item_id=item_id)
     return _to_status_response(job)
 
@@ -220,12 +220,16 @@ async def get_recent_ingestion_failures(
     limit: int = Query(default=20, ge=1, le=100),
     session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
+    workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
 ) -> list[IngestionStatusResponse]:
+    if workspace_id:
+        await require_workspace_member(session, workspace_id, current_user.id)
     records = await list_recent_failures(
         session,
         user_id=current_user.id,
         bin_id=bin_id,
         limit=limit,
+        workspace_id=workspace_id,
     )
     return [_to_status_response(item) for item in records]
 
@@ -237,7 +241,7 @@ async def get_recent_ingestion_failures(
     description="Returns ingestion counters, stage timers, and recent failures.",
 )
 async def get_ingestion_metrics(
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_operator),
 ) -> IngestionMetricsResponse:
     snapshot = get_ingestion_metrics_registry().snapshot()
     return IngestionMetricsResponse.model_validate(snapshot)

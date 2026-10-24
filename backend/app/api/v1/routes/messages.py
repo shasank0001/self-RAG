@@ -6,7 +6,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
-from app.core.errors import NotFoundError
+from app.core.errors import AppError
+from app.services.authorization import require_session_owner, validate_session_bins
 from app.db.session import get_db_session
 from app.models.chat_message import ChatMessage, MessageRole, RetrievalMode
 from app.models.chat_session import ChatSession
@@ -18,7 +19,7 @@ router = APIRouter(prefix="/sessions/{session_id}/messages", tags=["messages"])
 class MessageCreateRequest(BaseModel):
     role: MessageRole
     content: str
-    bin_ids_used: list[UUID] = Field(default_factory=list)
+    bin_ids_used: list[UUID] = Field(default_factory=list, max_length=500)
     retrieval_mode: RetrievalMode | None = None
     citations: dict | list[dict] = Field(default_factory=list)
     provider_metadata: dict = Field(default_factory=dict)
@@ -39,16 +40,11 @@ class MessageResponse(BaseModel):
     citations: dict | list[dict]
     provider_metadata: dict
     prompt_versions: dict[str, str]
+    access_changed: bool = False
 
 
 async def _require_owned_session(session: AsyncSession, session_id: UUID, current_user: User) -> ChatSession:
-    result = await session.execute(
-        select(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == current_user.id)
-    )
-    session_record = result.scalar_one_or_none()
-    if session_record is None:
-        raise NotFoundError(message="Session not found")
-    return session_record
+    return await require_session_owner(session, session_id=session_id, owner_user_id=current_user.id)
 
 
 @router.get(
@@ -62,7 +58,7 @@ async def list_messages(
     session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> list[MessageResponse]:
-    await _require_owned_session(session, session_id, current_user)
+    chat_session = await _require_owned_session(session, session_id, current_user)
 
     result = await session.execute(
         select(ChatMessage)
@@ -70,7 +66,28 @@ async def list_messages(
         .order_by(ChatMessage.created_at.asc())
     )
     messages = result.scalars().all()
-    return [MessageResponse.model_validate(item) for item in messages]
+    responses = []
+    for item in messages:
+        response = MessageResponse.model_validate(item)
+        if getattr(chat_session, "workspace_id", None) is not None and item.role == MessageRole.ASSISTANT:
+            try:
+                await validate_session_bins(
+                    session, user_id=current_user.id, bin_ids=item.bin_ids_used, workspace_id=chat_session.workspace_id
+                )
+            except AppError:
+                response = response.model_copy(
+                    update={
+                        "content": "This answer is unavailable because source access changed.",
+                        "bin_ids_used": [],
+                        "citations": [],
+                        "provider_metadata": {},
+                        "prompt_versions": {},
+                        "retrieval_mode": None,
+                        "access_changed": True,
+                    }
+                )
+        responses.append(response)
+    return responses
 
 
 @router.post(
@@ -86,7 +103,13 @@ async def create_message(
     session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> MessageResponse:
-    await _require_owned_session(session, session_id, current_user)
+    chat_session = await _require_owned_session(session, session_id, current_user)
+    await validate_session_bins(
+        session,
+        user_id=current_user.id,
+        bin_ids=payload.bin_ids_used,
+        workspace_id=getattr(chat_session, "workspace_id", None),
+    )
 
     message = ChatMessage(
         session_id=session_id,

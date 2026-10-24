@@ -5,7 +5,12 @@ import logging
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
-from app.services.ingestion.service import claim_next_queued_job, handle_job_failure, process_running_job
+from app.services.ingestion.service import (
+    claim_next_queued_job,
+    handle_job_failure,
+    process_running_job,
+    recover_abandoned_jobs,
+)
 
 logger = logging.getLogger(__name__)
 _worker_lock = asyncio.Lock()
@@ -41,35 +46,36 @@ async def shutdown_ingestion_worker() -> None:
             _worker_task = None
 
 
-async def _schedule_after(delay_seconds: int) -> None:
-    await asyncio.sleep(delay_seconds)
-    await schedule_ingestion_worker()
-
-
 async def _drain_queue_once() -> None:
     settings = get_settings()
 
     while True:
-        async with SessionLocal() as claim_session:
-            job_id = await claim_next_queued_job(claim_session)
+        try:
+            async with SessionLocal() as claim_session:
+                await recover_abandoned_jobs(claim_session, settings=settings)
+                job_id = await claim_next_queued_job(claim_session)
+        except Exception:
+            logger.exception("Unable to claim ingestion work; retrying")
+            await asyncio.sleep(1)
+            continue
 
         if job_id is None:
-            return
+            await asyncio.sleep(1)
+            continue
 
-        retry_delay: int | None = None
         try:
             async with SessionLocal() as process_session:
                 await process_running_job(process_session, job_id=job_id, settings=settings)
         except Exception as exc:  # noqa: BLE001
             logger.exception("ingestion worker failed while processing a job", extra={"job_id": str(job_id)})
-            async with SessionLocal() as failure_session:
-                action = await handle_job_failure(
-                    failure_session,
-                    job_id=job_id,
-                    error=exc,
-                    settings=settings,
-                )
-                retry_delay = action.retry_delay_seconds if action.requeued else None
-
-        if retry_delay is not None:
-            asyncio.create_task(_schedule_after(retry_delay), name=f"ingestion-worker-retry-{job_id}")
+            try:
+                async with SessionLocal() as failure_session:
+                    await handle_job_failure(
+                        failure_session,
+                        job_id=job_id,
+                        error=exc,
+                        settings=settings,
+                    )
+            except Exception:
+                logger.exception("Unable to record ingestion failure; recovery will reclaim the job")
+                await asyncio.sleep(1)

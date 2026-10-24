@@ -26,7 +26,9 @@ class CostCalculator:
         settings = settings or get_settings()
         path = Path(settings.model_pricing_config)
         if not path.is_absolute():
-            path = (Path(__file__).resolve().parents[3] / path).resolve()
+            backend_root = Path(__file__).resolve().parents[2]
+            candidates = [backend_root / path, backend_root.parent / path]
+            path = next((candidate for candidate in candidates if candidate.exists()), candidates[0]).resolve()
 
         if not path.exists():
             return cls(entries=[])

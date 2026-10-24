@@ -3,7 +3,7 @@
 setup: setup-backend setup-frontend
 
 setup-backend:
-	cd backend && if command -v uv >/dev/null 2>&1; then uv venv && uv sync; else python3 -m pip install -e ".[dev]"; fi
+	cd backend && if command -v uv >/dev/null 2>&1; then uv venv && uv sync --extra dev; else python3 -m pip install -e ".[dev]"; fi
 
 setup-frontend:
 	cd frontend && if command -v pnpm >/dev/null 2>&1; then pnpm install; else npm install; fi
@@ -24,4 +24,4 @@ db-downgrade:
 	cd backend && if command -v uv >/dev/null 2>&1; then uv run alembic downgrade -1; else python3 -m alembic downgrade -1; fi
 
 test:
-	cd backend && if command -v uv >/dev/null 2>&1; then uv run pytest; else python3 -m pytest; fi
+	cd backend && if command -v uv >/dev/null 2>&1; then uv run --extra dev pytest; else python3 -m pytest; fi

@@ -27,7 +27,8 @@ jobs:
         working-directory: backend
     env:
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/selfrag
-      ALEMBIC_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/selfrag
+      TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/selfrag
+      ALEMBIC_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/selfrag
       PROMETHEUS_ENABLED: "true"
       LOG_LEVEL: INFO
     steps:
@@ -54,6 +55,8 @@ jobs:
         with:
           node-version: "20"
       - name: Install dependencies
-        run: npm install
+        run: npm ci
+      - name: Run frontend regression tests
+        run: npm test
       - name: Build frontend
         run: npm run build

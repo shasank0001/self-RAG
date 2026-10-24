@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.dependencies import get_current_user
+from app.auth.dependencies import get_current_user, require_operator
 from app.db.session import get_db_session
 from app.models.usage_rollup import UsageRollup
 from app.models.user import User
@@ -41,7 +41,7 @@ async def list_usage_rollups(
     day: date | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     session: AsyncSession = Depends(get_db_session),
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_operator),
 ) -> list[UsageRollupResponse]:
     query = select(UsageRollup)
     if provider:

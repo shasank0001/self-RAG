@@ -8,14 +8,14 @@ export type SSEEvent = {
 };
 
 export type SSEHandlers = {
-  onEvent: (event: SSEEvent) => void;
+  onEvent: (event: SSEEvent) => void | Promise<void>;
   onUnknownEvent?: (event: SSEEvent) => void;
 };
 
 function toLines(buffer: string): { lines: string[]; rest: string } {
   const parts = buffer.split("\n");
   const rest = parts.pop() ?? "";
-  return { lines: parts, rest };
+  return { lines: parts.map((line) => line.replace(/\r$/, "")), rest };
 }
 
 function parseEventFrame(frame: string): SSEEvent | null {
@@ -62,12 +62,13 @@ export async function parseSSEStream(
   const decoder = new TextDecoder();
   let textBuffer = "";
   let frameBuffer = "";
+  const onAbort = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
     while (true) {
       if (signal?.aborted) {
-        await reader.cancel();
-        break;
+        throw new DOMException("Stream cancelled", "AbortError");
       }
 
       const { value, done } = await reader.read();
@@ -86,21 +87,23 @@ export async function parseSSEStream(
           if (!parsed) {
             continue;
           }
-          handlers.onEvent(parsed);
+          await handlers.onEvent(parsed);
+          if (parsed.event === "done" || parsed.event === "error") {
+            await reader.cancel();
+            return;
+          }
         } else {
           frameBuffer = frameBuffer ? `${frameBuffer}\n${line}` : line;
         }
       }
     }
 
-    const trailing = frameBuffer.trim();
-    if (trailing) {
-      const parsed = parseEventFrame(trailing);
-      if (parsed) {
-        handlers.onEvent(parsed);
-      }
+    if (signal?.aborted) {
+      throw new DOMException("Stream cancelled", "AbortError");
     }
+    throw new Error("Stream ended before a terminal event");
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     reader.releaseLock();
   }
 }

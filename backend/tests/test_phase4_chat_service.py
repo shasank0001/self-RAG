@@ -57,8 +57,9 @@ async def test_chat_turn_persists_retrieval_mode_citations_and_provider_metadata
         assert owner_user_id == user.id
         return chat_session_record
 
-    async def fake_list_owned_bins(_session, *, owner_user_id, bin_ids):
-        assert owner_user_id == user.id
+    async def fake_list_owned_bins(_session, *, user_id, bin_ids, workspace_id):
+        assert user_id == user.id
+        assert workspace_id is None
         return [
             SimpleNamespace(
                 id=selected_bin_id,
@@ -106,7 +107,7 @@ async def test_chat_turn_persists_retrieval_mode_citations_and_provider_metadata
         )
 
     monkeypatch.setattr(chat_service, "require_session_owner", fake_require_session_owner)
-    monkeypatch.setattr(chat_service, "list_owned_bins", fake_list_owned_bins)
+    monkeypatch.setattr(chat_service, "validate_session_bins", fake_list_owned_bins)
     monkeypatch.setattr(chat_service, "run_self_rag_graph", fake_run_graph)
 
     result = await chat_service.run_chat_turn(
@@ -150,7 +151,7 @@ async def test_chat_turn_raises_bad_request_for_alignment_errors(monkeypatch) ->
     async def fake_require_session_owner(_session, *, session_id, owner_user_id):
         return chat_session_record
 
-    async def fake_list_owned_bins(_session, *, owner_user_id, bin_ids):
+    async def fake_list_owned_bins(_session, *, user_id, bin_ids, workspace_id):
         return []
 
     async def fake_run_graph(*, runtime, user_query, selected_bins):
@@ -171,7 +172,7 @@ async def test_chat_turn_raises_bad_request_for_alignment_errors(monkeypatch) ->
         )
 
     monkeypatch.setattr(chat_service, "require_session_owner", fake_require_session_owner)
-    monkeypatch.setattr(chat_service, "list_owned_bins", fake_list_owned_bins)
+    monkeypatch.setattr(chat_service, "validate_session_bins", fake_list_owned_bins)
     monkeypatch.setattr(chat_service, "run_self_rag_graph", fake_run_graph)
 
     with pytest.raises(BadRequestError):
@@ -202,7 +203,7 @@ async def test_chat_turn_raises_upstream_error_for_provider_failures(monkeypatch
     async def fake_require_session_owner(_session, *, session_id, owner_user_id):
         return chat_session_record
 
-    async def fake_list_owned_bins(_session, *, owner_user_id, bin_ids):
+    async def fake_list_owned_bins(_session, *, user_id, bin_ids, workspace_id):
         return []
 
     async def fake_run_graph(*, runtime, user_query, selected_bins):
@@ -223,7 +224,7 @@ async def test_chat_turn_raises_upstream_error_for_provider_failures(monkeypatch
         )
 
     monkeypatch.setattr(chat_service, "require_session_owner", fake_require_session_owner)
-    monkeypatch.setattr(chat_service, "list_owned_bins", fake_list_owned_bins)
+    monkeypatch.setattr(chat_service, "validate_session_bins", fake_list_owned_bins)
     monkeypatch.setattr(chat_service, "run_self_rag_graph", fake_run_graph)
 
     with pytest.raises(UpstreamError):

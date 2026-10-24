@@ -1,6 +1,7 @@
 import { Show, SignInButton, SignUpButton, UserButton } from "@clerk/react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 
+import { WorkspaceSwitcher } from "@/components/WorkspaceSwitcher";
 import { useChatStore } from "@/store/chatStore";
 
 const navItems = [
@@ -19,6 +20,7 @@ export default function App() {
     <div className={isChatRoute ? "app-shell is-chat-route" : "app-shell"}>
       <header className="topbar">
         <h1>Self-RAG Atlas</h1>
+        <WorkspaceSwitcher />
         <nav>
           {navItems.slice(0, 1).map((item) => (
             <NavLink

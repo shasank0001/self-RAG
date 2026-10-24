@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -24,11 +25,20 @@ from app.models.user import User
 from app.observability.events import LogEvent
 from app.pipeline.graph import stream_self_rag_graph
 from app.pipeline.state import GraphState, NodeOutcome
-from app.services.authorization import require_session_owner
+from app.services.authorization import require_session_owner, validate_session_bins
 from app.services.chat_service import persist_chat_turn_result, prepare_chat_turn, run_chat_turn
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 logger = logging.getLogger(__name__)
+_background_stream_tasks: set[asyncio.Task[None]] = set()
+
+
+async def shutdown_chat_streams() -> None:
+    tasks = list(_background_stream_tasks)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
 
 THINKING_LABELS: dict[str, str] = {
     "retrieval_decision": "Selecting retrieval mode",
@@ -49,8 +59,8 @@ class StreamEvent(BaseModel):
 
 class ChatTurnRequest(BaseModel):
     message: str | None = Field(default=None, min_length=1)
-    bin_ids: list[UUID] | None = None
-    cursor: str | None = None
+    bin_ids: list[UUID] | None = Field(default=None, max_length=500)
+    cursor: str | None = Field(default=None, max_length=200)
 
 
 class ChatTurnResponse(BaseModel):
@@ -146,13 +156,10 @@ def _build_post_graph_events(
         thinking_steps=thinking_steps,
     )
     chunks = _chunk_text(graph_state.final_answer or "")
-    heartbeat_every = max(1, heartbeat_interval_ms // 250)
 
     events: list[StreamEvent] = []
-    for index, chunk in enumerate(chunks, start=1):
+    for chunk in chunks:
         events.append(StreamEvent(id="", event="token", data={"text": chunk}, ts=_now_iso()))
-        if index % heartbeat_every == 0 and index < len(chunks):
-            events.append(StreamEvent(id="", event="heartbeat", data={"status": "alive"}, ts=_now_iso()))
 
     events.append(
         StreamEvent(
@@ -407,11 +414,16 @@ async def _load_resume_events(
             ChatMessage.session_id == session_id,
             ChatMessage.user_id == current_user.id,
             ChatMessage.role == MessageRole.ASSISTANT,
-        )
+        ).execution_options(populate_existing=True)
     )
     assistant_message = result.scalar_one_or_none()
     if assistant_message is None:
         raise BadRequestError(code="cursor_invalid", message="Resume cursor is stale or invalid")
+
+    chat_session = await require_session_owner(session, session_id=session_id, owner_user_id=current_user.id)
+    if getattr(chat_session, "workspace_id", None) is not None:
+        await validate_session_bins(session, user_id=current_user.id, bin_ids=assistant_message.bin_ids_used,
+            workspace_id=chat_session.workspace_id)
 
     metadata = assistant_message.provider_metadata if isinstance(assistant_message.provider_metadata, dict) else {}
     stream_payload = metadata.get("stream")
@@ -423,14 +435,41 @@ async def _load_resume_events(
     except ValueError as exc:
         raise BadRequestError(code="cursor_invalid", message="Resume cursor is stale or invalid") from exc
 
-    if not events:
+    running = stream_payload.get("status") == "running"
+    if running and assistant_message.updated_at is not None and (datetime.now(UTC) - assistant_message.updated_at).total_seconds() >= 120:
+        event = _error_event(event_id=f"{assistant_message_id}:{len(events) + 1}", code="stream_interrupted", message="The server stopped before this turn finished")
+        events.append(event)
+        assistant_message.provider_metadata = {**metadata, "stream": {
+            **stream_payload, "status": "failed", "events": [item.model_dump(mode="json") for item in events],
+        }}
+        running = False
+
+    if not events and not running:
         raise BadRequestError(code="cursor_invalid", message="Resume cursor is stale or invalid")
 
     max_sequence = len(events)
-    if sequence_number >= max_sequence:
+    if sequence_number > max_sequence or (sequence_number == max_sequence and not running):
         raise BadRequestError(code="cursor_invalid", message="Resume cursor is stale or invalid")
 
+    await session.commit()
     return events[sequence_number:]
+
+
+async def _persist_stream_error(message_id: UUID, event: StreamEvent) -> StreamEvent:
+    try:
+        async with SessionLocal() as session:
+            result = await session.execute(select(ChatMessage).where(ChatMessage.id == message_id))
+            record = result.scalar_one_or_none()
+            if record is not None:
+                events = list(record.provider_metadata.get("stream", {}).get("events", []))
+                event = event.model_copy(update={"id": f"{message_id}:{len(events) + 1}"})
+                record.provider_metadata = {**record.provider_metadata, "stream": {
+                    "status": "failed", "events": [*events, event.model_dump(mode="json")],
+                }}
+                await session.commit()
+    except Exception:
+        logger.exception("Unable to persist failed stream", extra={"assistant_message_id": str(message_id)})
+    return event
 
 
 @router.post(
@@ -450,13 +489,19 @@ async def create_chat_turn(
     heartbeat_interval_ms = max(settings.chat_stream_heartbeat_interval_ms, 1)
     current_user_id = current_user.id
 
-    async def generate():
+    assistant_message_id = uuid4()
+    company_stream = False
+
+    async def produce() -> AsyncIterator[str]:
+        nonlocal company_stream
+        assistant_record: ChatMessage | None = None
         try:
             with bind_request_context(chat_id=str(session_id)):
                 logger.info(LogEvent.SSE_STREAM_STARTED, extra={"chat_id": str(session_id)})
                 async with SessionLocal() as stream_session:
                     stream_user = User(id=current_user_id, clerk_user_id=current_user.clerk_user_id, email=current_user.email)
-                    await require_session_owner(stream_session, session_id=session_id, owner_user_id=current_user_id)
+                    owned_session = await require_session_owner(stream_session, session_id=session_id, owner_user_id=current_user_id)
+                    company_stream = getattr(owned_session, "workspace_id", None) is not None
                     effective_cursor = payload.cursor or last_event_id
 
                     if effective_cursor:
@@ -464,21 +509,20 @@ async def create_chat_turn(
                             LogEvent.SSE_STREAM_RESUMED,
                             extra={"chat_id": str(session_id), "cursor": effective_cursor},
                         )
-                        replay_events = await _load_resume_events(
-                            stream_session,
-                            current_user=stream_user,
-                            session_id=session_id,
-                            cursor=effective_cursor,
-                        )
-                        for item in replay_events:
-                            await asyncio.sleep(0)
-                            yield _encode_sse(item)
-                            if item.event == "done":
-                                logger.info(
-                                    LogEvent.SSE_STREAM_DONE,
-                                    extra={"chat_id": str(session_id), "assistant_message_id": item.id.split(":", 1)[0]},
-                                )
-                        return
+                        idle_seconds = 0.0
+                        while True:
+                            replay_events = await _load_resume_events(
+                                stream_session, current_user=stream_user, session_id=session_id, cursor=effective_cursor,
+                            )
+                            for item in replay_events:
+                                yield _encode_sse(item)
+                                effective_cursor = item.id
+                                if item.event in {"done", "error"}:
+                                    return
+                            idle_seconds = 0.0 if replay_events else idle_seconds + 0.1
+                            if idle_seconds >= 120:
+                                raise BadRequestError(code="stream_interrupted", message="The unfinished turn was interrupted; send a new message")
+                            await asyncio.sleep(0.1)
 
                     if payload.message is None or not payload.message.strip():
                         raise BadRequestError(code="message_required", message="Message is required when cursor is not provided")
@@ -492,7 +536,15 @@ async def create_chat_turn(
                         active_bin_ids=payload.bin_ids,
                     )
 
-                    assistant_message_id = uuid4()
+                    assistant_record = ChatMessage(
+                        id=assistant_message_id, session_id=session_id, user_id=current_user_id,
+                        role=MessageRole.ASSISTANT, content="", bin_ids_used=prepared_turn.selected_bin_ids,
+                        created_at=datetime.now(UTC),
+                        retrieval_mode=None, citations=[], prompt_versions={},
+                        provider_metadata={"stream": {"events": [], "status": "running"}},
+                    )
+                    stream_session.add(assistant_record)
+                    await stream_session.commit()
                     next_sequence = 1
                     thinking_events: list[StreamEvent] = []
                     thinking_steps: list[dict[str, Any]] = []
@@ -505,6 +557,8 @@ async def create_chat_turn(
                         user_query=payload.message,
                         selected_bins=prepared_turn.selected_bins,
                     ):
+                        if getattr(prepared_turn.chat_session, "workspace_id", None) is not None:
+                            await check_delivery_access()
                         if mode == "values" and isinstance(data, dict):
                             last_graph_state_payload = data
                             continue
@@ -524,7 +578,10 @@ async def create_chat_turn(
                         next_sequence += 1
                         thinking_events.append(thinking_event)
                         thinking_steps.append({**thinking_event.data, "ts": thinking_event.ts})
-                        await asyncio.sleep(0)
+                        assistant_record.provider_metadata = {"stream": {
+                            "events": [item.model_dump(mode="json") for item in thinking_events], "status": "running",
+                        }}
+                        await stream_session.commit()
                         yield _encode_sse(thinking_event)
 
                     if last_graph_state_payload is None:
@@ -550,6 +607,7 @@ async def create_chat_turn(
                         assistant_message_id=assistant_message_id,
                         thinking_steps=thinking_steps,
                         stream_events=[item.model_dump(mode="json") for item in all_events],
+                        assistant_record=assistant_record,
                     )
 
                     for item in post_graph_events:
@@ -561,6 +619,8 @@ async def create_chat_turn(
                                 extra={"chat_id": str(session_id), "assistant_message_id": item.id.split(":", 1)[0]},
                             )
         except asyncio.CancelledError:
+            if assistant_record is not None:
+                await _persist_stream_error(assistant_message_id, _error_event(event_id="", code="stream_interrupted", message="The server stopped before this turn finished"))
             return
         except AppError as exc:
             logger.warning(
@@ -568,18 +628,83 @@ async def create_chat_turn(
                 extra={"chat_id": str(session_id), "error_code": exc.code, "reason": exc.message},
             )
             event_id = payload.cursor or last_event_id or "error:0"
-            yield _encode_sse(_error_event(event_id=event_id, code=exc.code, message=exc.message, details=exc.details))
+            event = _error_event(event_id=event_id, code=exc.code, message=exc.message, details=exc.details)
+            if assistant_record is not None:
+                event = await _persist_stream_error(assistant_message_id, event)
+            yield _encode_sse(event)
         except Exception as exc:  # noqa: BLE001
             logger.exception(LogEvent.SSE_STREAM_ERROR, extra={"chat_id": str(session_id)})
             event_id = payload.cursor or last_event_id or "error:0"
-            yield _encode_sse(
-                _error_event(
-                    event_id=event_id,
-                    code="stream_unexpected_error",
-                    message="Unexpected stream failure",
-                    details={"reason": str(exc)},
-                )
-            )
+            event = _error_event(event_id=event_id, code="stream_unexpected_error", message="Unexpected stream failure")
+            if assistant_record is not None:
+                event = await _persist_stream_error(assistant_message_id, event)
+            yield _encode_sse(event)
+
+    async def check_delivery_access() -> None:
+        if not company_stream:
+            return
+        async with SessionLocal() as access_session:
+            chat_session = await require_session_owner(access_session, session_id=session_id, owner_user_id=current_user_id)
+            if getattr(chat_session, "workspace_id", None) is not None:
+                if payload.cursor or last_event_id:
+                    try:
+                        message_id, _ = _cursor_parts(payload.cursor or last_event_id)
+                    except (ValueError, TypeError):
+                        raise BadRequestError(code="cursor_invalid", message="Resume cursor is invalid")
+                else:
+                    message_id = assistant_message_id
+                record = await access_session.get(ChatMessage, message_id)
+                if record is not None:
+                    await validate_session_bins(access_session, user_id=current_user_id,
+                        bin_ids=record.bin_ids_used, workspace_id=chat_session.workspace_id)
+
+    async def generate() -> AsyncIterator[str]:
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+        async def pump() -> None:
+            try:
+                async for frame in produce():
+                    await queue.put(frame)
+            finally:
+                await queue.put(None)
+
+        task = asyncio.create_task(pump(), name=f"chat-turn-{assistant_message_id}")
+        _background_stream_tasks.add(task)
+        task.add_done_callback(_background_stream_tasks.discard)
+        cursor = payload.cursor or last_event_id or f"{assistant_message_id}:0"
+        try:
+            while True:
+                try:
+                    frame = await asyncio.wait_for(queue.get(), heartbeat_interval_ms / 1000)
+                except asyncio.TimeoutError:
+                    try:
+                        await check_delivery_access()
+                    except AppError:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                        yield _encode_sse(_error_event(event_id=cursor, code="access_changed",
+                            message="Access changed. Refresh your workspace before continuing."))
+                        return
+                    yield _encode_sse(StreamEvent(id=cursor, event="heartbeat", data={"status": "alive"}, ts=_now_iso()))
+                    continue
+                if frame is None:
+                    await task
+                    return
+                cursor = frame.split("\nid: ", 1)[1].split("\n", 1)[0]
+                try:
+                    await check_delivery_access()
+                except AppError:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    yield _encode_sse(_error_event(event_id=cursor, code="access_changed",
+                        message="Access changed. Refresh your workspace before continuing."))
+                    return
+                yield frame
+        finally:
+            # Replay is disposable; the original producer survives client disconnects.
+            if payload.cursor or last_event_id:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     return StreamingResponse(
         generate(),

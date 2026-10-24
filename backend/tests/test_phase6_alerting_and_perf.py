@@ -130,7 +130,7 @@ def test_alert_rules_trigger_and_recover_in_controlled_mode() -> None:
 
 
 def test_stream_cursor_monotonicity_under_replay() -> None:
-    from app.api.v1.routes.chat import StreamEvent, _with_cursor
+    from app.api.v1.routes.chat import StreamEvent, _sequence_events
 
     assistant_message_id = "11111111-1111-1111-1111-111111111111"
     events = [
@@ -140,7 +140,7 @@ def test_stream_cursor_monotonicity_under_replay() -> None:
     ]
     from uuid import UUID
 
-    assigned = _with_cursor(assistant_message_id=UUID(assistant_message_id), events=events)
+    assigned = _sequence_events(assistant_message_id=UUID(assistant_message_id), events=events)
     ids = [event.id for event in assigned]
     assert ids == [
         f"{assistant_message_id}:1",

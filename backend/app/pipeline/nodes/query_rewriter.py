@@ -38,19 +38,6 @@ async def query_rewriter_node(
     if not rewritten_query:
         rewritten_query = state.active_query
 
-    if current_attempt >= max_attempts:
-        return {
-            "rewrite_attempts": current_attempt,
-            "rewritten_query": rewritten_query,
-            "next_step": NodeOutcome.GENERATE,
-            "provider_trace": [*state.provider_trace, *response.trace],
-            "prompt_versions": {
-                **state.prompt_versions,
-                prompt_spec.id: prompt_spec.version,
-            },
-            "edge_transitions": [*state.edge_transitions, "query_rewriter:cap_reached_generate"],
-        }
-
     return {
         "rewrite_attempts": current_attempt,
         "rewritten_query": rewritten_query,

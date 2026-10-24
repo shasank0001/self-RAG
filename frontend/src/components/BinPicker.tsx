@@ -13,7 +13,12 @@ type BinPickerProps = {
   disabled?: boolean;
 };
 
-export function BinPicker({ bins, selectedBinIds, onChange, disabled = false }: BinPickerProps) {
+export function BinPicker({
+  bins,
+  selectedBinIds,
+  onChange,
+  disabled = false,
+}: BinPickerProps) {
   const selectedSet = useMemo(() => new Set(selectedBinIds), [selectedBinIds]);
 
   const toggle = (binId: string) => {
@@ -34,7 +39,12 @@ export function BinPicker({ bins, selectedBinIds, onChange, disabled = false }: 
         {bins.map((bin) => {
           const checked = selectedSet.has(bin.id);
           return (
-            <label key={bin.id} className={checked ? "bin-picker-item is-active" : "bin-picker-item"}>
+            <label
+              key={bin.id}
+              className={
+                checked ? "bin-picker-item is-active" : "bin-picker-item"
+              }
+            >
               <input
                 type="checkbox"
                 checked={checked}
@@ -47,8 +57,26 @@ export function BinPicker({ bins, selectedBinIds, onChange, disabled = false }: 
           );
         })}
       </div>
+      {selectedBinIds.some((id) => !bins.some((bin) => bin.id === id)) ? (
+        <p role="status" className="bin-picker-summary">
+          Some selected bins are not in this list. Clear the selection to choose
+          accessible sources again.
+        </p>
+      ) : null}
+      {selectedBinIds.length ? (
+        <button
+          type="button"
+          className="bin-picker-clear"
+          disabled={disabled}
+          onClick={() => onChange([])}
+        >
+          Clear selected bins
+        </button>
+      ) : null}
       <p className="bin-picker-summary">
-        {selectedBinIds.length > 0 ? `${selectedBinIds.length} bins selected` : "No bins selected (parametric mode)"}
+        {selectedBinIds.length > 0
+          ? `${selectedBinIds.length} bins selected`
+          : "No bins selected (parametric mode)"}
       </p>
     </section>
   );

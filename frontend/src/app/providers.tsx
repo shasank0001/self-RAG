@@ -1,24 +1,7 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { type PropsWithChildren, useState } from "react";
-
+import { type PropsWithChildren } from "react";
 import { AuthProvider } from "@/lib/auth/provider";
+import { WorkspaceProvider } from "@/lib/workspace/context";
 
 export function AppProviders({ children }: PropsWithChildren) {
-  const [queryClient] = useState(
-    () =>
-      new QueryClient({
-        defaultOptions: {
-          queries: {
-            refetchOnWindowFocus: false,
-            retry: 1,
-          },
-        },
-      }),
-  );
-
-  return (
-    <AuthProvider>
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-    </AuthProvider>
-  );
+  return <AuthProvider><WorkspaceProvider>{children}</WorkspaceProvider></AuthProvider>;
 }
