@@ -119,14 +119,14 @@ We are evolving `self-RAG` from a workspace RAG chat app into an **Agent Knowled
 
 ---
 
-### Phase 5 — Two-Way A2A Protocol + Companion Demo Agent ⏳ PLANNED
-- **Inbound A2A Server:**
-  - Publish `/.well-known/agent.json` Agent Card and `/a2a` JSON-RPC endpoint (task submit, get status, SSE stream) backed by our LangGraph Self-RAG agent + `Principal` auth.
-- **Outbound A2A Delegation:**
-  - `a2a_peers` table per workspace (name, agent_card_url, encrypted auth header, enabled flag, cached capabilities).
-  - Outbound A2A LangGraph tool with human-in-the-loop approval option before sending workspace context to an external agent.
-- **Built-in Demo Companion Agent:**
-  - Lightweight standalone service (`companion-agent/` in `docker-compose.yml`, e.g., Live Web & Docs Research A2A Agent) publishing its own `/.well-known/agent.json` so `docker compose up` demos real A2A delegation out of the box.
+### Phase 5 — Two-Way A2A Protocol + Companion Demo Agent ✅ COMPLETED
+- [x] **Inbound A2A Server:**
+  - Published public Agent Card at `/.well-known/agent.json` and `/.well-known/agent-card.json` plus authenticated `/a2a` JSON-RPC 2.0 endpoint (`message/send`, `message/stream` SSE, `tasks/get`, `tasks/cancel`) backed by `A2ATask`, `Principal` auth, and `invoke_knowledge_search` in [server.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/a2a/server.py).
+- [x] **Outbound A2A Delegation & Peers API:**
+  - Added `A2APeer` and `A2ATask` models ([a2a.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/models/a2a.py)), reversible migration [20261201_0011_a2a.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/alembic/versions/20261201_0011_a2a.py), SSRF-hardened discovery/delegation client ([client.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/a2a/client.py)), and RBAC-scoped peers API with human-in-the-loop approval guard ([a2a_peers.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/api/v1/routes/a2a_peers.py)).
+- [x] **Built-in Demo Companion Agent & UI:**
+  - Added standalone [companion-agent/app.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/companion-agent/app.py) + Dockerfile wired into [docker-compose.yml](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/docker-compose.yml) on port `8010`.
+  - Added [A2APeersPanel.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/components/A2APeersPanel.tsx) under the `"Agents (A2A)"` tab in [SettingsPage.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/pages/SettingsPage.tsx).
 
 ---
 
