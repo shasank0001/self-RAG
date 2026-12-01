@@ -29,12 +29,18 @@ def create_celery_app() -> Celery:
         task_routes={
             "app.worker.tasks.process_ingestion_job": {"queue": "ingestion"},
             "app.worker.tasks.recover_abandoned_ingestion_jobs": {"queue": "ingestion"},
+            "app.worker.tasks.sync_connector_task": {"queue": "connectors"},
+            "app.worker.tasks.schedule_due_connector_syncs": {"queue": "connectors"},
         },
         beat_schedule={
             "recover-abandoned-ingestion-jobs": {
                 "task": "app.worker.tasks.recover_abandoned_ingestion_jobs",
                 "schedule": 60.0,
-            }
+            },
+            "schedule-due-connector-syncs": {
+                "task": "app.worker.tasks.schedule_due_connector_syncs",
+                "schedule": float(settings.connector_sync_poll_minutes * 60),
+            },
         },
     )
     return app

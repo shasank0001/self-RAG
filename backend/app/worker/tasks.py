@@ -10,7 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
+from app.models.connector import SyncTrigger
 from app.models.ingestion_job import IngestionJob, IngestionStatus
+from app.services.connectors.base import ConnectorError
+from app.services.connectors.sync_engine import find_due_connector_ids, run_connector_sync
 from app.services.ingestion.service import (
     _apply_transition,
     handle_job_failure,
@@ -111,3 +114,76 @@ def process_ingestion_job(job_id: str) -> dict[str, object]:
 @celery_app.task(name="app.worker.tasks.recover_abandoned_ingestion_jobs")
 def recover_abandoned_ingestion_jobs() -> dict[str, int]:
     return asyncio.run(_recover_abandoned_async())
+
+
+async def _run_connector_sync_async(
+    connector_id: UUID,
+    trigger: SyncTrigger,
+    sync_run_id: UUID | None,
+) -> dict[str, object]:
+    settings = get_settings()
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        vector_index = (
+            PgVectorIndex(session_factory=session_factory)
+            if settings.vector_index_backend.lower() == "pgvector"
+            else build_vector_index(settings)
+        )
+        async with session_factory() as session:
+            run = await run_connector_sync(
+                session,
+                connector_id=connector_id,
+                trigger=trigger,
+                sync_run_id=sync_run_id,
+                vector_index=vector_index,
+                settings=settings,
+            )
+            return {
+                "connector_id": str(connector_id),
+                "sync_run_id": str(run.id),
+                "status": run.status.value,
+                "items_added": run.items_added,
+                "items_updated": run.items_updated,
+                "items_deleted": run.items_deleted,
+                "items_skipped": run.items_skipped,
+            }
+    finally:
+        await engine.dispose()
+
+
+async def _schedule_due_connectors_async() -> dict[str, int]:
+    settings = get_settings()
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            due_ids = await find_due_connector_ids(session)
+        for connector_id in due_ids:
+            sync_connector_task.delay(str(connector_id), SyncTrigger.SCHEDULED.value, None)
+        return {"dispatched": len(due_ids)}
+    finally:
+        await engine.dispose()
+
+
+@celery_app.task(bind=True, max_retries=4, name="app.worker.tasks.sync_connector_task")
+def sync_connector_task(
+    self,
+    connector_id: str,
+    trigger: str = "manual",
+    sync_run_id: str | None = None,
+) -> dict[str, object]:
+    parsed_trigger = SyncTrigger(trigger) if trigger in {"manual", "scheduled"} else SyncTrigger.MANUAL
+    parsed_run_id = UUID(sync_run_id) if sync_run_id else None
+    try:
+        return asyncio.run(_run_connector_sync_async(UUID(connector_id), parsed_trigger, parsed_run_id))
+    except ConnectorError as exc:
+        if exc.retriable:
+            countdown = exc.retry_after_seconds or (15 * (2 ** self.request.retries))
+            raise self.retry(exc=exc, countdown=min(countdown, 600))
+        raise
+
+
+@celery_app.task(name="app.worker.tasks.schedule_due_connector_syncs")
+def schedule_due_connector_syncs() -> dict[str, int]:
+    return asyncio.run(_schedule_due_connectors_async())

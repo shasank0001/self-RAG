@@ -1,0 +1,281 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from hashlib import sha256
+from typing import Any
+
+import httpx
+
+from app.core.http_client import managed_http_client
+from app.models.item import ItemSourceType
+from app.services.connectors.base import ConnectorError, ExternalDocument, FetchResult
+
+GDRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+
+_GOOGLE_EXPORT_TYPES: dict[str, tuple[str, str, str]] = {
+    "application/vnd.google-apps.document": ("text/markdown", "text/markdown", ".md"),
+    "application/vnd.google-apps.spreadsheet": ("text/csv", "text/plain", ".txt"),
+    "application/vnd.google-apps.presentation": ("text/plain", "text/plain", ".txt"),
+}
+_SUPPORTED_DOWNLOAD_MIMES: dict[str, str] = {
+    "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+}
+
+
+def _parse_iso_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+    except ValueError:
+        return None
+
+
+class GoogleDriveConnector:
+    """Google Drive v3 connector using Drive Changes API for incremental delta sync and deletions."""
+
+    def __init__(self, *, config: dict[str, Any], credentials: dict[str, Any]) -> None:
+        self._config = config
+        self._credentials = dict(credentials)
+        self._access_token = str(credentials.get("access_token") or credentials.get("token") or "").strip()
+
+    async def _refresh_access_token(self, client: httpx.AsyncClient) -> str:
+        refresh_token = str(self._credentials.get("refresh_token") or "").strip()
+        client_id = str(self._credentials.get("client_id") or "").strip()
+        client_secret = str(self._credentials.get("client_secret") or "").strip()
+        if not (refresh_token and client_id and client_secret):
+            raise ConnectorError(
+                "Google Drive access token expired and refresh credentials are missing.",
+                retriable=False,
+                status_code=401,
+            )
+        response = await client.post(
+            GOOGLE_TOKEN_URL,
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+        )
+        if response.status_code >= 400:
+            raise ConnectorError("Failed to refresh Google Drive OAuth token.", retriable=False, status_code=401)
+        data = response.json()
+        new_token = str(data.get("access_token") or "").strip()
+        if not new_token:
+            raise ConnectorError("Google OAuth refresh response missing access_token.")
+        self._access_token = new_token
+        return new_token
+
+    async def _request(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        if not self._access_token:
+            await self._refresh_access_token(client)
+        url = f"{GDRIVE_API_BASE}{path}"
+        for attempt in range(2):
+            try:
+                response = await client.request(
+                    method,
+                    url,
+                    headers={"Authorization": f"Bearer {self._access_token}"},
+                    params=params,
+                )
+            except httpx.HTTPError as exc:
+                raise ConnectorError(f"Google Drive API network error: {exc}", retriable=True) from exc
+
+            if response.status_code == 401 and attempt == 0 and self._credentials.get("refresh_token"):
+                await self._refresh_access_token(client)
+                continue
+            if response.status_code == 429:
+                retry_after = int(response.headers.get("Retry-After", "30")) if str(response.headers.get("Retry-After", "")).isdigit() else 30
+                raise ConnectorError(
+                    "Google Drive API rate limit reached.",
+                    retriable=True,
+                    status_code=429,
+                    retry_after_seconds=retry_after,
+                )
+            if response.status_code in {401, 403}:
+                raise ConnectorError(
+                    "Google Drive credentials are invalid or lack file read permissions.",
+                    retriable=False,
+                    status_code=response.status_code,
+                )
+            if response.status_code >= 500:
+                raise ConnectorError(
+                    f"Google Drive server error ({response.status_code}).",
+                    retriable=True,
+                    status_code=response.status_code,
+                )
+            if response.status_code >= 400:
+                raise ConnectorError(
+                    f"Google Drive API error ({response.status_code}).",
+                    retriable=False,
+                    status_code=response.status_code,
+                )
+            return response
+
+        raise ConnectorError("Google Drive authentication failed after token refresh.")
+
+    async def validate_credentials(self) -> None:
+        if not self._access_token and not self._credentials.get("refresh_token"):
+            raise ConnectorError("Google Drive connector requires an 'access_token' or 'refresh_token'.")
+        async with managed_http_client(httpx.AsyncClient, timeout=15.0) as client:
+            await self._request(client, "GET", "/about", params={"fields": "user(emailAddress)"})
+
+    async def _download_file(self, client: httpx.AsyncClient, file_meta: dict[str, Any]) -> ExternalDocument | None:
+        file_id = str(file_meta.get("id") or "").strip()
+        mime_type = str(file_meta.get("mimeType") or "").strip()
+        name = str(file_meta.get("name") or file_id).strip()
+        web_url = str(file_meta.get("webViewLink") or "") or None
+        modified_at = _parse_iso_datetime(file_meta.get("modifiedTime"))
+
+        if mime_type in _GOOGLE_EXPORT_TYPES:
+            export_mime, stored_media, suffix = _GOOGLE_EXPORT_TYPES[mime_type]
+            response = await self._request(
+                client,
+                "GET",
+                f"/files/{file_id}/export",
+                params={"mimeType": export_mime},
+            )
+            text = response.text.strip()
+            if not text:
+                return None
+            source_name = name if name.lower().endswith(suffix) else f"{name[:180]}{suffix}"
+            return ExternalDocument(
+                external_id=file_id,
+                source_name=source_name[:255],
+                source_type=ItemSourceType.GDRIVE,
+                raw_text=text,
+                media_type=stored_media,
+                external_url=web_url,
+                source_updated_at=modified_at,
+                content_hash=sha256(text.encode("utf-8")).hexdigest(),
+            )
+
+        if mime_type in _SUPPORTED_DOWNLOAD_MIMES:
+            suffix = _SUPPORTED_DOWNLOAD_MIMES[mime_type]
+            response = await self._request(client, "GET", f"/files/{file_id}", params={"alt": "media"})
+            raw_bytes = response.content
+            if not raw_bytes:
+                return None
+            source_name = name if name.lower().endswith(suffix) else f"{name[:180]}{suffix}"
+            if mime_type in {"text/plain", "text/markdown"}:
+                text = raw_bytes.decode("utf-8", errors="replace").strip()
+                if not text:
+                    return None
+                return ExternalDocument(
+                    external_id=file_id,
+                    source_name=source_name[:255],
+                    source_type=ItemSourceType.GDRIVE,
+                    raw_text=text,
+                    media_type=mime_type,
+                    external_url=web_url,
+                    source_updated_at=modified_at,
+                    content_hash=sha256(text.encode("utf-8")).hexdigest(),
+                )
+            return ExternalDocument(
+                external_id=file_id,
+                source_name=source_name[:255],
+                source_type=ItemSourceType.GDRIVE,
+                file_bytes=raw_bytes,
+                media_type=mime_type,
+                external_url=web_url,
+                source_updated_at=modified_at,
+                content_hash=sha256(raw_bytes).hexdigest(),
+            )
+
+        return None
+
+    async def fetch_changes(self, cursor: str | None = None) -> FetchResult:
+        folder_id = str(self._config.get("folder_id") or "").strip() or None
+        max_files = max(1, min(int(self._config.get("max_files") or 50), 200))
+
+        documents: list[ExternalDocument] = []
+        deleted_ids: list[str] = []
+
+        async with managed_http_client(httpx.AsyncClient, timeout=30.0) as client:
+            if not cursor:
+                token_resp = await self._request(client, "GET", "/changes/startPageToken")
+                next_cursor = str(token_resp.json().get("startPageToken") or "") or None
+
+                query_parts = ["trashed = false"]
+                if folder_id:
+                    safe_folder = folder_id.replace("'", "\\'")
+                    query_parts.append(f"'{safe_folder}' in parents")
+
+                list_resp = await self._request(
+                    client,
+                    "GET",
+                    "/files",
+                    params={
+                        "q": " and ".join(query_parts),
+                        "pageSize": max_files,
+                        "fields": "files(id,name,mimeType,modifiedTime,webViewLink,trashed,parents)",
+                    },
+                )
+                files = list_resp.json().get("files") or []
+                for file_meta in files[:max_files]:
+                    if not isinstance(file_meta, dict):
+                        continue
+                    doc = await self._download_file(client, file_meta)
+                    if doc is not None:
+                        documents.append(doc)
+                return FetchResult(documents=documents, deleted_external_ids=[], next_cursor=next_cursor)
+
+            page_token: str | None = cursor
+            new_start_token: str | None = cursor
+            processed = 0
+            while page_token and processed < max_files:
+                changes_resp = await self._request(
+                    client,
+                    "GET",
+                    "/changes",
+                    params={
+                        "pageToken": page_token,
+                        "pageSize": min(100, max_files - processed),
+                        "includeRemoved": "true",
+                        "fields": "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,modifiedTime,webViewLink,trashed,parents))",
+                    },
+                )
+                payload = changes_resp.json()
+                for change in payload.get("changes") or []:
+                    if not isinstance(change, dict):
+                        continue
+                    file_id = str(change.get("fileId") or "").strip()
+                    if not file_id:
+                        continue
+                    file_meta = change.get("file") if isinstance(change.get("file"), dict) else None
+                    if change.get("removed") or (file_meta and file_meta.get("trashed")):
+                        deleted_ids.append(file_id)
+                        processed += 1
+                        continue
+                    if not file_meta:
+                        continue
+                    if folder_id:
+                        parents = file_meta.get("parents") or []
+                        if folder_id not in parents:
+                            continue
+                    doc = await self._download_file(client, file_meta)
+                    if doc is not None:
+                        documents.append(doc)
+                    processed += 1
+
+                if payload.get("newStartPageToken"):
+                    new_start_token = str(payload["newStartPageToken"])
+                page_token = payload.get("nextPageToken")
+
+            return FetchResult(
+                documents=documents,
+                deleted_external_ids=deleted_ids,
+                next_cursor=new_start_token,
+            )
