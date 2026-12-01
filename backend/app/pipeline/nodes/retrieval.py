@@ -11,6 +11,7 @@ from app.observability.metrics import get_metrics_registry
 from app.pipeline.state import GraphState, NodeOutcome, RetrievedDocument, RetrievalMode, SelectedBin
 from app.router.embedding_router import EmbeddingRouter
 from app.services.ingestion.vector_index import VectorIndex, VectorSearchMatch
+from app.services.retrieval.reranker import Reranker, build_reranker
 
 logger = logging.getLogger(__name__)
 metrics = get_metrics_registry()
@@ -102,6 +103,7 @@ async def retrieval_node(
     vector_index: VectorIndex,
     embedding_router: EmbeddingRouter,
     pipeline_config: SelfRagConfig,
+    reranker: Reranker | None = None,
 ) -> dict:
     if state.retrieval_mode == RetrievalMode.PARAMETRIC:
         return {
@@ -112,16 +114,31 @@ async def retrieval_node(
             "relevance_scores": {},
         }
 
-    top_k = pipeline_config.pipeline.retrieval.top_k_per_namespace
-    merged_top_n = pipeline_config.pipeline.retrieval.merged_top_n
+    retrieval_cfg = pipeline_config.pipeline.retrieval
+    top_k = retrieval_cfg.top_k_per_namespace
+    merged_top_n = retrieval_cfg.merged_top_n
+    hybrid_enabled = retrieval_cfg.hybrid_enabled
+    rrf_k = retrieval_cfg.rrf_k
+    reranker_enabled = retrieval_cfg.reranker_enabled
+    reranker_top_n = min(retrieval_cfg.reranker_top_n, merged_top_n)
 
-    logger.info(LogEvent.RETRIEVAL_STARTED, extra={"bin_count": len(state.selected_bins), "top_k": top_k})
+    logger.info(
+        LogEvent.RETRIEVAL_STARTED,
+        extra={
+            "bin_count": len(state.selected_bins),
+            "top_k": top_k,
+            "hybrid_enabled": hybrid_enabled,
+            "reranker_enabled": reranker_enabled,
+        },
+    )
     with start_span(
         "graph.retrieval",
         attributes={
             "bin_count": len(state.selected_bins),
             "top_k_per_namespace": top_k,
             "merged_top_n": merged_top_n,
+            "hybrid_enabled": hybrid_enabled,
+            "reranker_enabled": reranker_enabled,
         },
     ) as span:
         query_vector, resolution = await embedding_router.embed_query(query=state.active_query, selected_bins=state.selected_bins)
@@ -131,7 +148,17 @@ async def retrieval_node(
 
         async def _query_namespace(bin_item: SelectedBin) -> tuple[str, list[RetrievedDocument]]:
             namespace = bin_item.vector_namespace
-            matches = await vector_index.query(namespace=namespace, vector=query_vector, top_k=top_k)
+            hybrid_fn = getattr(vector_index, "query_hybrid", None)
+            if hybrid_enabled and callable(hybrid_fn) and state.active_query.strip():
+                matches = await hybrid_fn(
+                    namespace=namespace,
+                    vector=query_vector,
+                    query_text=state.active_query,
+                    top_k=top_k,
+                    rrf_k=rrf_k,
+                )
+            else:
+                matches = await vector_index.query(namespace=namespace, vector=query_vector, top_k=top_k)
             normalized: list[RetrievedDocument] = []
             for match in matches:
                 document = _to_retrieved_document(match, bin_lookup)
@@ -147,6 +174,13 @@ async def retrieval_node(
             grouped[group_key] = normalized
 
         merged = _round_robin_merge(grouped_matches=grouped, merged_top_n=merged_top_n)
+        if merged and reranker_enabled:
+            active_reranker = reranker or build_reranker(pipeline_config)
+            merged = await active_reranker.rerank(
+                query=state.active_query,
+                documents=merged,
+                top_n=reranker_top_n,
+            )
         relevance_scores = {item.chunk_id: item.score for item in merged}
 
         next_step = NodeOutcome.REWRITE if not merged else NodeOutcome.GENERATE

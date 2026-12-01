@@ -22,6 +22,12 @@ pipeline:
   retrieval:
     top_k_per_namespace: 5
     merged_top_n: 10
+    hybrid_enabled: true
+    rrf_k: 60
+    reranker_enabled: true
+    reranker_provider: lexical
+    reranker_model: rerank-english-v3.0
+    reranker_top_n: 8
 
 embedding:
   active_provider: openrouter

@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from math import sqrt
+import re
 from typing import Any
 from uuid import UUID
 
@@ -50,6 +51,75 @@ class VectorIndex:
         metadata_filter: dict[str, Any] | None = None,
     ) -> list[VectorSearchMatch]:
         raise NotImplementedError
+
+    async def query_hybrid(
+        self,
+        *,
+        namespace: str,
+        vector: list[float],
+        query_text: str,
+        top_k: int,
+        metadata_filter: dict[str, Any] | None = None,
+        rrf_k: int = 60,
+    ) -> list[VectorSearchMatch]:
+        _ = (query_text, rrf_k)
+        if metadata_filter is not None:
+            return await self.query(
+                namespace=namespace,
+                vector=vector,
+                top_k=top_k,
+                metadata_filter=metadata_filter,
+            )
+        return await self.query(namespace=namespace, vector=vector, top_k=top_k)
+
+
+_LEXICAL_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _lexical_score(query_text: str, metadata: dict[str, Any]) -> float:
+    query_terms = set(_LEXICAL_TOKEN_RE.findall(query_text.lower()))
+    if not query_terms:
+        return 0.0
+    haystack = f"{metadata.get('source_name', '')} {metadata.get('chunk_text', '') or metadata.get('text', '')}".lower()
+    doc_tokens = _LEXICAL_TOKEN_RE.findall(haystack)
+    if not doc_tokens:
+        return 0.0
+    doc_term_set = set(doc_tokens)
+    overlap = len(query_terms.intersection(doc_term_set))
+    if overlap == 0:
+        return 0.0
+    coverage = overlap / len(query_terms)
+    tf_boost = sum(min(doc_tokens.count(term), 5) for term in query_terms) / (len(query_terms) * 5.0)
+    return (0.75 * coverage) + (0.25 * tf_boost)
+
+
+def reciprocal_rank_fusion(
+    dense_matches: list[VectorSearchMatch],
+    lexical_matches: list[VectorSearchMatch],
+    *,
+    top_k: int,
+    rrf_k: int = 60,
+) -> list[VectorSearchMatch]:
+    """Fuse dense and lexical rankings with Reciprocal Rank Fusion (1 / (k + rank))."""
+    if top_k <= 0:
+        return []
+    k = max(rrf_k, 1)
+    fused_scores: dict[str, float] = {}
+    metadata_by_id: dict[str, dict[str, Any]] = {}
+
+    for rank, match in enumerate(dense_matches, start=1):
+        fused_scores[match.id] = fused_scores.get(match.id, 0.0) + (1.0 / (k + rank))
+        metadata_by_id.setdefault(match.id, dict(match.metadata))
+
+    for rank, match in enumerate(lexical_matches, start=1):
+        fused_scores[match.id] = fused_scores.get(match.id, 0.0) + (1.0 / (k + rank))
+        metadata_by_id.setdefault(match.id, dict(match.metadata))
+
+    ordered = sorted(fused_scores.items(), key=lambda entry: (-entry[1], entry[0]))[:top_k]
+    return [
+        VectorSearchMatch(id=match_id, score=round(score, 8), metadata=metadata_by_id[match_id])
+        for match_id, score in ordered
+    ]
 
 
 def _cosine_similarity(left: list[float], right: list[float]) -> float:
@@ -140,6 +210,46 @@ class InMemoryVectorIndex(VectorIndex):
         matches.sort(key=lambda item: (-item.score, item.id))
         await asyncio.sleep(0)
         return matches[:top_k]
+
+    async def query_hybrid(
+        self,
+        *,
+        namespace: str,
+        vector: list[float],
+        query_text: str,
+        top_k: int,
+        metadata_filter: dict[str, Any] | None = None,
+        rrf_k: int = 60,
+    ) -> list[VectorSearchMatch]:
+        candidate_k = max(top_k * 3, 15)
+        dense_matches = await self.query(
+            namespace=namespace,
+            vector=vector,
+            top_k=candidate_k,
+            metadata_filter=metadata_filter,
+        )
+        if not query_text.strip():
+            return dense_matches[:top_k]
+
+        bucket = self._store.get(namespace, {})
+        lexical_matches: list[VectorSearchMatch] = []
+        for payload in bucket.values():
+            if not _matches_filter(payload.metadata, metadata_filter):
+                continue
+            lex_score = _lexical_score(query_text, payload.metadata)
+            if lex_score > 0.0:
+                lexical_matches.append(
+                    VectorSearchMatch(id=payload.id, score=lex_score, metadata=dict(payload.metadata))
+                )
+        lexical_matches.sort(key=lambda item: (-item.score, item.id))
+        if not lexical_matches:
+            return dense_matches[:top_k]
+        return reciprocal_rank_fusion(
+            dense_matches,
+            lexical_matches[:candidate_k],
+            top_k=top_k,
+            rrf_k=rrf_k,
+        )
 
 
 class PgVectorIndex(VectorIndex):
@@ -249,6 +359,61 @@ class PgVectorIndex(VectorIndex):
             )
             for row in rows
         ]
+
+    async def query_hybrid(
+        self,
+        *,
+        namespace: str,
+        vector: list[float],
+        query_text: str,
+        top_k: int,
+        metadata_filter: dict[str, Any] | None = None,
+        rrf_k: int = 60,
+    ) -> list[VectorSearchMatch]:
+        if top_k <= 0:
+            return []
+        candidate_k = max(top_k * 3, 15)
+        dense_matches = await self.query(
+            namespace=namespace,
+            vector=vector,
+            top_k=candidate_k,
+            metadata_filter=metadata_filter,
+        )
+        if not query_text.strip():
+            return dense_matches[:top_k]
+
+        ts_query = func.plainto_tsquery("english", query_text)
+        rank_expr = func.ts_rank_cd(DocumentChunk.content_tsv, ts_query)
+        stmt = select(DocumentChunk.id, DocumentChunk.metadata_json, rank_expr.label("score")).where(
+            DocumentChunk.namespace == namespace,
+            DocumentChunk.content_tsv.op("@@")(ts_query),
+        )
+        if metadata_filter:
+            stmt = stmt.where(DocumentChunk.metadata_json.contains(metadata_filter))
+        stmt = stmt.order_by(rank_expr.desc(), DocumentChunk.id.asc()).limit(candidate_k)
+
+        try:
+            async with self._session_factory() as session:
+                rows = (await session.execute(stmt)).all()
+        except Exception as exc:
+            raise ExternalDependencyError(stage="query", message="Failed to query pgvector full-text index") from exc
+
+        lexical_matches = [
+            VectorSearchMatch(
+                id=str(row.id),
+                score=float(row.score) if row.score is not None else 0.0,
+                metadata=dict(row.metadata_json or {}),
+            )
+            for row in rows
+        ]
+        if not lexical_matches:
+            return dense_matches[:top_k]
+        return reciprocal_rank_fusion(
+            dense_matches,
+            lexical_matches,
+            top_k=top_k,
+            rrf_k=rrf_k,
+        )
 
 
 class PineconeVectorIndex(VectorIndex):

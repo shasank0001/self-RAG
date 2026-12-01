@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -73,6 +74,12 @@ class RetrievalConfig(BaseModel):
 
     top_k_per_namespace: int = 5
     merged_top_n: int = 10
+    hybrid_enabled: bool = True
+    rrf_k: int = 60
+    reranker_enabled: bool = True
+    reranker_provider: Literal["none", "lexical", "cohere"] = "lexical"
+    reranker_model: str = "rerank-english-v3.0"
+    reranker_top_n: int = 8
 
 
 class PipelineConfig(BaseModel):

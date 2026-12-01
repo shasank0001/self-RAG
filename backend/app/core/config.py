@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     cerebras_api_key: str = Field(default="", alias="CEREBRAS_API_KEY")
     cerebras_base_url: str = Field(default="https://api.cerebras.ai/v1", alias="CEREBRAS_BASE_URL")
     ollama_base_url: str = Field(default="http://localhost:11434", alias="OLLAMA_BASE_URL")
+    cohere_api_key: str = Field(default="", alias="COHERE_API_KEY")
 
     chunk_size: int = Field(default=1000, alias="CHUNK_SIZE")
     chunk_overlap: int = Field(default=200, alias="CHUNK_OVERLAP")
