@@ -74,18 +74,18 @@ We are evolving `self-RAG` from a workspace RAG chat app into an **Agent Knowled
 
 ---
 
-### Phase 2 — Retrieval Core, Real Streaming, LangGraph Memory Seam & Eval Ablations ⏳ PLANNED
-- **LLM Router Upgrade:** Add native tool calling (`tools`, `tool_choice`, `tool_calls`, `role="tool"`, `tool_call_id`), structured outputs, and true token streaming (`stream=True` with async token generator) to `llm_router.py`.
-- **Hybrid Search + Reranking:**
-  - Extend `PgVectorIndex` with `query_hybrid(namespace, vector, query_text, top_k, metadata_filter)` combining `pgvector` cosine similarity + Postgres `ts_rank_cd(content_tsv, plainto_tsquery(...))` via **Reciprocal Rank Fusion (RRF)**.
-  - Add pluggable `Reranker` interface (cross-encoder / LLM-reranker / Cohere API / no-op fallback) behind config flags.
-- **LangGraph Checkpointer + Memory Seam:**
-  - Compile LangGraph with `AsyncPostgresSaver` (multi-turn conversation history) and `AsyncPostgresStore` (cross-thread memory store seam) + step/token cost guardrails.
-  - Refactor Self-RAG graph so it can run both directly and as a callable `knowledge_search` tool/subgraph.
-- **Eval Harness & README Ablation Table:**
-  - Upgrade `backend/scripts/run_phase4_evals.py` to evaluate 4 modes (*Dense only*, *Hybrid RRF*, *Hybrid + Reranker*, *Full Self-RAG*) on Context Recall, Faithfulness, Abstention Accuracy, P50 Latency, and Cost, generating a Markdown ablation table.
-- **Frontend Streaming Timeline:**
-  - Key active stream state in `chatStore.ts` by `sessionId` and represent assistant turns as structured execution blocks (`thinking`, `retrieval`, `tool_call`, `tool_result`, `agent_handoff`, `text`, `citations`).
+### Phase 2 — Retrieval Core, Real Streaming, LangGraph Memory Seam & Eval Ablations ✅ COMPLETED
+- [x] **LLM Router Upgrade:** Added native tool calling (`ToolCall`, `ToolDefinition`, `role="tool"`, `tool_choice`, `response_format`) and true live token streaming (`stream=True` SSE / NDJSON + provider fallback before first token) in [state.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/state.py), [llm_router.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/router/llm_router.py), [answer_generator.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/nodes/answer_generator.py), [graph.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/graph.py), and [chat.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/api/v1/routes/chat.py).
+- [x] **Hybrid Search + Reranking:**
+  - Implemented `reciprocal_rank_fusion` + `query_hybrid` on `PgVectorIndex` (`pgvector` cosine + Postgres `ts_rank_cd(content_tsv, plainto_tsquery(...))`) and `InMemoryVectorIndex` ([vector_index.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/ingestion/vector_index.py)).
+  - Added pluggable `Reranker` (`NoOpReranker`, `LexicalCrossReranker`, `CohereReranker` with fallback) in [reranker.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/retrieval/reranker.py), configured via [pipeline_config.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/core/pipeline_config.py) & [config.yaml](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/config.yaml).
+- [x] **LangGraph Checkpointer + Memory Seam + Guardrails:**
+  - Added [memory.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/memory.py) (`MemoryLayer` with `AsyncPostgresSaver` + `AsyncPostgresStore` and in-memory fallback, workspace/user namespace isolation).
+  - Wired multi-turn `conversation_history` + `memory_context`, hard `max_steps` & `max_estimated_cost_usd` guardrails, and reusable `invoke_knowledge_search` subgraph entrypoint in [graph.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/graph.py) & [chat_service.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/chat_service.py).
+- [x] **Eval Harness & Ablation Table:**
+  - Added 4-mode ablation suite (`dense_only` → `hybrid_rrf` → `hybrid_rerank` → `full_self_rag`) in [ablation.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/evals/ablation.py) + `--ablation` CLI flag in [run_phase4_evals.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/scripts/run_phase4_evals.py).
+- [x] **Frontend Streaming Timeline:**
+  - Keyed stream state by `sessionId` in [chatStore.ts](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/store/chatStore.ts), added `tool_call`/`tool_result`/`agent_handoff` SSE parsing in [sse.ts](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/lib/stream/sse.ts) & [useSSE.ts](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/hooks/useSSE.ts), and upgraded [ThinkingPanel.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/components/ThinkingPanel.tsx) into a unified vertical-rail Execution Timeline consistently placed above assistant messages in [ChatPage.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/pages/ChatPage.tsx) & [HistoryPage.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/pages/HistoryPage.tsx).
 
 ---
 
