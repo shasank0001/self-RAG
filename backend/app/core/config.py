@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     ingestion_worker_mode: str = Field(default="auto", alias="INGESTION_WORKER_MODE")
     storage_backend: str = Field(default="local", alias="STORAGE_BACKEND")
 
+    connector_encryption_key: str = Field(default="", alias="CONNECTOR_ENCRYPTION_KEY")
+    connector_sync_poll_minutes: int = Field(default=15, alias="CONNECTOR_SYNC_POLL_MINUTES", ge=1)
+    connector_web_max_pages: int = Field(default=25, alias="CONNECTOR_WEB_MAX_PAGES", ge=1, le=200)
+
     pipeline_config_path: str = Field(default="config.yaml", alias="PIPELINE_CONFIG_PATH")
 
     openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")

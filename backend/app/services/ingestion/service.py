@@ -392,6 +392,14 @@ async def process_running_job(
 
     chunk_start = time.perf_counter()
     current_version = getattr(job.item, "current_version", 1) or 1
+    extra_metadata: dict[str, str | int] = {}
+    connector_id = getattr(job.item, "connector_id", None)
+    if connector_id is not None:
+        extra_metadata["connector_id"] = str(connector_id)
+    external_url = getattr(job.item, "external_url", None)
+    if external_url:
+        extra_metadata["external_url"] = str(external_url)
+
     chunk_records = build_chunks(
         text=parsed.normalized_text,
         item_id=job.item.id,
@@ -401,6 +409,7 @@ async def process_running_job(
         content_hash=content_hash,
         settings=settings,
         version_number=current_version,
+        extra_metadata=extra_metadata or None,
     )
     if not chunk_records:
         raise IngestionError(

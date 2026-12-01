@@ -42,7 +42,7 @@ async def list_bin_documents(
     items = list(
         await session.scalars(
             select(Item)
-            .where(Item.bin_id == bin_id)
+            .where(Item.bin_id == bin_id, Item.deleted_at.is_(None))
             .order_by(Item.created_at.desc(), Item.id)
             .offset(offset)
             .limit(limit)
@@ -93,7 +93,9 @@ async def get_document_preview(
     settings: Settings | None = None,
 ) -> dict[str, Any]:
     resolved_settings = settings or get_settings()
-    item = await session.scalar(select(Item).where(Item.id == item_id, Item.bin_id == bin_id))
+    item = await session.scalar(
+        select(Item).where(Item.id == item_id, Item.bin_id == bin_id, Item.deleted_at.is_(None))
+    )
     if item is None:
         raise NotFoundError(message="Document not found")
 

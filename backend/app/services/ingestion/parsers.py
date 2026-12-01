@@ -124,6 +124,8 @@ class ParserFactory:
         ".pdf": "application/pdf",
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".txt": "text/plain",
+        ".md": "text/markdown",
+        ".markdown": "text/markdown",
     }
 
     @classmethod
@@ -135,19 +137,22 @@ class ParserFactory:
         if media_type in cls.SUPPORTED_UPLOAD_TYPES.values():
             return media_type
 
-        raise ParserUnsupportedTypeError(message="Only PDF, DOCX, and TXT uploads are supported")
+        raise ParserUnsupportedTypeError(message="Only PDF, DOCX, MD, and TXT uploads are supported")
 
     @classmethod
     def create_parser(cls, payload: ParsePayload) -> BaseParser:
         if payload.source_type == ItemSourceType.TEXT:
             return RawTextParser()
+        if payload.source_type in {ItemSourceType.WEB, ItemSourceType.NOTION, ItemSourceType.GDRIVE}:
+            if payload.raw_text is not None:
+                return RawTextParser()
 
         media_type = cls.resolve_upload_media_type(payload.source_name, payload.media_type)
         if media_type == "application/pdf":
             return PdfParser()
         if media_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
             return DocxParser()
-        if media_type == "text/plain":
+        if media_type in {"text/plain", "text/markdown"}:
             return RawTextParser()
 
         raise ParserUnsupportedTypeError(message="Unable to select parser for the uploaded file")

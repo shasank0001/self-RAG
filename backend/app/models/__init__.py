@@ -1,6 +1,15 @@
 from app.models.bin import Bin
 from app.models.chat_message import ChatMessage
 from app.models.chat_session import ChatSession
+from app.models.connector import (
+    Connector,
+    ConnectorCredential,
+    ConnectorProvider,
+    ConnectorSchedule,
+    SyncRun,
+    SyncRunStatus,
+    SyncTrigger,
+)
 from app.models.document_chunk import DocumentChunk
 from app.models.ingestion_job import IngestionJob, IngestionStatus
 from app.models.item import Item, ItemSourceType
@@ -13,12 +22,19 @@ __all__ = [
     "Bin",
     "ChatMessage",
     "ChatSession",
+    "Connector",
+    "ConnectorCredential",
+    "ConnectorProvider",
+    "ConnectorSchedule",
     "DocumentChunk",
     "IngestionJob",
     "IngestionStatus",
     "Item",
     "ItemSourceType",
     "ItemVersion",
+    "SyncRun",
+    "SyncRunStatus",
+    "SyncTrigger",
     "TelemetryEvent",
     "User",
     "WebhookEvent",
