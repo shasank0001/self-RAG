@@ -237,7 +237,9 @@ async def replace_document_upload(
     bin_record = await require_bin_access(session, bin_id=bin_id, user_id=user.id, write=True)
 
     item = await session.scalar(
-        select(Item).where(Item.id == item_id, Item.bin_id == bin_id).with_for_update()
+        select(Item)
+        .where(Item.id == item_id, Item.bin_id == bin_id, Item.deleted_at.is_(None))
+        .with_for_update()
     )
     if item is None:
         raise NotFoundError(message="Document not found")
@@ -319,7 +321,9 @@ async def delete_document(
     bin_record = await require_bin_access(session, bin_id=bin_id, user_id=user.id, write=True)
 
     item = await session.scalar(
-        select(Item).where(Item.id == item_id, Item.bin_id == bin_id).with_for_update()
+        select(Item)
+        .where(Item.id == item_id, Item.bin_id == bin_id, Item.deleted_at.is_(None))
+        .with_for_update()
     )
     if item is None:
         raise NotFoundError(message="Document not found")

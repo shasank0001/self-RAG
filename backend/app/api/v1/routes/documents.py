@@ -139,7 +139,9 @@ async def download_document(
     current_user: User = Depends(get_current_user),
 ) -> Response:
     await require_bin_access(session, bin_id=bin_id, user_id=current_user.id)
-    item = await session.scalar(select(Item).where(Item.id == item_id, Item.bin_id == bin_id))
+    item = await session.scalar(
+        select(Item).where(Item.id == item_id, Item.bin_id == bin_id, Item.deleted_at.is_(None))
+    )
     if item is None:
         raise NotFoundError(message="Document not found")
     headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}

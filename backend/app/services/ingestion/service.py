@@ -301,6 +301,12 @@ def _log_stage(job: IngestionJob, stage: str, duration_ms: float) -> None:
 def _load_file_bytes(item: Item, settings: Settings | None = None) -> bytes | None:
     if item.source_type == ItemSourceType.TEXT:
         return None
+    if (
+        item.source_type in {ItemSourceType.WEB, ItemSourceType.NOTION, ItemSourceType.GDRIVE}
+        and not item.storage_path
+        and item.raw_text is not None
+    ):
+        return None
     if not item.storage_path:
         raise ParserExecutionError(message="Upload item is missing storage_path")
 
@@ -409,6 +415,7 @@ async def process_running_job(
         content_hash=content_hash,
         settings=settings,
         version_number=current_version,
+        parser_metadata=parsed.metadata,
         extra_metadata=extra_metadata or None,
     )
     if not chunk_records:
@@ -578,6 +585,7 @@ async def get_latest_job_for_item(
             IngestionJob.bin_id == bin_id,
             bin_access_clause(user_id),
             Item.bin_id == bin_id,
+            Item.deleted_at.is_(None),
         )
         .order_by(IngestionJob.created_at.desc())
         .limit(1)

@@ -15,10 +15,11 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # Extend existing item_source_type enum safely for connector-backed documents.
-    op.execute("ALTER TYPE item_source_type ADD VALUE IF NOT EXISTS 'web'")
-    op.execute("ALTER TYPE item_source_type ADD VALUE IF NOT EXISTS 'notion'")
-    op.execute("ALTER TYPE item_source_type ADD VALUE IF NOT EXISTS 'gdrive'")
+    # Extend existing item_source_type enum safely outside a transaction block for Postgres compatibility.
+    with op.get_context().autocommit_block():
+        op.execute("ALTER TYPE item_source_type ADD VALUE IF NOT EXISTS 'web'")
+        op.execute("ALTER TYPE item_source_type ADD VALUE IF NOT EXISTS 'notion'")
+        op.execute("ALTER TYPE item_source_type ADD VALUE IF NOT EXISTS 'gdrive'")
 
     connector_provider = pg.ENUM("web", "notion", "gdrive", name="connector_provider", create_type=False)
     connector_schedule = pg.ENUM("manual", "hourly", "daily", name="connector_schedule", create_type=False)
@@ -60,7 +61,6 @@ def upgrade() -> None:
             pg.UUID(as_uuid=True),
             sa.ForeignKey("connectors.id", ondelete="CASCADE"),
             nullable=False,
-            unique=True,
         ),
         sa.Column("encrypted_payload", sa.Text(), nullable=False),
         sa.Column("key_hint", sa.String(64), nullable=True),
@@ -100,6 +100,7 @@ def upgrade() -> None:
     )
     op.add_column("items", sa.Column("external_id", sa.String(512), nullable=True))
     op.add_column("items", sa.Column("external_url", sa.Text(), nullable=True))
+    op.add_column("items", sa.Column("source_content_hash", sa.String(64), nullable=True))
     op.add_column("items", sa.Column("source_updated_at", sa.DateTime(timezone=True), nullable=True))
     op.add_column("items", sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True))
     op.create_index("ix_items_connector_id", "items", ["connector_id"])
@@ -117,6 +118,7 @@ def downgrade() -> None:
     op.drop_index("ix_items_connector_id", table_name="items")
     op.drop_column("items", "deleted_at")
     op.drop_column("items", "source_updated_at")
+    op.drop_column("items", "source_content_hash")
     op.drop_column("items", "external_url")
     op.drop_column("items", "external_id")
     op.drop_column("items", "connector_id")

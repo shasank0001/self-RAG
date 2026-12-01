@@ -47,6 +47,7 @@ class Item(Base):
     )
     external_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
     external_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     source_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     source_type: Mapped[ItemSourceType] = mapped_column(

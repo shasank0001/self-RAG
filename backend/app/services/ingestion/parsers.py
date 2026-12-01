@@ -11,7 +11,18 @@ from app.services.ingestion.errors import ParserExecutionError, ParserUnsupporte
 
 def normalize_text(value: str) -> str:
     normalized = value.replace("\r\n", "\n").replace("\r", "\n")
-    normalized = "\n".join(line.strip() for line in normalized.split("\n"))
+    in_fence = False
+    cleaned_lines: list[str] = []
+    for line in normalized.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            cleaned_lines.append(stripped)
+        elif in_fence:
+            cleaned_lines.append(line.rstrip())
+        else:
+            cleaned_lines.append(stripped)
+    normalized = "\n".join(cleaned_lines)
     normalized = re.sub(r"\n{3,}", "\n\n", normalized)
     return normalized.strip()
 
