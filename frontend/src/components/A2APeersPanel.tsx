@@ -87,6 +87,10 @@ export function A2APeersPanel() {
   });
 
   useEffect(() => {
+    setAgentCardUrl("");
+    setName("");
+    setAuthHeader("");
+    setRequireApproval(true);
     setNotice("");
     setConfirmDelete(null);
     setDelegatePeerId(null);
@@ -214,6 +218,7 @@ export function A2APeersPanel() {
                     aria-expanded={isDelegating}
                     onClick={() => {
                       clearErrors();
+                      setDelegateMessage("");
                       setDelegateOutput(null);
                       setDelegateApproved(false);
                       setDelegatePeerId(isDelegating ? null : peer.id);
@@ -221,7 +226,7 @@ export function A2APeersPanel() {
                   >
                     {isDelegating ? "Close delegation" : "Delegate task"}
                   </button>
-                  {canManagePeers ? (
+                  {canManagePeers && peer.can_manage !== false ? (
                     <>
                       <button
                         type="button"
@@ -229,6 +234,10 @@ export function A2APeersPanel() {
                         onClick={() => {
                           setNotice("");
                           clearErrors();
+                          if (peer.enabled && delegatePeerId === peer.id) {
+                            setDelegatePeerId(null);
+                            setDelegateMessage("");
+                          }
                           updateMutation.mutate({
                             id: peer.id,
                             body: { enabled: !peer.enabled },
@@ -254,7 +263,7 @@ export function A2APeersPanel() {
                   ) : null}
                 </div>
 
-                {isDelegating ? (
+                {isDelegating && peer.enabled ? (
                   <form
                     className="bin-form"
                     onSubmit={(event) => {
@@ -274,6 +283,7 @@ export function A2APeersPanel() {
                       <textarea
                         rows={3}
                         required
+                        maxLength={8000}
                         value={delegateMessage}
                         onChange={(event) => setDelegateMessage(event.target.value)}
                         placeholder="Ask the external agent to research or analyze a topic..."
@@ -342,6 +352,7 @@ export function A2APeersPanel() {
               <input
                 type="url"
                 required
+                maxLength={1024}
                 value={agentCardUrl}
                 onChange={(event) => setAgentCardUrl(event.target.value)}
                 placeholder="http://companion-agent:8010/.well-known/agent.json"
@@ -360,6 +371,8 @@ export function A2APeersPanel() {
               Authorization header (optional)
               <input
                 type="password"
+                autoComplete="new-password"
+                maxLength={2048}
                 value={authHeader}
                 onChange={(event) => setAuthHeader(event.target.value)}
                 placeholder="Bearer ..."

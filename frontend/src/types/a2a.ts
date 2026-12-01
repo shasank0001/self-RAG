@@ -16,6 +16,7 @@ export type A2APeerRecord = {
   require_approval: boolean;
   capabilities: Record<string, unknown>;
   skills: A2ASkill[];
+  can_manage?: boolean;
   last_discovered_at: string | null;
   created_at: string | null;
   updated_at: string | null;
