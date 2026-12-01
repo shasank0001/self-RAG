@@ -1,0 +1,135 @@
+# Master Expansion Blueprint — Agent Knowledge OS + Engineering Hub
+
+> **Source of truth for all phases.** Keep this document updated at the end of every phase so future sessions stay aligned on architecture, schemas, reference patterns, security invariants, and acceptance gates.
+>
+> *(Stored under `docs/expansion_blueprint.md` rather than `*_plan.md` because `**/*_plan.md` is gitignored.)*
+
+---
+
+## 1. Product Positioning & Resume Story
+
+We are evolving `self-RAG` from a workspace RAG chat app into an **Agent Knowledge OS & Engineering Hub**:
+
+- **Engineering Hub:** Teams organize runbooks, design docs, and web documentation in permission-controlled **Bins**, keep them fresh automatically via scheduled connectors, inspect versioned sources inline, and receive scheduled digests of what changed.
+- **Agent Knowledge OS:** The exact same permission-controlled knowledge layer powers external AI tools (**MCP Server** for Claude, Cursor, etc.), collaborates with remote specialist agents (**A2A Protocol** with a companion demo agent in Docker Compose), and maintains inspectable short- and long-term **Agent Memory**.
+
+### v1 Scope Guardrails
+1. **Bin-level RBAC** for v1 (personal vs. company workspaces, roles, groups, and explicit bin grants). Source-level ACL mirroring from Drive/Notion is deferred to v2.
+2. **Read-only external agents** for v1 (`list_bins`, `search_bins`, `ask_bins`, `get_document`, and read-only A2A research delegation). Write-back tools are deferred to v2.
+3. **Zero-config local demos:** `pgvector/pgvector:pg17` is the default vector + full-text store (Pinecone remains supported via config), and Redis + Celery + a demo A2A peer run via Docker Compose.
+4. **Memory seam in v1, full extraction in Phase 6:** Compile LangGraph with `AsyncPostgresSaver` + `AsyncPostgresStore` in Phase 2 so adding background semantic/episodic extraction in Phase 6 requires zero schema or graph rewrites.
+
+---
+
+## 2. Reference Projects & Architectural Patterns Adopted
+
+| Capability | Reference Project / Spec | Pattern Adopted | Our Adaptation |
+| --- | --- | --- | --- |
+| **Connectors & Incremental Sync** | **Onyx (formerly Danswer)** | FastAPI control plane writes job/run rows to Postgres → enqueues via Redis → Celery workers perform delta fetch (`external_id`, `content_hash`, `updated_at`), exponential backoff on HTTP 429, and tombstone deletion. | Use **Celery + Redis + Celery Beat** with `NullPool` async DB sessions inside tasks; bin-level ACLs for v1; start with 3 high-signal connectors (Web Crawler, Notion, Google Drive). |
+| **Document Intelligence & Retrieval** | **RAGFlow** + Production RAG Evals | Structure-aware parsing, Hybrid Search (BM25 + Dense Vectors + Reciprocal Rank Fusion), Cross-Encoder Reranking, and quantitative ablation benchmarks. | Implement hybrid search natively in Postgres (`pgvector` cosine + `tsvector` GIN BM25 + RRF) with optional Pinecone backend; upgrade `backend/scripts/run_phase4_evals.py` to output a reproducible README **Ablation Table**. |
+| **MCP Tool/Resource Bridge** | **SurfSense** + **FastMCP / Official Python `mcp` SDK** | Standardize live context access via Streamable HTTP MCP instead of custom REST wrappers. | Mount `FastMCP` ASGI app directly onto FastAPI at `/mcp` so it shares lifespan, `Principal` auth (Clerk JWT + scoped workspace API keys), `authorization.py` RBAC, usage rollups, and audit logs with zero extra microservice. |
+| **Agent-to-Agent Collaboration** | **Google A2A Protocol (`a2a-sdk`)** + **LangGraph** | Publish `/.well-known/agent.json` Agent Card + JSON-RPC task/streaming endpoints for cross-framework agent delegation. | Two-way A2A: expose our Self-RAG agent as an A2A server AND add an outbound A2A client tool + Workspace Peer Registry in chat, plus 1 lightweight companion A2A peer agent in `docker-compose.yml`. |
+| **Agent Memory Layer** | **LangGraph Store (`AsyncPostgresStore`)** + **LangMem** | Split short-term thread checkpoints (`AsyncPostgresSaver`) from cross-thread long-term **semantic** (facts/preferences) and **episodic** (past interaction summaries) memory in Postgres + `pgvector`. | Scope namespaces by `(workspace_id, user_id, memory_type)`, extract memories asynchronously via Celery post-turn, and expose a user-facing Memory Inspector UI to view/delete stored memories. |
+
+---
+
+## 3. Non-Negotiable Engineering & Security Invariants
+
+1. **Server-authoritative RBAC:** Every REST, SSE, MCP, and A2A endpoint enforces workspace membership and `bin_access_clause` / `require_bin_access` against live Postgres state. Inaccessible resources return `404`; visible read-only mutations return `403`.
+2. **Safe serialization & atomic cleanup:** Document/bin deletions and replacements serialize safely against in-flight ingestion (`FOR SHARE` during ingestion, `FOR UPDATE` on bin/item mutations). Never leave deleted documents searchable in `document_chunks` or external vector namespaces.
+3. **No raw content or secrets in logs/audits:** Preserve `RedactionFilter`, never log OAuth tokens, API keys, or private document bodies, and encrypt connector credentials at rest (Fernet/KMS) before Phase 3.
+4. **UI design consistency:** Retain the Fraunces headings, Manrope body, `#0f5f58` teal primary accent, white surfaces, `#d9e1ea` borders, accessible keyboard/focus dialogs (`ConfirmDialog`), and responsive desktop/mobile behavior (`frontend-design` skill).
+5. **Verification gate per phase:** Every phase must pass `make test`, `cd frontend && npm test && npm run build`, and migration checks before moving to the next phase.
+
+---
+
+## 4. Phase-by-Phase Technical Plan & Progress Tracker
+
+### Phase 0 — Foundation Cleanup & Infra Upgrade ✅ COMPLETED
+- [x] Bounded `prometheus_client` metrics ([metrics.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/observability/metrics.py))
+- [x] Bounded LRU + Redis Lua rate limiter ([rate_limit.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/api/middleware/rate_limit.py))
+- [x] Non-blocking Clerk JWKS (`asyncio.to_thread`), pooled `httpx.AsyncClient` ([http_client.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/core/http_client.py)), `ObjectStore` ([storage.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/storage.py)), shared `FOR SHARE` bin lock in ingestion
+- [x] `pgvector/pgvector:pg17` + `document_chunks` table & migration `20261201_0007` + `PgVectorIndex` default
+- [x] Redis + Celery worker + Celery Beat in `docker-compose.yml` & [app/worker/](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/worker/celery_app.py)
+- [x] Frontend typed `ApiError`, `ErrorBoundary`, `ConfirmDialog`, `react-markdown` + `remark-gfm`, workspace persistence, modular hooks (`useBins`, `useSessions`, `useChatStream`), fixed `useHistoryList` N+1
+
+---
+
+### Phase 1 — Document Lifecycle & Source Preview Drawer ✅ COMPLETED
+**Goal:** Close the core document-management gaps before adding automated connectors so manual uploads and synced connector docs share one clean versioning, deletion, and preview foundation.
+
+- [x] **Database & Migration (`20261201_0008_document_versions.py`):**
+  - Added `current_version` and `change_note` on `items` ([item.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/models/item.py)).
+  - Added `item_versions` model ([item_version.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/models/item_version.py)) and reversible backfill migration ([20261201_0008_document_versions.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/alembic/versions/20261201_0008_document_versions.py)).
+- [x] **Backend APIs ([documents.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/api/v1/routes/documents.py) + [services/documents.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/documents.py)):**
+  - `GET /api/v1/bins/{bin_id}/documents` returns `version`, `change_note`, `media_type`, `source_type`, `updated_at`, `status`, `last_error`.
+  - `GET /api/v1/bins/{bin_id}/documents/{item_id}/preview?chunk_id=...` returns document metadata, version history, ordered chunks (from `document_chunks` with raw/parsed fallback), and `highlighted_chunk_id`.
+  - `POST /api/v1/bins/{bin_id}/documents/{item_id}/replace` increments version, records `ItemVersion`, queues re-ingestion (purging stale vectors before upsert), and audits `document.replaced`.
+  - `DELETE /api/v1/bins/{bin_id}/documents/{item_id}` serializes against in-flight ingestion, purges vectors first, removes stored files across versions, audits `document.deleted`, and deletes the SQL row.
+  - Extended `Citation` ([state.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/state.py), [answer_generator.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/nodes/answer_generator.py)) with `bin_id`, `item_id`, and `version` provenance.
+- [x] **Frontend UI:**
+  - Built [SourcePreviewDrawer.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/components/SourcePreviewDrawer.tsx) with version history, download, and highlighted cited passages.
+  - Upgraded [BinDetails.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/components/BinDetails.tsx) with `v{n}` badges, Preview, Replace (with change note), and confirmed Delete (role-gated).
+  - Wired one-click citation inspection in [CitationPanel.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/components/CitationPanel.tsx), [ChatPage.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/pages/ChatPage.tsx), and [HistoryPage.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/pages/HistoryPage.tsx).
+
+---
+
+### Phase 2 — Retrieval Core, Real Streaming, LangGraph Memory Seam & Eval Ablations ⏳ PLANNED
+- **LLM Router Upgrade:** Add native tool calling (`tools`, `tool_choice`, `tool_calls`, `role="tool"`, `tool_call_id`), structured outputs, and true token streaming (`stream=True` with async token generator) to `llm_router.py`.
+- **Hybrid Search + Reranking:**
+  - Extend `PgVectorIndex` with `query_hybrid(namespace, vector, query_text, top_k, metadata_filter)` combining `pgvector` cosine similarity + Postgres `ts_rank_cd(content_tsv, plainto_tsquery(...))` via **Reciprocal Rank Fusion (RRF)**.
+  - Add pluggable `Reranker` interface (cross-encoder / LLM-reranker / Cohere API / no-op fallback) behind config flags.
+- **LangGraph Checkpointer + Memory Seam:**
+  - Compile LangGraph with `AsyncPostgresSaver` (multi-turn conversation history) and `AsyncPostgresStore` (cross-thread memory store seam) + step/token cost guardrails.
+  - Refactor Self-RAG graph so it can run both directly and as a callable `knowledge_search` tool/subgraph.
+- **Eval Harness & README Ablation Table:**
+  - Upgrade `backend/scripts/run_phase4_evals.py` to evaluate 4 modes (*Dense only*, *Hybrid RRF*, *Hybrid + Reranker*, *Full Self-RAG*) on Context Recall, Faithfulness, Abstention Accuracy, P50 Latency, and Cost, generating a Markdown ablation table.
+- **Frontend Streaming Timeline:**
+  - Key active stream state in `chatStore.ts` by `sessionId` and represent assistant turns as structured execution blocks (`thinking`, `retrieval`, `tool_call`, `tool_result`, `agent_handoff`, `text`, `citations`).
+
+---
+
+### Phase 3 — Automated Data Connectors (Onyx Pattern) ⏳ PLANNED
+- **Schema (`connectors`, `connector_credentials`, `sync_runs` + external fields on `items`):**
+  - Fernet-encrypted OAuth/API credentials at rest (`CONNECTOR_ENCRYPTION_KEY`).
+  - `Item` columns: `connector_id`, `external_id` (unique per connector+bin), `external_url`, `source_updated_at`, `deleted_at` (tombstone).
+- **Connector Interface (`BaseConnector`):**
+  - `validate_credentials()`, `fetch_changes(cursor) -> AsyncIterator[ExternalDoc]`, `fetch_deleted_ids(cursor)`.
+  - **3 v1 Connectors:**
+    1. **Web Crawler** (single URL / docs sitemap crawl with HTML-to-Markdown extraction — zero OAuth setup for instant demos)
+    2. **Notion** (OAuth/integration token, recursive block-to-Markdown parser, `last_edited_time` incremental cursor)
+    3. **Google Drive** (OAuth2 + refresh token, Drive Changes API cursor, Google Docs/PDF/DOCX export)
+- **Celery Execution:** Dedicated `connectors` queue + Celery Beat scheduler for hourly/daily syncs, HTTP 429 exponential backoff, manual "Sync Now", and tombstone vector cleanup.
+- **Frontend UI:** Connectors management panel under Workspace/Settings (`Sources` tab) with setup wizard, sync status history, schedule selector, and "Sync now" trigger.
+
+---
+
+### Phase 4 — Inbound MCP Server (Read-Only, RBAC-Scoped) ⏳ PLANNED
+- **Unified `Principal` Auth (`backend/app/auth/principal.py`):**
+  - Support both Clerk user JWTs and scoped workspace API keys (`api_keys` table storing SHA-256 hash, prefix, workspace_id, created_by, allowed_bin_ids/scopes, expires_at, revoked_at).
+- **Mounted Streamable HTTP MCP Server (`/mcp`):**
+  - Mount `FastMCP` onto FastAPI sharing lifespan, `Principal` auth, `authorization.py`, `usage_rollups`, and `workspace_audit_events`.
+  - **Read-only MCP Tools:** `list_bins`, `search_bins`, `ask_bins`, `get_document`.
+- **Frontend UI:** API Keys & MCP Connection Guide tab in Settings (generate one-time key, copy ready-to-paste Claude Desktop / Cursor MCP config snippet, revoke keys, view MCP audit events).
+
+---
+
+### Phase 5 — Two-Way A2A Protocol + Companion Demo Agent ⏳ PLANNED
+- **Inbound A2A Server:**
+  - Publish `/.well-known/agent.json` Agent Card and `/a2a` JSON-RPC endpoint (task submit, get status, SSE stream) backed by our LangGraph Self-RAG agent + `Principal` auth.
+- **Outbound A2A Delegation:**
+  - `a2a_peers` table per workspace (name, agent_card_url, encrypted auth header, enabled flag, cached capabilities).
+  - Outbound A2A LangGraph tool with human-in-the-loop approval option before sending workspace context to an external agent.
+- **Built-in Demo Companion Agent:**
+  - Lightweight standalone service (`companion-agent/` in `docker-compose.yml`, e.g., Live Web & Docs Research A2A Agent) publishing its own `/.well-known/agent.json` so `docker compose up` demos real A2A delegation out of the box.
+
+---
+
+### Phase 6 — Long-Term Memory Layer & Scheduled Digests ⏳ PLANNED
+- **Long-Term Memory (LangGraph `AsyncPostgresStore` + Celery):**
+  - Post-turn Celery task extracts semantic facts/preferences and episodic session summaries into `(workspace_id, user_id, kind)` namespaces with `pgvector` embeddings.
+  - `recall_memory` node injects top relevant memories into chat prompts (respecting workspace isolation).
+  - User-facing **Memories** UI to inspect, filter, toggle, and delete stored memories.
+- **Scheduled Digests (`digest_schedules`, `digest_runs`):**
+  - Celery Beat runs daily/weekly digests per Bin/Workspace summarizing newly added/updated documents since the last run, with citations to each changed doc.
+  - In-app **Digests** inbox view + Markdown export.
