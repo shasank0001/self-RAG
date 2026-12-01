@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     connector_encryption_key: str = Field(default="", alias="CONNECTOR_ENCRYPTION_KEY")
     connector_sync_poll_minutes: int = Field(default=15, alias="CONNECTOR_SYNC_POLL_MINUTES", ge=1)
     connector_web_max_pages: int = Field(default=25, alias="CONNECTOR_WEB_MAX_PAGES", ge=1, le=200)
+    google_oauth_client_id: str = Field(default="", alias="GOOGLE_OAUTH_CLIENT_ID")
+    google_oauth_client_secret: str = Field(default="", alias="GOOGLE_OAUTH_CLIENT_SECRET")
 
     pipeline_config_path: str = Field(default="config.yaml", alias="PIPELINE_CONFIG_PATH")
 

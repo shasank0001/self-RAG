@@ -6,12 +6,14 @@ from typing import Any
 
 import httpx
 
+from app.core.config import get_settings
 from app.core.http_client import managed_http_client
 from app.models.item import ItemSourceType
 from app.services.connectors.base import ConnectorError, ExternalDocument, FetchResult
 
 GDRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
 _GOOGLE_EXPORT_TYPES: dict[str, tuple[str, str, str]] = {
     "application/vnd.google-apps.document": ("text/markdown", "text/markdown", ".md"),
@@ -44,12 +46,13 @@ class GoogleDriveConnector:
         self._access_token = str(credentials.get("access_token") or credentials.get("token") or "").strip()
 
     async def _refresh_access_token(self, client: httpx.AsyncClient) -> str:
+        settings = get_settings()
         refresh_token = str(self._credentials.get("refresh_token") or "").strip()
-        client_id = str(self._credentials.get("client_id") or "").strip()
-        client_secret = str(self._credentials.get("client_secret") or "").strip()
+        client_id = str(self._credentials.get("client_id") or settings.google_oauth_client_id or "").strip()
+        client_secret = str(self._credentials.get("client_secret") or settings.google_oauth_client_secret or "").strip()
         if not (refresh_token and client_id and client_secret):
             raise ConnectorError(
-                "Google Drive access token expired and refresh credentials are missing.",
+                "Google Drive access token expired and OAuth client/refresh credentials are missing.",
                 retriable=False,
                 status_code=401,
             )
@@ -168,6 +171,10 @@ class GoogleDriveConnector:
             raw_bytes = response.content
             if not raw_bytes:
                 return None
+            if len(raw_bytes) > _MAX_DOWNLOAD_BYTES:
+                raise ConnectorError(
+                    f"Google Drive file '{name}' exceeds maximum allowed size ({_MAX_DOWNLOAD_BYTES} bytes)."
+                )
             source_name = name if name.lower().endswith(suffix) else f"{name[:180]}{suffix}"
             if mime_type in {"text/plain", "text/markdown"}:
                 text = raw_bytes.decode("utf-8", errors="replace").strip()
@@ -272,7 +279,10 @@ class GoogleDriveConnector:
 
                 if payload.get("newStartPageToken"):
                     new_start_token = str(payload["newStartPageToken"])
-                page_token = payload.get("nextPageToken")
+                next_page_token = payload.get("nextPageToken")
+                if next_page_token:
+                    new_start_token = str(next_page_token)
+                page_token = next_page_token
 
             return FetchResult(
                 documents=documents,

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
-from app.models.connector import SyncTrigger
+from app.models.connector import Connector, SyncRun, SyncRunStatus, SyncTrigger
 from app.models.ingestion_job import IngestionJob, IngestionStatus
 from app.services.connectors.base import ConnectorError
 from app.services.connectors.sync_engine import find_due_connector_ids, run_connector_sync
@@ -157,11 +157,31 @@ async def _schedule_due_connectors_async() -> dict[str, int]:
     engine = create_async_engine(settings.database_url, poolclass=NullPool)
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     try:
+        dispatched_runs: list[tuple[UUID, UUID]] = []
         async with session_factory() as session:
             due_ids = await find_due_connector_ids(session)
-        for connector_id in due_ids:
-            sync_connector_task.delay(str(connector_id), SyncTrigger.SCHEDULED.value, None)
-        return {"dispatched": len(due_ids)}
+            for connector_id in due_ids:
+                connector = await session.scalar(
+                    select(Connector).where(Connector.id == connector_id).with_for_update(skip_locked=True)
+                )
+                if connector is None or connector.last_sync_status in {
+                    SyncRunStatus.QUEUED.value,
+                    SyncRunStatus.RUNNING.value,
+                }:
+                    continue
+                sync_run = SyncRun(
+                    connector_id=connector.id,
+                    status=SyncRunStatus.QUEUED,
+                    trigger=SyncTrigger.SCHEDULED,
+                )
+                connector.last_sync_status = SyncRunStatus.QUEUED.value
+                session.add(sync_run)
+                await session.flush()
+                dispatched_runs.append((connector.id, sync_run.id))
+            await session.commit()
+        for connector_id, run_id in dispatched_runs:
+            sync_connector_task.delay(str(connector_id), SyncTrigger.SCHEDULED.value, str(run_id))
+        return {"dispatched": len(dispatched_runs)}
     finally:
         await engine.dispose()
 

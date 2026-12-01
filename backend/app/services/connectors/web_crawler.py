@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import re
@@ -19,6 +20,8 @@ from app.models.item import ItemSourceType
 from app.services.connectors.base import ConnectorError, ExternalDocument, FetchResult
 
 _BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain", "metadata.google.internal"}
+_MAX_REDIRECTS = 5
+_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 _SKIP_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
     ".css", ".js", ".woff", ".woff2", ".ttf", ".zip", ".tar", ".gz",
@@ -32,7 +35,8 @@ def _is_disallowed_ip(raw_ip: str) -> bool:
     except ValueError:
         return False
     return (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -41,7 +45,7 @@ def _is_disallowed_ip(raw_ip: str) -> bool:
     )
 
 
-def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> str:
+def _validate_url_syntax_and_host(url: str) -> tuple[str, str, int]:
     trimmed = url.strip()
     parsed = urlparse(trimmed)
     if parsed.scheme not in {"http", "https"}:
@@ -52,20 +56,38 @@ def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> str:
     if hostname in _BLOCKED_HOSTNAMES or hostname.endswith(".local") or hostname.endswith(".internal"):
         raise ConnectorError("Web crawler cannot access local or internal hostnames.")
     if _is_disallowed_ip(hostname):
-        raise ConnectorError("Web crawler cannot access private, loopback, or link-local IP addresses.")
+        raise ConnectorError("Web crawler cannot access private, loopback, or non-global IP addresses.")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    clean_url, _ = urldefrag(trimmed)
+    return clean_url, hostname, port
 
+
+def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> str:
+    clean_url, hostname, port = _validate_url_syntax_and_host(url)
     if resolve_dns:
         try:
-            infos = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
         except OSError:
-            # Allow deferred DNS failure to surface cleanly during HTTP fetch (and keep unit tests offline-friendly).
             infos = []
         for info in infos:
             sockaddr = info[4]
             if sockaddr and _is_disallowed_ip(str(sockaddr[0])):
-                raise ConnectorError("Web crawler target resolves to a disallowed private or internal IP address.")
+                raise ConnectorError("Web crawler target resolves to a disallowed non-global IP address.")
+    return clean_url
 
-    clean_url, _ = urldefrag(trimmed)
+
+async def validate_public_http_url_async(url: str, *, resolve_dns: bool = True) -> str:
+    clean_url, hostname, port = _validate_url_syntax_and_host(url)
+    if resolve_dns:
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr and _is_disallowed_ip(str(sockaddr[0])):
+                raise ConnectorError("Web crawler target resolves to a disallowed non-global IP address.")
     return clean_url
 
 
@@ -257,31 +279,52 @@ class WebCrawlerConnector:
         self._validated_config()
 
     async def _fetch_url(self, client: httpx.AsyncClient, url: str) -> httpx.Response:
-        validate_public_http_url(url, resolve_dns=self._resolve_dns)
-        try:
-            response = await client.get(
-                url,
-                headers={"User-Agent": "SelfRAG-KnowledgeBot/1.0 (+https://github.com/shasank0001/self-RAG)"},
-                follow_redirects=True,
-            )
-        except httpx.HTTPError as exc:
-            raise ConnectorError(f"Network error fetching {url}: {exc}", retriable=True) from exc
+        current = await validate_public_http_url_async(url, resolve_dns=self._resolve_dns)
+        headers = {"User-Agent": "SelfRAG-KnowledgeBot/1.0 (+https://github.com/shasank0001/self-RAG)"}
 
-        if response.status_code == 429:
-            retry_after = int(response.headers.get("Retry-After", "30")) if str(response.headers.get("Retry-After", "")).isdigit() else 30
-            raise ConnectorError(
-                f"Rate limited while fetching {url}",
-                retriable=True,
-                status_code=429,
-                retry_after_seconds=retry_after,
-            )
-        if response.status_code >= 500:
-            raise ConnectorError(
-                f"Upstream server error ({response.status_code}) fetching {url}",
-                retriable=True,
-                status_code=response.status_code,
-            )
-        return response
+        for _hop in range(_MAX_REDIRECTS + 1):
+            try:
+                response = await client.get(
+                    current,
+                    headers=headers,
+                    follow_redirects=False,
+                )
+            except httpx.HTTPError as exc:
+                raise ConnectorError(f"Network error fetching {current}: {exc}", retriable=True) from exc
+
+            if response.status_code in {301, 302, 303, 307, 308}:
+                location = response.headers.get("location")
+                if not location:
+                    return response
+                next_url = urljoin(current, location.strip())
+                current = await validate_public_http_url_async(next_url, resolve_dns=self._resolve_dns)
+                continue
+
+            if response.status_code == 429:
+                retry_after = (
+                    int(response.headers.get("Retry-After", "30"))
+                    if str(response.headers.get("Retry-After", "")).isdigit()
+                    else 30
+                )
+                raise ConnectorError(
+                    f"Rate limited while fetching {current}",
+                    retriable=True,
+                    status_code=429,
+                    retry_after_seconds=retry_after,
+                )
+            if response.status_code >= 500:
+                raise ConnectorError(
+                    f"Upstream server error ({response.status_code}) fetching {current}",
+                    retriable=True,
+                    status_code=response.status_code,
+                )
+            if len(response.content) > _MAX_RESPONSE_BYTES:
+                raise ConnectorError(
+                    f"Page at {current} exceeded maximum allowed size ({_MAX_RESPONSE_BYTES} bytes)."
+                )
+            return response
+
+        raise ConnectorError(f"Too many redirects while fetching {url}.")
 
     async def fetch_changes(self, cursor: str | None = None) -> FetchResult:
         root_url, mode, max_pages, path_prefix = self._validated_config()
@@ -297,8 +340,10 @@ class WebCrawlerConnector:
                 previous_hashes = {}
 
         crawled_hashes: dict[str, str] = {}
+        explicitly_removed: set[str] = set()
         documents: list[ExternalDocument] = []
         now = datetime.now(UTC)
+        hit_page_cap = False
 
         async with managed_http_client(httpx.AsyncClient, timeout=20.0) as client:
             if mode == "sitemap":
@@ -323,6 +368,11 @@ class WebCrawlerConnector:
                 visited.add(current_url)
 
                 response = await self._fetch_url(client, current_url)
+                if response.status_code in {404, 410}:
+                    explicitly_removed.add(current_url)
+                    if current_url == root_url and not documents:
+                        raise ConnectorError(f"Failed to fetch {current_url} (HTTP {response.status_code}).")
+                    continue
                 if response.status_code >= 400:
                     if current_url == root_url and not documents:
                         raise ConnectorError(f"Failed to fetch {current_url} (HTTP {response.status_code}).")
@@ -364,10 +414,21 @@ class WebCrawlerConnector:
                     )
                 )
 
-        deleted_ids = [
-            old_url for old_url in previous_hashes.keys() if old_url not in crawled_hashes
-        ]
-        next_cursor = json.dumps({"pages": crawled_hashes}, sort_keys=True)
+            if queue and len(visited) >= max_pages:
+                hit_page_cap = True
+
+        # Only tombstone disappeared URLs when the crawl finished without hitting max_pages,
+        # or when a previously crawled URL explicitly returned 404/410.
+        if hit_page_cap:
+            deleted_ids = [u for u in previous_hashes if u in explicitly_removed]
+            merged_hashes = {**previous_hashes, **crawled_hashes}
+            for removed_url in deleted_ids:
+                merged_hashes.pop(removed_url, None)
+        else:
+            deleted_ids = [old_url for old_url in previous_hashes if old_url not in crawled_hashes]
+            merged_hashes = crawled_hashes
+
+        next_cursor = json.dumps({"pages": merged_hashes}, sort_keys=True)
         return FetchResult(
             documents=documents,
             deleted_external_ids=deleted_ids,

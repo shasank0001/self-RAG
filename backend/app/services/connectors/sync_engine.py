@@ -36,14 +36,11 @@ _BACKGROUND_SYNC_TASKS: set[asyncio.Task[object]] = set()
 def _store_binary_doc(
     *,
     object_store: ObjectStore,
-    bin_id: UUID,
     doc: ExternalDocument,
 ) -> str | None:
     if doc.file_bytes is None:
         return None
-    suffix = Path(doc.source_name).suffix.lower() or ".bin"
-    key = f"{bin_id}/{uuid4().hex}{suffix}"
-    return object_store.put_bytes(key, doc.file_bytes)
+    return object_store.put(source_name=doc.source_name, content=doc.file_bytes)
 
 
 def _schedule_interval(schedule: ConnectorSchedule) -> timedelta | None:
@@ -73,6 +70,9 @@ async def find_due_connector_ids(
         interval = _schedule_interval(connector.sync_schedule)
         if interval is None:
             continue
+        if connector.last_sync_status in {SyncRunStatus.QUEUED.value, SyncRunStatus.RUNNING.value}:
+            # Skip connectors that already have an active sync in flight.
+            continue
         if connector.last_synced_at is None or connector.last_synced_at <= (reference - interval):
             due_ids.append(connector.id)
     return due_ids
@@ -94,13 +94,16 @@ async def run_connector_sync(
     resolved_store = object_store or build_object_store(resolved_settings)
     resolved_index = vector_index or build_vector_index(resolved_settings)
 
-    connector = await session.scalar(
+    connector_stmt = (
         select(Connector)
         .where(Connector.id == connector_id)
         .options(selectinload(Connector.credential), selectinload(Connector.bin))
     )
+    if isinstance(session, AsyncSession):
+        connector_stmt = connector_stmt.with_for_update(of=Connector, skip_locked=True)
+    connector = await session.scalar(connector_stmt)
     if connector is None:
-        raise ConnectorError(f"Connector {connector_id} not found.")
+        raise ConnectorError(f"Connector {connector_id} not found or already syncing.", retriable=True)
     if connector.bin is None:
         target_bin = await session.scalar(select(Bin).where(Bin.id == connector.bin_id))
     else:
@@ -169,13 +172,17 @@ async def run_connector_sync(
             doc_hash = doc.resolved_content_hash()
             existing = by_external_id.get(doc.external_id)
 
-            if existing is not None and existing.deleted_at is None and existing.content_hash == doc_hash:
+            existing_source_hash = (
+                getattr(existing, "source_content_hash", None) or existing.content_hash
+                if existing is not None
+                else None
+            )
+            if existing is not None and existing.deleted_at is None and existing_source_hash == doc_hash:
                 skipped += 1
                 continue
 
             storage_path = _store_binary_doc(
                 object_store=resolved_store,
-                bin_id=connector.bin_id,
                 doc=doc,
             )
 
@@ -187,13 +194,14 @@ async def run_connector_sync(
                     connector_id=connector.id,
                     external_id=doc.external_id,
                     external_url=doc.external_url,
+                    source_content_hash=doc_hash,
                     source_updated_at=doc.source_updated_at,
                     source_type=doc.source_type,
                     source_name=doc.source_name[:255],
                     media_type=doc.media_type,
                     storage_path=storage_path,
                     raw_text=doc.raw_text,
-                    content_hash=doc_hash,
+                    content_hash=None,
                     current_version=1,
                     change_note=f"Synced from {connector.provider.value}",
                 )
@@ -217,6 +225,7 @@ async def run_connector_sync(
                     user_id=owner_user_id,
                     bin_id=connector.bin_id,
                     item_id=item.id,
+                    source_name=item.source_name,
                     status=IngestionStatus.QUEUED,
                     content_hash=doc_hash,
                     max_attempts=resolved_settings.ingestion_max_attempts,
@@ -246,6 +255,7 @@ async def run_connector_sync(
                 existing.source_name = doc.source_name[:255]
                 existing.media_type = doc.media_type
                 existing.external_url = doc.external_url
+                existing.source_content_hash = doc_hash
                 existing.source_updated_at = doc.source_updated_at
                 existing.deleted_at = None
                 existing.raw_text = doc.raw_text
@@ -253,7 +263,7 @@ async def run_connector_sync(
                     existing.storage_path = storage_path
                 existing.current_version = next_version_number
                 existing.change_note = f"Synced from {connector.provider.value}"
-                # Clear stored content_hash slightly so ingestion worker runs full re-embed & vector swap.
+                # Clear normalized content_hash so ingestion worker runs full re-embed & vector swap.
                 existing.content_hash = None
 
                 version = ItemVersion(
@@ -273,6 +283,7 @@ async def run_connector_sync(
                     user_id=owner_user_id,
                     bin_id=connector.bin_id,
                     item_id=existing.id,
+                    source_name=existing.source_name,
                     status=IngestionStatus.QUEUED,
                     content_hash=doc_hash,
                     max_attempts=resolved_settings.ingestion_max_attempts,
@@ -292,12 +303,27 @@ async def run_connector_sync(
                 namespace=target_bin.vector_namespace,
                 item_id=target_item.id,
             )
+            paths_to_delete: set[str] = set()
             if target_item.storage_path:
+                paths_to_delete.add(target_item.storage_path)
+            if isinstance(session, AsyncSession):
+                version_paths = list(
+                    await session.scalars(
+                        select(ItemVersion.storage_path).where(
+                            ItemVersion.item_id == target_item.id,
+                            ItemVersion.storage_path.is_not(None),
+                        )
+                    )
+                )
+                paths_to_delete.update(path for path in version_paths if path)
+            for path in paths_to_delete:
                 try:
-                    resolved_store.delete(target_item.storage_path)
+                    resolved_store.delete(path)
                 except OSError:
                     logger.warning("Failed deleting stored file for tombstoned item %s", target_item.id)
             target_item.deleted_at = now
+            target_item.raw_text = None
+            target_item.storage_path = None
             target_item.chunk_count = 0
             deleted += 1
 
@@ -318,16 +344,39 @@ async def run_connector_sync(
         await session.commit()
     except Exception as exc:  # noqa: BLE001
         failed_at = datetime.now(UTC)
-        error_text = str(exc)[:2000]
-        connector.last_sync_status = SyncRunStatus.FAILED.value
-        connector.last_error = error_text
-        sync_run.status = SyncRunStatus.FAILED
-        sync_run.error_message = error_text
-        sync_run.completed_at = failed_at
-        await session.commit()
-        if isinstance(exc, ConnectorError) and exc.retriable:
+        is_domain_error = isinstance(exc, ConnectorError)
+        safe_error_text = str(exc)[:1000] if is_domain_error else "Sync failed due to an internal error."
+        if isinstance(session, AsyncSession):
+            await session.rollback()
+            refreshed_connector = await session.scalar(select(Connector).where(Connector.id == connector_id))
+            refreshed_run = (
+                await session.scalar(select(SyncRun).where(SyncRun.id == sync_run.id))
+                if sync_run.id is not None
+                else None
+            )
+            if refreshed_connector is not None:
+                refreshed_connector.last_sync_status = SyncRunStatus.FAILED.value
+                refreshed_connector.last_error = safe_error_text
+            if refreshed_run is not None:
+                refreshed_run.status = SyncRunStatus.FAILED
+                refreshed_run.error_message = safe_error_text
+                refreshed_run.completed_at = failed_at
+                sync_run = refreshed_run
+            await session.commit()
+        else:
+            connector.last_sync_status = SyncRunStatus.FAILED.value
+            connector.last_error = safe_error_text
+            sync_run.status = SyncRunStatus.FAILED
+            sync_run.error_message = safe_error_text
+            sync_run.completed_at = failed_at
+            await session.commit()
+
+        if is_domain_error and exc.retriable:
             raise
-        logger.warning("Connector sync failed for connector %s: %s", connector_id, error_text)
+        if is_domain_error:
+            logger.warning("Connector sync failed for connector %s: %s", connector_id, safe_error_text)
+        else:
+            logger.exception("Unexpected internal error during connector sync for %s", connector_id)
         return sync_run
 
     if schedule_ingestion and queued_job_ids:

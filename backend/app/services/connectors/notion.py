@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any
 
@@ -200,7 +200,7 @@ class NotionConnector:
                     edited_at = _parse_iso_datetime(page.get("last_edited_time"))
                     if edited_at and (latest_edited is None or edited_at > latest_edited):
                         latest_edited = edited_at
-                    if since and edited_at and edited_at <= since:
+                    if since and edited_at and edited_at < (since - timedelta(minutes=1)):
                         reached_cursor = True
                         break
 
