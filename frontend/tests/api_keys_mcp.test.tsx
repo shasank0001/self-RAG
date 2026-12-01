@@ -111,9 +111,12 @@ test("Settings API & MCP tab creates a scoped key, shows one-time secret + MCP c
   );
   expect(screen.getByText(/Bearer srk_abcd1234_plaintext_once/)).toBeTruthy();
 
-  // Revoke via ConfirmDialog.
-  fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+  // Revoke via ConfirmDialog and confirm revealed key is cleared.
+  fireEvent.click(screen.getByRole("button", { name: "Revoke Cursor IDE" }));
   await waitFor(() => expect(screen.getByRole("dialog")).toBeTruthy());
   fireEvent.click(screen.getByRole("button", { name: "Revoke key" }));
   await waitFor(() => expect(revokedPaths).toHaveLength(1));
+  await waitFor(() =>
+    expect(screen.queryByDisplayValue("srk_abcd1234_plaintext_once")).toBeNull(),
+  );
 });

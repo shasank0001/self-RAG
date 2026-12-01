@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useBins } from "@/hooks/useBins";
@@ -30,7 +30,7 @@ export function ApiKeysMcpPanel() {
   const [name, setName] = useState("");
   const [expiresInDays, setExpiresInDays] = useState<string>("90");
   const [selectedBinIds, setSelectedBinIds] = useState<string[]>([]);
-  const [revealedKey, setRevealedKey] = useState<string | null>(null);
+  const [revealedKey, setRevealedKey] = useState<{ id: string; secret: string } | null>(null);
   const [notice, setNotice] = useState("");
   const [confirmRevoke, setConfirmRevoke] = useState<ApiKeyRecord | null>(null);
 
@@ -40,7 +40,7 @@ export function ApiKeysMcpPanel() {
     onSuccess: (created) => {
       setName("");
       setSelectedBinIds([]);
-      setRevealedKey(created.api_key);
+      setRevealedKey({ id: created.id, secret: created.api_key });
       setNotice("Read-only API key created. Copy it now before leaving this tab.");
       void client.invalidateQueries({ queryKey: ["api-keys", workspaceKey] });
     },
@@ -49,11 +49,23 @@ export function ApiKeysMcpPanel() {
   const revokeMutation = useMutation({
     mutationFn: (id: string) =>
       apiFetch<void>(`/api/v1/api-keys/${id}`, { method: "DELETE" }),
-    onSuccess: () => {
+    onSuccess: (_data, revokedId) => {
+      setConfirmRevoke(null);
+      setRevealedKey((prev) => (prev?.id === revokedId ? null : prev));
       setNotice("API key revoked.");
       void client.invalidateQueries({ queryKey: ["api-keys", workspaceKey] });
     },
   });
+
+  useEffect(() => {
+    setRevealedKey(null);
+    setSelectedBinIds([]);
+    setNotice("");
+    setConfirmRevoke(null);
+    createMutation.reset();
+    revokeMutation.reset();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaceKey]);
 
   const clearErrors = () => {
     createMutation.reset();
@@ -63,7 +75,7 @@ export function ApiKeysMcpPanel() {
   const activeError = createMutation.error || revokeMutation.error || keysQuery.error;
 
   const mcpSnippet = useMemo(() => {
-    const tokenValue = revealedKey ?? "YOUR_API_KEY";
+    const tokenValue = revealedKey?.secret ?? "YOUR_API_KEY";
     const headers: Record<string, string> = {
       Authorization: `Bearer ${tokenValue}`,
     };
@@ -104,8 +116,13 @@ export function ApiKeysMcpPanel() {
   };
 
   const copyText = (value: string, successMessage: string) => {
+    clearErrors();
+    if (!navigator.clipboard?.writeText) {
+      setNotice("Select and copy the text manually.");
+      return;
+    }
     void navigator.clipboard
-      ?.writeText(value)
+      .writeText(value)
       .then(() => setNotice(successMessage))
       .catch(() => setNotice("Select and copy the text manually."));
   };
@@ -136,7 +153,7 @@ export function ApiKeysMcpPanel() {
               Copy your new API key now (shown once)
               <input
                 readOnly
-                value={revealedKey}
+                value={revealedKey.secret}
                 onFocus={(event) => event.target.select()}
               />
             </label>
@@ -144,7 +161,7 @@ export function ApiKeysMcpPanel() {
               <button
                 type="button"
                 className="bins-primary-button"
-                onClick={() => copyText(revealedKey, "API key copied.")}
+                onClick={() => copyText(revealedKey.secret, "API key copied.")}
               >
                 Copy key
               </button>
@@ -179,16 +196,19 @@ export function ApiKeysMcpPanel() {
         <div className="connector-list">
           {keysQuery.data?.map((key) => {
             const isRevoked = Boolean(key.revoked_at);
+            const isExpired =
+              !isRevoked &&
+              Boolean(key.expires_at) &&
+              new Date(key.expires_at!).getTime() <= Date.now();
+            const statusLabel = isRevoked ? "Revoked" : isExpired ? "Expired" : "Active";
             const scopeLabel = key.allowed_bin_ids?.length
               ? `${key.allowed_bin_ids.length} selected bin${key.allowed_bin_ids.length === 1 ? "" : "s"}`
               : "All accessible bins";
             return (
-              <section key={key.id} className="connector-card">
+              <article key={key.id} className="connector-card">
                 <div className="connector-run-head">
                   <strong>{key.name}</strong>
-                  <span className="connector-meta">
-                    {isRevoked ? "Revoked" : "Active"}
-                  </span>
+                  <span className="connector-meta">{statusLabel}</span>
                 </div>
                 <p className="connector-meta">
                   Prefix: <code>{key.key_prefix}…</code> · Scope: {key.scopes.join(", ")} ·{" "}
@@ -207,8 +227,10 @@ export function ApiKeysMcpPanel() {
                     <button
                       type="button"
                       className="company-danger"
+                      aria-label={`Revoke ${key.name}`}
                       disabled={revokeMutation.isPending}
                       onClick={() => {
+                        setNotice("");
                         clearErrors();
                         setConfirmRevoke(key);
                       }}
@@ -217,7 +239,7 @@ export function ApiKeysMcpPanel() {
                     </button>
                   </div>
                 ) : null}
-              </section>
+              </article>
             );
           })}
           {keysQuery.data?.length === 0 ? (
@@ -304,9 +326,8 @@ export function ApiKeysMcpPanel() {
         onCancel={() => setConfirmRevoke(null)}
         onConfirm={() => {
           if (!confirmRevoke) return;
-          const targetId = confirmRevoke.id;
-          setConfirmRevoke(null);
-          revokeMutation.mutate(targetId);
+          setNotice("");
+          revokeMutation.mutate(confirmRevoke.id);
         }}
       />
     </div>
