@@ -1,0 +1,97 @@
+{
+  "corpus": [
+    {
+      "chunk_id": "eng-err-409",
+      "source_name": "pgvector_runbook.md",
+      "text": "Error ERR_PGVEC_409 occurs when vector dimensions mismatch during HNSW index rebuild. Run scripts/reindex_items.py after updating EMBEDDING_DIMENSIONS.",
+      "embedding": [0.70, 0.71, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    },
+    {
+      "chunk_id": "eng-db-general",
+      "source_name": "database_overview.md",
+      "text": "PostgreSQL 17 hosts application tables, Alembic migrations, and connection pooling with asyncpg.",
+      "embedding": [0.99, 0.14, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    },
+    {
+      "chunk_id": "eng-celery-broker",
+      "source_name": "worker_ops.md",
+      "text": "Configure CELERY_BROKER_URL=redis://redis:6379/0 and start workers with -Q default,ingestion,connectors,digests for async connector syncs.",
+      "embedding": [0.0, 0.0, 0.72, 0.69, 0.0, 0.0, 0.0, 0.0]
+    },
+    {
+      "chunk_id": "eng-worker-general",
+      "source_name": "architecture.md",
+      "text": "Background processing decouples slow document parsing and embedding from interactive FastAPI HTTP handlers.",
+      "embedding": [0.0, 0.0, 0.99, 0.12, 0.0, 0.0, 0.0, 0.0]
+    },
+    {
+      "chunk_id": "eng-failover-steps",
+      "source_name": "oncall_failover.md",
+      "text": "Primary failover checklist: Step 1 drain write traffic, Step 2 verify replication lag is zero, Step 3 promote standby replica using pg_ctl promote.",
+      "embedding": [0.0, 0.0, 0.0, 0.0, 0.75, 0.66, 0.0, 0.0]
+    },
+    {
+      "chunk_id": "eng-oncall-general",
+      "source_name": "oncall_handbook.md",
+      "text": "On-call rotations hand off every Monday at 09:00 UTC and post incident summaries in the engineering channel.",
+      "embedding": [0.0, 0.0, 0.0, 0.0, 0.99, 0.10, 0.0, 0.0]
+    },
+    {
+      "chunk_id": "eng-rbac-viewer",
+      "source_name": "security_policy.md",
+      "text": "Workspace viewers remain strictly read-only even when a restricted bin grant specifies editor; workspace role acts as a ceiling.",
+      "embedding": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.74, 0.67]
+    },
+    {
+      "chunk_id": "eng-rbac-general",
+      "source_name": "team_onboarding.md",
+      "text": "New employees join a company workspace via an expiring invitation link verified against their Clerk email.",
+      "embedding": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.99, 0.11]
+    }
+  ],
+  "cases": [
+    {
+      "id": "err_code_pgvec",
+      "query": "How do I fix ERR_PGVEC_409 during HNSW index rebuild?",
+      "query_embedding": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      "expected_chunk_ids": ["eng-err-409"],
+      "expected_mode": "grounded"
+    },
+    {
+      "id": "celery_broker_flag",
+      "query": "What CELERY_BROKER_URL and queues do ingestion and connector workers use?",
+      "query_embedding": [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      "expected_chunk_ids": ["eng-celery-broker"],
+      "expected_mode": "grounded"
+    },
+    {
+      "id": "failover_promote",
+      "query": "What command promotes the standby replica in the primary failover checklist?",
+      "query_embedding": [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+      "expected_chunk_ids": ["eng-failover-steps"],
+      "expected_mode": "grounded"
+    },
+    {
+      "id": "rbac_ceiling",
+      "query": "Can a workspace viewer edit a restricted bin if granted editor?",
+      "query_embedding": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+      "expected_chunk_ids": ["eng-rbac-viewer"],
+      "expected_mode": "grounded"
+    },
+    {
+      "id": "out_of_corpus_abstain",
+      "query": "What is our Kubernetes multi-region Istio mesh pricing tier?",
+      "query_embedding": [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25],
+      "expected_chunk_ids": [],
+      "expected_mode": "parametric"
+    },
+    {
+      "id": "general_parametric",
+      "query": "Explain what Reciprocal Rank Fusion does in information retrieval.",
+      "query_embedding": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      "expected_chunk_ids": [],
+      "expected_mode": "parametric",
+      "select_bins": false
+    }
+  ]
+}
