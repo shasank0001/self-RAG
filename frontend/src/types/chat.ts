@@ -1,5 +1,14 @@
 export type RetrievalMode = "grounded" | "parametric";
 
+export type RetrievalSourceType = "upload" | "text" | "web" | "notion" | "gdrive";
+
+export type RetrievalFilters = {
+  source_type?: RetrievalSourceType;
+  source_name?: string;
+  file_ext?: string;
+  section_heading?: string;
+};
+
 export type BinRecord = {
   id: string;
   user_id: string;

@@ -8,6 +8,7 @@ import type {
   Citation,
   ExecutionEvent,
   MessageRecord,
+  RetrievalFilters,
   StreamDonePayload,
   StreamErrorPayload,
   ThinkingStep,
@@ -17,8 +18,25 @@ export type SendMessageArgs = {
   sessionId: string;
   message: string;
   binIds: string[];
+  retrievalFilters?: RetrievalFilters;
   cursor?: string | null;
 };
+
+function compactRetrievalFilters(
+  filters: RetrievalFilters | undefined,
+): RetrievalFilters | undefined {
+  if (!filters) {
+    return undefined;
+  }
+  const cleaned: RetrievalFilters = {};
+  if (filters.source_type) cleaned.source_type = filters.source_type;
+  if (filters.source_name?.trim()) cleaned.source_name = filters.source_name.trim();
+  if (filters.file_ext?.trim()) cleaned.file_ext = filters.file_ext.trim();
+  if (filters.section_heading?.trim()) {
+    cleaned.section_heading = filters.section_heading.trim();
+  }
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+}
 
 const RETRY_MAX = Number(import.meta.env.CHAT_STREAM_RETRY_MAX_ATTEMPTS ?? "5");
 const RETRY_BASE_MS = Number(import.meta.env.CHAT_STREAM_RETRY_BASE_MS ?? "500");
@@ -92,7 +110,8 @@ export function useChatStream() {
   );
 
   const sendMessage = useCallback(
-    async ({ sessionId, message, binIds, cursor }: SendMessageArgs) => {
+    async ({ sessionId, message, binIds, retrievalFilters, cursor }: SendMessageArgs) => {
+      const normalizedFilters = compactRetrievalFilters(retrievalFilters);
       operationControllerRef.current?.abort();
       const controller = new AbortController();
       operationControllerRef.current = controller;
@@ -205,6 +224,7 @@ export function useChatStream() {
             {
               message: activeCursor ? undefined : message,
               bin_ids: activeCursor ? undefined : binIds,
+              retrieval_filters: activeCursor ? undefined : normalizedFilters,
               cursor: activeCursor ?? undefined,
             },
             {

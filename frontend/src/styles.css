@@ -1645,3 +1645,68 @@ button.bin-card:hover {
     transition: none;
   }
 }
+
+.chat-filter-panel {
+  border-top: 1px solid var(--border);
+  padding-top: 0.7rem;
+}
+
+.chat-filter-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  cursor: pointer;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--ink);
+  list-style: none;
+}
+
+.chat-filter-summary::-webkit-details-marker {
+  display: none;
+}
+
+.chat-filter-count {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-filter-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-top: 0.65rem;
+}
+
+.chat-filter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+.chat-filter-field select,
+.chat-filter-field input {
+  width: 100%;
+  padding: 0.45rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.86rem;
+}
+
+.chat-filter-clear {
+  align-self: flex-start;
+  background: transparent;
+  border: 0;
+  padding: 0.2rem 0;
+  color: var(--accent);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+}

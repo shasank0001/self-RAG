@@ -7,7 +7,7 @@ import { MessageContent } from "@/components/MessageContent";
 import { RetrievalModeBadge } from "@/components/RetrievalModeBadge";
 import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
 import { ThinkingPanel } from "@/components/ThinkingPanel";
-import type { Citation } from "@/types/chat";
+import type { Citation, RetrievalFilters, RetrievalSourceType } from "@/types/chat";
 import {
   toStreamError,
   useBins,
@@ -26,6 +26,9 @@ export function ChatPage() {
   const { sessionId } = useParams<{ sessionId?: string }>();
   const [draft, setDraft] = useState("");
   const [selectedBinIds, setSelectedBinIds] = useState<string[]>([]);
+  const [sourceTypeFilter, setSourceTypeFilter] = useState<"" | RetrievalSourceType>("");
+  const [fileExtFilter, setFileExtFilter] = useState("");
+  const [sourceNameFilter, setSourceNameFilter] = useState("");
   const [previewTarget, setPreviewTarget] = useState<{
     binId: string;
     itemId: string;
@@ -115,6 +118,22 @@ export function ChatPage() {
     }
   };
 
+  const activeRetrievalFilters = useMemo<RetrievalFilters | undefined>(() => {
+    const next: RetrievalFilters = {};
+    if (sourceTypeFilter) next.source_type = sourceTypeFilter;
+    if (fileExtFilter) next.file_ext = fileExtFilter;
+    if (sourceNameFilter.trim()) next.source_name = sourceNameFilter.trim();
+    return Object.keys(next).length > 0 ? next : undefined;
+  }, [fileExtFilter, sourceNameFilter, sourceTypeFilter]);
+
+  const activeFilterCount = activeRetrievalFilters ? Object.keys(activeRetrievalFilters).length : 0;
+
+  const clearSourceFilters = () => {
+    setSourceTypeFilter("");
+    setFileExtFilter("");
+    setSourceNameFilter("");
+  };
+
   const onSend = async () => {
     const trimmed = draft.trim();
     if (!trimmed) {
@@ -144,6 +163,7 @@ export function ChatPage() {
         sessionId: currentSessionId,
         message: trimmed,
         binIds: selectedBinIds,
+        retrievalFilters: activeRetrievalFilters,
       });
     } catch (error) {
       const payload = toStreamError(error);
@@ -235,6 +255,69 @@ export function ChatPage() {
             }}
             disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
           />
+          <details className="chat-filter-panel">
+            <summary className="chat-filter-summary">
+              <span>Filter sources</span>
+              {activeFilterCount > 0 ? (
+                <span className="chat-filter-count">{activeFilterCount} active</span>
+              ) : null}
+            </summary>
+            <div className="chat-filter-fields">
+              <label className="chat-filter-field">
+                <span>Source type</span>
+                <select
+                  aria-label="Filter by source type"
+                  value={sourceTypeFilter}
+                  onChange={(event) =>
+                    setSourceTypeFilter(event.target.value as "" | RetrievalSourceType)
+                  }
+                  disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
+                >
+                  <option value="">All sources</option>
+                  <option value="upload">Uploaded files</option>
+                  <option value="text">Pasted text</option>
+                  <option value="web">Web crawler</option>
+                  <option value="notion">Notion</option>
+                  <option value="gdrive">Google Drive</option>
+                </select>
+              </label>
+              <label className="chat-filter-field">
+                <span>File format</span>
+                <select
+                  aria-label="Filter by file format"
+                  value={fileExtFilter}
+                  onChange={(event) => setFileExtFilter(event.target.value)}
+                  disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
+                >
+                  <option value="">Any format</option>
+                  <option value="md">Markdown (.md)</option>
+                  <option value="pdf">PDF (.pdf)</option>
+                  <option value="docx">Word (.docx)</option>
+                  <option value="txt">Plain text (.txt)</option>
+                </select>
+              </label>
+              <label className="chat-filter-field">
+                <span>Document name</span>
+                <input
+                  type="text"
+                  aria-label="Filter by document name"
+                  placeholder="e.g. runbook.md"
+                  value={sourceNameFilter}
+                  onChange={(event) => setSourceNameFilter(event.target.value)}
+                  disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
+                />
+              </label>
+              {activeFilterCount > 0 ? (
+                <button
+                  type="button"
+                  className="chat-filter-clear"
+                  onClick={clearSourceFilters}
+                >
+                  Clear filters
+                </button>
+              ) : null}
+            </div>
+          </details>
         </section>
       </aside>
 
