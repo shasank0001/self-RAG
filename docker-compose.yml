@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:17
+    image: pgvector/pgvector:pg17
     container_name: selfrag-postgres
     restart: unless-stopped
     environment:
@@ -17,6 +17,20 @@ services:
       timeout: 5s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    container_name: selfrag-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   backend:
     build:
       context: .
@@ -28,6 +42,11 @@ services:
       APP_NAME: self-rag-knowledge-chat
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/selfrag
       ALEMBIC_DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/selfrag
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      INGESTION_WORKER_MODE: celery
+      VECTOR_INDEX_BACKEND: pgvector
       API_BASE_URL: http://localhost:8000
       CLERK_ISSUER: https://your-clerk-domain
       CLERK_JWKS_URL: https://your-clerk-domain/.well-known/jwks.json
@@ -35,7 +54,7 @@ services:
       CLERK_SECRET_KEY: sk_test_xxx
       CLERK_PUBLISHABLE_KEY: pk_test_xxx
       CLERK_WEBHOOK_SECRET: whsec_xxx
-      PINECONE_API_KEY: pcsk_xxx
+      PINECONE_API_KEY: ""
       PINECONE_INDEX_NAME: self-rag-knowledge-chat
       PINECONE_REGION: us-east-1
       PINECONE_HOST: ""
@@ -49,11 +68,65 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8000/api/v1/ready\")'"]
       interval: 10s
       timeout: 5s
       retries: 10
+    profiles: ["dev"]
+
+  celery-worker:
+    build:
+      context: .
+      dockerfile: infra/docker/backend.Dockerfile
+    container_name: selfrag-celery-worker
+    restart: unless-stopped
+    command: ["celery", "-A", "app.worker.celery_app:celery_app", "worker", "--loglevel=info", "-Q", "default,ingestion,connectors,digests"]
+    environment:
+      APP_ENV: development
+      APP_NAME: self-rag-knowledge-chat
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/selfrag
+      ALEMBIC_DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/selfrag
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      INGESTION_WORKER_MODE: celery
+      VECTOR_INDEX_BACKEND: pgvector
+      OPENROUTER_API_KEY: ""
+      OPENROUTER_BASE_URL: https://openrouter.ai/api/v1
+    volumes:
+      - ./backend:/app
+      - uploads_data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    profiles: ["dev"]
+
+  celery-beat:
+    build:
+      context: .
+      dockerfile: infra/docker/backend.Dockerfile
+    container_name: selfrag-celery-beat
+    restart: unless-stopped
+    command: ["celery", "-A", "app.worker.celery_app:celery_app", "beat", "--loglevel=info"]
+    environment:
+      APP_ENV: development
+      APP_NAME: self-rag-knowledge-chat
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/selfrag
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    volumes:
+      - ./backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     profiles: ["dev"]
 
   mailhog:
@@ -67,4 +140,5 @@ services:
 
 volumes:
   postgres_data:
+  redis_data:
   uploads_data:

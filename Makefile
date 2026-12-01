@@ -1,4 +1,4 @@
-.PHONY: setup setup-backend setup-frontend dev-backend dev-frontend test db-revision db-upgrade db-downgrade
+.PHONY: setup setup-backend setup-frontend dev-backend dev-worker dev-beat dev-frontend test db-revision db-upgrade db-downgrade
 
 setup: setup-backend setup-frontend
 
@@ -10,6 +10,12 @@ setup-frontend:
 
 dev-backend:
 	cd backend && if command -v uv >/dev/null 2>&1; then uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000; else python3 -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000; fi
+
+dev-worker:
+	cd backend && if command -v uv >/dev/null 2>&1; then uv run celery -A app.worker.celery_app:celery_app worker --loglevel=info -Q default,ingestion,connectors,digests; else python3 -m celery -A app.worker.celery_app:celery_app worker --loglevel=info -Q default,ingestion,connectors,digests; fi
+
+dev-beat:
+	cd backend && if command -v uv >/dev/null 2>&1; then uv run celery -A app.worker.celery_app:celery_app beat --loglevel=info; else python3 -m celery -A app.worker.celery_app:celery_app beat --loglevel=info; fi
 
 dev-frontend:
 	cd frontend && if command -v pnpm >/dev/null 2>&1; then pnpm dev; else npm run dev; fi

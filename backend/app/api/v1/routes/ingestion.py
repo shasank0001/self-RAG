@@ -26,7 +26,7 @@ from app.services.ingestion.service import (
     queue_text_ingestion,
     queue_upload_ingestion,
 )
-from app.services.ingestion.worker import schedule_ingestion_worker
+from app.services.ingestion.worker import dispatch_ingestion_job, schedule_ingestion_worker
 
 router = APIRouter(tags=["ingestion"])
 
@@ -107,7 +107,8 @@ async def queue_text_item_ingestion(
         text=payload.text,
         source_name=payload.source_name,
     )
-    await schedule_ingestion_worker()
+    if not await dispatch_ingestion_job(queued.job.id):
+        await schedule_ingestion_worker()
     return IngestionAcceptedResponse(
         job_id=queued.job.id,
         item_id=queued.item.id,
@@ -166,7 +167,8 @@ async def queue_upload_item_ingestion(
         Path(storage_path).unlink(missing_ok=True)
         raise
 
-    await schedule_ingestion_worker()
+    if not await dispatch_ingestion_job(queued.job.id):
+        await schedule_ingestion_worker()
     return IngestionAcceptedResponse(
         job_id=queued.job.id,
         item_id=queued.item.id,
