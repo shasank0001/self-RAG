@@ -1829,3 +1829,12 @@ button.bin-card:hover {
   line-height: 1.45;
   overflow-x: auto;
 }
+
+.a2a-approval-check {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+  color: var(--ink);
+}

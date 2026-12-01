@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
+import { A2APeersPanel } from "@/components/A2APeersPanel";
 import { ApiKeysMcpPanel } from "@/components/ApiKeysMcpPanel";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ConnectorSourcesPanel } from "@/components/ConnectorSourcesPanel";
@@ -112,11 +113,12 @@ export function SettingsPage() {
               "Workspace",
               "Sources",
               "API & MCP",
+              "Agents (A2A)",
               "People",
               "Departments & projects",
               ...(admin ? ["Activity"] : []),
             ]
-          : ["Workspace", "Sources", "API & MCP"]
+          : ["Workspace", "Sources", "API & MCP", "Agents (A2A)"]
         ).map((label) => (
           <button
             key={label}
@@ -144,6 +146,7 @@ export function SettingsPage() {
       ) : null}
       {tab === "Sources" ? <ConnectorSourcesPanel /> : null}
       {tab === "API & MCP" ? <ApiKeysMcpPanel /> : null}
+      {tab === "Agents (A2A)" ? <A2APeersPanel /> : null}
       {tab === "Workspace" ? (
         <div className="company-two-column">
           <article className="bin-workbench-card">
