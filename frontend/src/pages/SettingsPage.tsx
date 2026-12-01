@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { ConnectorSourcesPanel } from "@/components/ConnectorSourcesPanel";
 import { apiFetch } from "@/lib/api/client";
 import { useWorkspace, type Workspace } from "@/lib/workspace/context";
 import type { Activity, Group, Invitation, Member } from "@/types/workspace";
@@ -104,29 +105,31 @@ export function SettingsPage() {
           </p>
         </div>
       </header>
-      {workspace ? (
-        <div className="company-tabs" aria-label="Settings sections">
-          {[
-            "Workspace",
-            "People",
-            "Departments & projects",
-            ...(admin ? ["Activity"] : []),
-          ].map((label) => (
-            <button
-              key={label}
-              className={tab === label ? "active" : ""}
-              aria-pressed={tab === label}
-              onClick={() => {
-                setTab(label);
-                mutation.reset();
-                setNotice("");
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      ) : null}
+      <div className="company-tabs" aria-label="Settings sections">
+        {(workspace
+          ? [
+              "Workspace",
+              "Sources",
+              "People",
+              "Departments & projects",
+              ...(admin ? ["Activity"] : []),
+            ]
+          : ["Workspace", "Sources"]
+        ).map((label) => (
+          <button
+            key={label}
+            className={tab === label ? "active" : ""}
+            aria-pressed={tab === label}
+            onClick={() => {
+              setTab(label);
+              mutation.reset();
+              setNotice("");
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
       {mutation.error ? (
         <p className="bins-inline-error" role="alert">
           {mutation.error.message}
@@ -137,7 +140,8 @@ export function SettingsPage() {
           {notice}
         </p>
       ) : null}
-      {tab === "Workspace" || !workspace ? (
+      {tab === "Sources" ? <ConnectorSourcesPanel /> : null}
+      {tab === "Workspace" ? (
         <div className="company-two-column">
           <article className="bin-workbench-card">
             <h3>{workspace ? "Company details" : "Create a company"}</h3>
