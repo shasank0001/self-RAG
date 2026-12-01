@@ -1,14 +1,51 @@
 from __future__ import annotations
 
 import asyncio
-import time
+from collections import OrderedDict
 from dataclasses import dataclass
+import logging
+import time
 
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 
 from app.core.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
+
+_REDIS_TOKEN_BUCKET_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local rate = tonumber(ARGV[2])
+local burst = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+
+local data = redis.call("HMGET", key, "tokens", "updated_at")
+local tokens = tonumber(data[1])
+local updated_at = tonumber(data[2])
+
+if tokens == nil or updated_at == nil then
+    tokens = burst
+    updated_at = now
+else
+    local elapsed = math.max(now - updated_at, 0)
+    tokens = math.min(burst, tokens + elapsed * rate)
+    updated_at = now
+end
+
+if tokens >= 1.0 then
+    tokens = tokens - 1.0
+    redis.call("HSET", key, "tokens", tokens, "updated_at", updated_at)
+    redis.call("EXPIRE", key, ttl)
+    return {1, 0}
+end
+
+local retry_after = (1.0 - tokens) / rate
+redis.call("HSET", key, "tokens", tokens, "updated_at", updated_at)
+redis.call("EXPIRE", key, ttl)
+return {0, retry_after}
+"""
 
 
 @dataclass(slots=True)
@@ -21,24 +58,73 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, settings: Settings | None = None) -> None:
         super().__init__(app)
         self._settings = settings or get_settings()
-        self._buckets: dict[str, _Bucket] = {}
+        self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
+        self._max_buckets = max(self._settings.rate_limit_max_buckets, 100)
         self._lock = asyncio.Lock()
+        self._redis_client = None
+        self._redis_script = None
+        self._redis_disabled_until = 0.0
 
     @staticmethod
     def _client_key(request: Request) -> str:
         client_host = request.client.host if request.client else "unknown"
         return f"{client_host}:{request.url.path}"
 
-    async def _allow(self, key: str) -> tuple[bool, float]:
+    def _get_redis(self):
+        if not self._settings.rate_limit_use_redis or not self._settings.redis_url:
+            return None, None
+        if time.monotonic() < self._redis_disabled_until:
+            return None, None
+        if self._redis_client is None:
+            try:
+                from redis.asyncio import Redis
+
+                self._redis_client = Redis.from_url(
+                    self._settings.redis_url,
+                    socket_connect_timeout=0.5,
+                    socket_timeout=0.5,
+                    decode_responses=True,
+                )
+                self._redis_script = self._redis_client.register_script(_REDIS_TOKEN_BUCKET_LUA)
+            except Exception:
+                self._redis_disabled_until = time.monotonic() + 30.0
+                return None, None
+        return self._redis_client, self._redis_script
+
+    async def _allow_redis(self, key: str, refill_rate: float, burst: int) -> tuple[bool, float] | None:
+        client, script = self._get_redis()
+        if client is None or script is None:
+            return None
+        ttl_seconds = max(int((burst / refill_rate) * 2) + 60, 60)
+        try:
+            allowed_flag, retry_after = await script(
+                keys=[f"ratelimit:{key}"],
+                args=[f"{time.time():.6f}", f"{refill_rate:.6f}", str(burst), str(ttl_seconds)],
+            )
+            return bool(int(allowed_flag)), max(float(retry_after), 0.0)
+        except Exception:
+            logger.warning("redis rate limiter unavailable; falling back to local bounded limiter")
+            self._redis_disabled_until = time.monotonic() + 30.0
+            return None
+
+    async def _allow_local(self, key: str, refill_rate: float, burst: int) -> tuple[bool, float]:
         now = time.monotonic()
-        refill_rate = max(self._settings.rate_limit_rps, 0.001)
-        burst = max(self._settings.rate_limit_burst, 1)
+        stale_after = max((burst / refill_rate) * 2.0, 60.0)
 
         async with self._lock:
             bucket = self._buckets.get(key)
             if bucket is None:
+                # Evict stale/oldest entries before inserting to keep memory strictly bounded.
+                while len(self._buckets) >= self._max_buckets:
+                    oldest_key, oldest_bucket = next(iter(self._buckets.items()))
+                    if (now - oldest_bucket.updated_at) >= stale_after or len(self._buckets) >= self._max_buckets:
+                        self._buckets.pop(oldest_key, None)
+                    else:
+                        break
                 bucket = _Bucket(tokens=float(burst), updated_at=now)
                 self._buckets[key] = bucket
+            else:
+                self._buckets.move_to_end(key)
 
             elapsed = max(now - bucket.updated_at, 0.0)
             bucket.tokens = min(float(burst), bucket.tokens + elapsed * refill_rate)
@@ -50,6 +136,16 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
             retry_after = (1.0 - bucket.tokens) / refill_rate
             return False, max(retry_after, 0.001)
+
+    async def _allow(self, key: str) -> tuple[bool, float]:
+        refill_rate = max(self._settings.rate_limit_rps, 0.001)
+        burst = max(self._settings.rate_limit_burst, 1)
+
+        redis_result = await self._allow_redis(key, refill_rate, burst)
+        if redis_result is not None:
+            return redis_result
+
+        return await self._allow_local(key, refill_rate, burst)
 
     async def dispatch(self, request: Request, call_next) -> Response:
         if not self._settings.rate_limit_enabled:

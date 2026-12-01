@@ -9,6 +9,7 @@ from typing import Protocol
 import httpx
 
 from app.core.config import Settings
+from app.core.http_client import managed_http_client
 from app.services.ingestion.errors import ExternalDependencyError
 
 
@@ -52,7 +53,7 @@ class OpenAIEmbeddingProvider:
                 retriable=False,
             )
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with managed_http_client(httpx.AsyncClient, timeout=30.0) as client:
             response = await client.post(
                 f"{self.base_url.rstrip('/')}/embeddings",
                 headers={
@@ -87,7 +88,7 @@ class OllamaEmbeddingProvider:
     base_url: str = "http://localhost:11434"
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with managed_http_client(httpx.AsyncClient, timeout=30.0) as client:
             response = await client.post(
                 f"{self.base_url.rstrip('/')}/api/embed",
                 json={

@@ -19,6 +19,7 @@ from app.api.v1.routes.webhooks import router as webhooks_router
 from app.api.v1.routes.workspaces import router as workspaces_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_error_handlers
+from app.core.http_client import close_http_client
 from app.core.logging import setup_logging
 from app.core.tracing import setup_tracing
 from app.observability.metrics import get_metrics_router
@@ -34,6 +35,7 @@ async def lifespan(_: FastAPI):
     finally:
         await shutdown_chat_streams()
         await shutdown_ingestion_worker()
+        await close_http_client()
 
 
 def _resolve_cors_origins(settings: Settings) -> list[str]:

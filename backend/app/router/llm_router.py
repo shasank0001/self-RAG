@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.api.middleware.request_context import bind_request_context, update_request_context
 from app.core.config import Settings, get_settings
+from app.core.http_client import managed_http_client
 from app.core.pipeline_config import SelfRagConfig, get_pipeline_config
 from app.core.tracing import start_span
 from app.observability.costs import extract_usage_from_payload, get_cost_calculator
@@ -192,8 +193,12 @@ class OpenAICompatibleAdapter:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-                response = await client.post(f"{self._base_url}/chat/completions", json=payload, headers=headers)
+            async with managed_http_client(httpx.AsyncClient, timeout=timeout_seconds) as client:
+                response = await client.post(
+                    f"{self._base_url}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                )
         except httpx.TimeoutException as exc:
             raise RouterCallError(
                 error_type=RouterErrorType.TIMEOUT,
@@ -268,7 +273,7 @@ class OllamaAdapter:
         timeout_seconds = max(request.timeout_ms, 1) / 1000
 
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with managed_http_client(httpx.AsyncClient, timeout=timeout_seconds) as client:
                 response = await client.post(f"{self._base_url}/api/chat", json=payload)
         except httpx.TimeoutException as exc:
             raise RouterCallError(

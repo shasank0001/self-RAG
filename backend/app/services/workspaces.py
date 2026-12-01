@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.errors import NotFoundError, UpstreamError
+from app.core.http_client import managed_http_client
 from app.models.user import User
 from app.models.workspace import Workspace, WorkspaceAuditEvent, WorkspaceMember
 from app.services.authorization import require_workspace_member
@@ -56,7 +57,7 @@ async def verified_emails(user: User) -> set[str]:
     if not secret:
         raise UpstreamError(message="Invitation acceptance requires Clerk server configuration")
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with managed_http_client(httpx.AsyncClient, timeout=10.0) as client:
             response = await client.get(
                 f"https://api.clerk.com/v1/users/{quote(user.clerk_user_id, safe='')}",
                 headers={"Authorization": f"Bearer {secret}"},

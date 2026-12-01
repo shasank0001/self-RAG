@@ -47,7 +47,13 @@ class Settings(BaseSettings):
     embedding_provider: str = Field(default="openrouter", alias="EMBEDDING_PROVIDER")
     embedding_model: str = Field(default="openai/text-embedding-3-small", alias="EMBEDDING_MODEL")
     embedding_dimensions: int = Field(default=1536, alias="EMBEDDING_DIMENSIONS")
-    vector_index_backend: str = Field(default="pinecone", alias="VECTOR_INDEX_BACKEND")
+    vector_index_backend: str = Field(default="pgvector", alias="VECTOR_INDEX_BACKEND")
+
+    redis_url: str = Field(default="", alias="REDIS_URL")
+    celery_broker_url: str = Field(default="", alias="CELERY_BROKER_URL")
+    celery_result_backend: str = Field(default="", alias="CELERY_RESULT_BACKEND")
+    ingestion_worker_mode: str = Field(default="auto", alias="INGESTION_WORKER_MODE")
+    storage_backend: str = Field(default="local", alias="STORAGE_BACKEND")
 
     pipeline_config_path: str = Field(default="config.yaml", alias="PIPELINE_CONFIG_PATH")
 
@@ -82,7 +88,17 @@ class Settings(BaseSettings):
     rate_limit_rps: float = Field(default=20.0, alias="RATE_LIMIT_RPS")
     rate_limit_burst: int = Field(default=120, alias="RATE_LIMIT_BURST")
     rate_limit_enabled: bool = Field(default=True, alias="RATE_LIMIT_ENABLED")
+    rate_limit_max_buckets: int = Field(default=10_000, alias="RATE_LIMIT_MAX_BUCKETS", ge=100)
+    rate_limit_use_redis: bool = Field(default=True, alias="RATE_LIMIT_USE_REDIS")
     request_body_limit_bytes: int = Field(default=2_097_152, alias="REQUEST_BODY_LIMIT_BYTES")
+
+    @property
+    def resolved_celery_broker_url(self) -> str:
+        return self.celery_broker_url or self.redis_url
+
+    @property
+    def resolved_celery_result_backend(self) -> str:
+        return self.celery_result_backend or self.resolved_celery_broker_url
 
     @field_validator("alembic_database_url")
     @classmethod

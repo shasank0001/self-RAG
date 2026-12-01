@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from dataclasses import dataclass
 
@@ -29,7 +30,7 @@ async def get_current_claims(
 
     token = credentials.credentials
     try:
-        return verify_clerk_token(token)
+        return await asyncio.to_thread(verify_clerk_token, token)
     except UnauthorizedError:
         logger.warning("token verification failed")
         raise

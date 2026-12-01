@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, status
@@ -30,6 +31,8 @@ class SessionResponse(BaseModel):
     title: str
     initial_bin_ids: list[UUID]
     last_active_bin_ids: list[UUID]
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 class SessionBinsUpdateRequest(BaseModel):
