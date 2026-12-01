@@ -8,6 +8,7 @@ from app.api.middleware.request_context import RequestContextMiddleware
 from app.api.dependencies.security import BodySizeLimitMiddleware
 from app.api.v1.routes.auth import router as auth_router
 from app.api.v1.routes.bins import router as bins_router
+from app.api.v1.routes.connectors import router as connectors_router
 from app.api.v1.routes.documents import router as documents_router
 from app.api.v1.routes.chat import router as chat_router, shutdown_chat_streams
 from app.api.v1.routes.health import router as health_router
@@ -73,6 +74,7 @@ def create_app() -> FastAPI:
     api_v1.include_router(health_router)
     api_v1.include_router(auth_router)
     api_v1.include_router(bins_router)
+    api_v1.include_router(connectors_router)
     api_v1.include_router(documents_router)
     api_v1.include_router(workspaces_router)
     api_v1.include_router(ingestion_router)

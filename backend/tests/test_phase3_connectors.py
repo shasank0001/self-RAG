@@ -524,3 +524,83 @@ def test_celery_connector_routes_and_beat_schedule() -> None:
     assert routes["app.worker.tasks.sync_connector_task"] == {"queue": "connectors"}
     assert routes["app.worker.tasks.schedule_due_connector_syncs"] == {"queue": "connectors"}
     assert "schedule-due-connector-syncs" in celery_app.conf.beat_schedule
+
+
+def test_connectors_api_create_rejects_ssrf_and_hides_secrets(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.api.v1.routes import connectors as connector_routes
+    from app.auth.dependencies import get_current_user
+    from app.db.session import get_db_session
+    from app.main import create_app
+    from app.models.connector import ConnectorCredential
+    from app.models.user import User
+
+    user = User(id=uuid4(), clerk_user_id="user_conn_api", email="conn@example.com")
+    bin_id = uuid4()
+    target_bin = Bin(id=bin_id, user_id=user.id, title="Runbooks", vector_namespace="ns_runbooks", workspace_id=None)
+
+    stored: list[object] = []
+
+    class FakeRouteSession:
+        def add(self, obj: object) -> None:
+            if getattr(obj, "id", None) is None and hasattr(obj, "id"):
+                obj.id = uuid4()
+            stored.append(obj)
+
+        async def flush(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+    async def fake_require_bin_access(*_args, **_kwargs):
+        return target_bin
+
+    monkeypatch.setattr(connector_routes, "require_bin_access", fake_require_bin_access)
+
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: user
+
+    async def override_db():
+        yield FakeRouteSession()
+
+    app.dependency_overrides[get_db_session] = override_db
+
+    with TestClient(app) as client:
+        # SSRF URL must be rejected cleanly with 400.
+        bad = client.post(
+            "/api/v1/connectors",
+            json={
+                "bin_id": str(bin_id),
+                "provider": "web",
+                "name": "Local Metadata",
+                "config": {"url": "http://169.254.169.254/latest/meta-data/"},
+            },
+        )
+        assert bad.status_code == 400
+        assert bad.json()["error"]["code"] == "invalid_connector_url"
+
+        # Notion connector encrypts credentials and never returns raw token in JSON.
+        good = client.post(
+            "/api/v1/connectors",
+            json={
+                "bin_id": str(bin_id),
+                "provider": "notion",
+                "name": "Engineering Wiki",
+                "config": {"max_pages": 20},
+                "credentials": {"token": "ntn_super_secret_token_9876"},
+                "sync_schedule": "daily",
+            },
+        )
+        assert good.status_code == 201
+        body = good.json()
+        assert body["provider"] == "notion"
+        assert body["has_credentials"] is True
+        assert body["key_hint"] == "••••9876"
+        assert "ntn_super_secret" not in good.text
+
+        creds = [obj for obj in stored if isinstance(obj, ConnectorCredential)]
+        assert len(creds) == 1
+        assert "ntn_super_secret" not in creds[0].encrypted_payload
+
