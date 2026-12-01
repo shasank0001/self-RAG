@@ -1,3 +1,4 @@
+from app.models.api_key import ApiKey
 from app.models.bin import Bin
 from app.models.chat_message import ChatMessage
 from app.models.chat_session import ChatSession
@@ -19,6 +20,7 @@ from app.models.user import User
 from app.models.webhook_event import WebhookEvent
 
 __all__ = [
+    "ApiKey",
     "Bin",
     "ChatMessage",
     "ChatSession",

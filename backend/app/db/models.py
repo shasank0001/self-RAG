@@ -1,4 +1,5 @@
 from app.models import (
+    ApiKey,
     Bin,
     ChatMessage,
     ChatSession,
@@ -27,6 +28,7 @@ from app.models.workspace import (
 
 __all__ = [
     "User",
+    "ApiKey",
     "Bin",
     "Connector",
     "ConnectorCredential",
