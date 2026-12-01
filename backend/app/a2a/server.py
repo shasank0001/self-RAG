@@ -1,0 +1,374 @@
+from __future__ import annotations
+
+import json
+import logging
+from datetime import UTC, datetime
+from typing import Any, AsyncIterator
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth.principal import Principal, get_current_principal, resolve_principal_bins
+from app.core.config import get_settings
+from app.core.errors import AppError, BadRequestError, ForbiddenError, NotFoundError
+from app.db.session import get_db_session
+from app.mcp.tools import _to_selected_bins
+from app.models.a2a import A2ATask
+from app.pipeline.graph import build_graph_runtime, invoke_knowledge_search
+from app.services.retrieval.filters import RetrievalFilters
+from app.services.workspaces import audit
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["a2a"])
+
+
+def build_agent_card() -> dict[str, Any]:
+    settings = get_settings()
+    base = settings.api_base_url.rstrip("/")
+    a2a_url = f"{base}/a2a"
+    return {
+        "name": "Self-RAG Knowledge OS",
+        "description": "Grounded, citation-backed engineering knowledge agent with hybrid search and bin-level RBAC.",
+        "version": "1.0.0",
+        "url": a2a_url,
+        "supportedInterfaces": [
+            {
+                "url": a2a_url,
+                "protocolBinding": "JSONRPC",
+                "protocolVersion": "1.0",
+            }
+        ],
+        "capabilities": {
+            "streaming": True,
+            "pushNotifications": False,
+            "stateTransitionHistory": False,
+        },
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain", "application/json"],
+        "securitySchemes": {
+            "bearerAuth": {
+                "type": "http",
+                "scheme": "bearer",
+                "bearerFormat": "API Key (srk_...) or Clerk JWT",
+            }
+        },
+        "security": [{"bearerAuth": []}],
+        "skills": [
+            {
+                "id": "knowledge_qa",
+                "name": "Grounded Knowledge Q&A",
+                "description": "Answer engineering and documentation questions grounded in authorized bins with source citations.",
+                "tags": ["rag", "citations", "knowledge-base"],
+                "inputModes": ["text/plain"],
+                "outputModes": ["text/plain", "application/json"],
+            },
+            {
+                "id": "knowledge_search",
+                "name": "Hybrid Knowledge Search",
+                "description": "Search authorized bins using dense + BM25 hybrid retrieval and cross-reranking.",
+                "tags": ["search", "hybrid", "pgvector"],
+                "inputModes": ["text/plain"],
+                "outputModes": ["application/json"],
+            },
+        ],
+    }
+
+
+@router.get("/.well-known/agent.json")
+@router.get("/.well-known/agent-card.json")
+async def get_agent_card() -> JSONResponse:
+    return JSONResponse(content=build_agent_card())
+
+
+def _jsonrpc_ok(req_id: Any, result: dict[str, Any]) -> JSONResponse:
+    return JSONResponse(content={"jsonrpc": "2.0", "id": req_id, "result": jsonable_encoder(result)})
+
+
+def _jsonrpc_err(req_id: Any, *, code: int, message: str, http_status: int = status.HTTP_200_OK) -> JSONResponse:
+    return JSONResponse(
+        status_code=http_status,
+        content={"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}},
+    )
+
+
+def _extract_message_text(params: dict[str, Any]) -> str:
+    msg = params.get("message")
+    if not isinstance(msg, dict):
+        raise BadRequestError(code="invalid_a2a_params", message="Missing 'message' object in params.")
+    parts = msg.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise BadRequestError(code="invalid_a2a_params", message="'message.parts' must be a non-empty list.")
+    texts: list[str] = []
+    for part in parts:
+        if isinstance(part, dict) and isinstance(part.get("text"), str):
+            text = part["text"].strip()
+            if text:
+                texts.append(text)
+    combined = "\n".join(texts).strip()
+    if not combined:
+        raise BadRequestError(code="invalid_a2a_params", message="Message contains no text parts.")
+    return combined
+
+
+def _extract_optional_bin_ids(metadata: dict[str, Any]) -> list[UUID] | None:
+    raw = metadata.get("bin_ids")
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise BadRequestError(code="invalid_a2a_params", message="'metadata.bin_ids' must be a list of UUIDs.")
+    parsed: list[UUID] = []
+    for entry in raw:
+        try:
+            parsed.append(UUID(str(entry)))
+        except ValueError as exc:
+            raise BadRequestError(code="invalid_a2a_params", message=f"Invalid bin UUID: {entry}") from exc
+    return parsed
+
+
+def _extract_optional_filters(metadata: dict[str, Any]) -> RetrievalFilters | None:
+    raw = metadata.get("retrieval_filters")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise BadRequestError(code="invalid_a2a_params", message="'metadata.retrieval_filters' must be an object.")
+    try:
+        parsed = RetrievalFilters.model_validate(raw)
+    except ValidationError as exc:
+        raise BadRequestError(code="invalid_a2a_params", message=f"Invalid retrieval_filters: {exc.errors()[0]['msg']}") from exc
+    return None if parsed.is_empty() else parsed
+
+
+def _format_a2a_task(task: A2ATask) -> dict[str, Any]:
+    result = task.result_json or {}
+    answer = str(result.get("answer") or "")
+    citations = result.get("citations") or []
+    artifacts: list[dict[str, Any]] = []
+    if answer or citations:
+        artifacts.append(
+            {
+                "artifactId": f"art-{task.id.hex[:12]}",
+                "name": "knowledge_response",
+                "parts": [
+                    {"kind": "text", "text": answer},
+                    {
+                        "kind": "data",
+                        "data": {
+                            "retrieval_mode": result.get("retrieval_mode", "grounded"),
+                            "citations": citations,
+                            "bin_ids_used": result.get("bin_ids_used", []),
+                        },
+                    },
+                ],
+            }
+        )
+
+    status_payload: dict[str, Any] = {
+        "state": task.state,
+        "timestamp": (task.updated_at or datetime.now(UTC)).isoformat(),
+    }
+    if task.error_message:
+        status_payload["message"] = {
+            "role": "agent",
+            "parts": [{"kind": "text", "text": task.error_message}],
+        }
+
+    return {
+        "id": str(task.id),
+        "contextId": task.context_id,
+        "status": status_payload,
+        "artifacts": artifacts,
+    }
+
+
+async def _execute_a2a_message(
+    session: AsyncSession,
+    *,
+    principal: Principal,
+    params: dict[str, Any],
+) -> A2ATask:
+    if not principal.has_scope("read"):
+        raise ForbiddenError(message="Principal lacks read scope for A2A tasks.")
+
+    prompt = _extract_message_text(params)
+    metadata = params.get("metadata") if isinstance(params.get("metadata"), dict) else {}
+    requested_bin_ids = _extract_optional_bin_ids(metadata)
+    filters = _extract_optional_filters(metadata)
+    context_id = str(params.get("contextId") or metadata.get("context_id") or uuid4().hex)[:128]
+
+    bins = await resolve_principal_bins(session, principal, requested_bin_ids=requested_bin_ids)
+    selected_bins = _to_selected_bins(bins)
+
+    task = A2ATask(
+        id=uuid4(),
+        context_id=context_id,
+        user_id=principal.user_id,
+        workspace_id=principal.workspace_id,
+        state="working",
+        input_text=prompt,
+    )
+    session.add(task)
+    await session.flush()
+
+    try:
+        if not selected_bins:
+            search_result: dict[str, Any] = {
+                "answer": "No indexed knowledge bins are available in your authorized scope to answer this request.",
+                "retrieval_mode": "grounded",
+                "citations": [],
+                "bin_ids_used": [],
+                "error": None,
+            }
+        else:
+            runtime = build_graph_runtime()
+            search_result = await invoke_knowledge_search(
+                runtime=runtime,
+                query=prompt,
+                selected_bins=selected_bins,
+                retrieval_filters=filters,
+            )
+
+        if search_result.get("error"):
+            task.state = "failed"
+            task.error_message = str(search_result["error"].get("message") or "Self-RAG execution failed.")
+            task.result_json = jsonable_encoder(search_result)
+        else:
+            task.state = "completed"
+            task.result_json = jsonable_encoder(search_result)
+    except AppError as exc:
+        task.state = "failed"
+        task.error_message = exc.message
+    except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error during inbound A2A execution")
+        task.state = "failed"
+        task.error_message = "Internal error executing A2A task."
+
+    if principal.workspace_id is not None:
+        audit(
+            session,
+            principal.workspace_id,
+            principal.user_id,
+            "a2a.task_completed",
+            "a2a_task",
+            task.id,
+            actor=principal.actor_label,
+            state=task.state,
+            bin_count=len(selected_bins),
+        )
+    await session.commit()
+    return task
+
+
+@router.post("/a2a")
+async def a2a_endpoint(
+    request: Request,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_db_session),
+) -> Response:
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return _jsonrpc_err(None, code=-32700, message="Parse error: invalid JSON", http_status=400)
+
+    if not isinstance(body, dict) or body.get("jsonrpc") != "2.0":
+        return _jsonrpc_err(None, code=-32600, message="Invalid Request: expected JSON-RPC 2.0 object", http_status=400)
+
+    method = body.get("method")
+    req_id = body.get("id")
+    raw_params = body.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return _jsonrpc_err(req_id, code=-32602, message="Invalid params: expected JSON object")
+    params: dict[str, Any] = raw_params or {}
+
+    if not isinstance(method, str):
+        return _jsonrpc_err(req_id, code=-32600, message="Invalid Request: missing method", http_status=400)
+
+    if method == "message/send":
+        try:
+            task = await _execute_a2a_message(session, principal=principal, params=params)
+            return _jsonrpc_ok(req_id, _format_a2a_task(task))
+        except AppError as exc:
+            code = -32602 if exc.code == "invalid_a2a_params" else -32000
+            return _jsonrpc_err(req_id, code=code, message=exc.message)
+
+    if method == "message/stream":
+        try:
+            task = await _execute_a2a_message(session, principal=principal, params=params)
+            formatted = jsonable_encoder(_format_a2a_task(task))
+        except AppError as exc:
+            code = -32602 if exc.code == "invalid_a2a_params" else -32000
+            return _jsonrpc_err(req_id, code=code, message=exc.message)
+
+        async def event_stream() -> AsyncIterator[str]:
+            working_evt = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "kind": "status-update",
+                    "taskId": formatted["id"],
+                    "contextId": formatted["contextId"],
+                    "status": {"state": "working"},
+                    "final": False,
+                },
+            }
+            yield f"data: {json.dumps(working_evt)}\n\n"
+
+            for artifact in formatted.get("artifacts", []):
+                art_evt = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "kind": "artifact-update",
+                        "taskId": formatted["id"],
+                        "contextId": formatted["contextId"],
+                        "artifact": artifact,
+                    },
+                }
+                yield f"data: {json.dumps(art_evt)}\n\n"
+
+            final_evt = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "kind": "status-update",
+                    "taskId": formatted["id"],
+                    "contextId": formatted["contextId"],
+                    "status": formatted["status"],
+                    "final": True,
+                },
+            }
+            yield f"data: {json.dumps(final_evt)}\n\n"
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    if method in {"tasks/get", "tasks/cancel"}:
+        raw_task_id = params.get("id")
+        try:
+            task_id = UUID(str(raw_task_id))
+        except (TypeError, ValueError):
+            return _jsonrpc_err(req_id, code=-32602, message="Invalid params: valid task 'id' UUID is required.")
+
+        task = await session.scalar(
+            select(A2ATask).where(
+                A2ATask.id == task_id,
+                A2ATask.user_id == principal.user_id,
+                A2ATask.workspace_id == principal.workspace_id
+                if principal.workspace_id is not None
+                else A2ATask.workspace_id.is_(None),
+            )
+        )
+        if task is None:
+            return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
+
+        if method == "tasks/cancel" and task.state not in {"completed", "failed", "canceled"}:
+            task.state = "canceled"
+            await session.commit()
+
+        return _jsonrpc_ok(req_id, _format_a2a_task(task))
+
+    return _jsonrpc_err(req_id, code=-32601, message=f"Method not found: {method}")
