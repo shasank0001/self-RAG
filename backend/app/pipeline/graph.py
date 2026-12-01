@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, cast
 
+from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
 from app.core.config import Settings, get_settings
@@ -251,7 +252,7 @@ def _with_node_timeout(
     return _wrapped
 
 
-def _build_compiled_graph(runtime: GraphRuntime):
+def _build_compiled_graph(runtime: GraphRuntime, *, enable_token_streaming: bool = False):
     config = runtime.pipeline_config
     timeout_ms = config.pipeline.node_timeout_ms
 
@@ -283,7 +284,19 @@ def _build_compiled_graph(runtime: GraphRuntime):
         )
 
     async def _answer_generator(state: GraphState) -> dict[str, Any]:
-        return await answer_generator_node(state, router=runtime.router, prompt_registry=runtime.prompt_registry)
+        on_token = None
+        if enable_token_streaming:
+            try:
+                writer = get_stream_writer()
+                on_token = lambda delta: writer({"type": "token", "text": delta})
+            except Exception:
+                on_token = None
+        return await answer_generator_node(
+            state,
+            router=runtime.router,
+            prompt_registry=runtime.prompt_registry,
+            on_token=on_token,
+        )
 
     async def _hallucination_grader(state: GraphState) -> dict[str, Any]:
         return await hallucination_grader_node(
@@ -376,12 +389,12 @@ async def stream_self_rag_graph(
     selected_bins: list[SelectedBin],
 ) -> AsyncIterator[tuple[str, Any]]:
     initial_state = _initial_graph_state(user_query=user_query, selected_bins=selected_bins)
-    graph = _build_compiled_graph(runtime)
+    graph = _build_compiled_graph(runtime, enable_token_streaming=True)
     last_state_payload: dict[str, Any] | None = None
 
     logger.info("graph.execution.started", extra={"bin_count": len(selected_bins)})
     with start_span("graph.execution", attributes={"selected_bin_count": len(selected_bins)}):
-        async for item in graph.astream(initial_state, stream_mode=["tasks", "values"]):
+        async for item in graph.astream(initial_state, stream_mode=["tasks", "values", "custom"]):
             if isinstance(item, tuple) and len(item) == 2 and item[0] == "values" and isinstance(item[1], dict):
                 last_state_payload = item[1]
             yield item

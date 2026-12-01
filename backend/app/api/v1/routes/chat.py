@@ -148,6 +148,7 @@ def _build_post_graph_events(
     thinking_steps: list[dict[str, Any]],
     heartbeat_interval_ms: int,
     start_sequence: int,
+    emit_tokens: bool = True,
 ) -> list[StreamEvent]:
     done_payload = _done_payload(
         assistant_message_id=assistant_message_id,
@@ -155,11 +156,10 @@ def _build_post_graph_events(
         graph_state=graph_state,
         thinking_steps=thinking_steps,
     )
-    chunks = _chunk_text(graph_state.final_answer or "")
-
     events: list[StreamEvent] = []
-    for chunk in chunks:
-        events.append(StreamEvent(id="", event="token", data={"text": chunk}, ts=_now_iso()))
+    if emit_tokens:
+        for chunk in _chunk_text(graph_state.final_answer or ""):
+            events.append(StreamEvent(id="", event="token", data={"text": chunk}, ts=_now_iso()))
 
     events.append(
         StreamEvent(
@@ -546,8 +546,9 @@ async def create_chat_turn(
                     stream_session.add(assistant_record)
                     await stream_session.commit()
                     next_sequence = 1
-                    thinking_events: list[StreamEvent] = []
+                    streamed_events: list[StreamEvent] = []
                     thinking_steps: list[dict[str, Any]] = []
+                    live_tokens_emitted = False
                     task_attempts: dict[str, int] = {}
                     task_context: dict[str, dict[str, Any]] = {}
                     last_graph_state_payload: dict[str, Any] | None = None
@@ -561,6 +562,37 @@ async def create_chat_turn(
                             await check_delivery_access()
                         if mode == "values" and isinstance(data, dict):
                             last_graph_state_payload = data
+                            continue
+                        if mode == "custom" and isinstance(data, dict):
+                            event_type = str(data.get("type") or "")
+                            if event_type == "token" and data.get("text"):
+                                live_tokens_emitted = True
+                                token_event = StreamEvent(
+                                    id=f"{assistant_message_id}:{next_sequence}",
+                                    event="token",
+                                    data={"text": str(data["text"])},
+                                    ts=_now_iso(),
+                                )
+                                next_sequence += 1
+                                streamed_events.append(token_event)
+                                yield _encode_sse(token_event)
+                            elif event_type in {"tool_call", "tool_result", "agent_handoff"}:
+                                custom_event = StreamEvent(
+                                    id=f"{assistant_message_id}:{next_sequence}",
+                                    event=event_type,
+                                    data={k: v for k, v in data.items() if k != "type"},
+                                    ts=_now_iso(),
+                                )
+                                next_sequence += 1
+                                streamed_events.append(custom_event)
+                                assistant_record.provider_metadata = {
+                                    "stream": {
+                                        "events": [item.model_dump(mode="json") for item in streamed_events],
+                                        "status": "running",
+                                    }
+                                }
+                                await stream_session.commit()
+                                yield _encode_sse(custom_event)
                             continue
                         if mode != "tasks" or not isinstance(data, dict):
                             continue
@@ -576,10 +608,10 @@ async def create_chat_turn(
                             continue
 
                         next_sequence += 1
-                        thinking_events.append(thinking_event)
+                        streamed_events.append(thinking_event)
                         thinking_steps.append({**thinking_event.data, "ts": thinking_event.ts})
                         assistant_record.provider_metadata = {"stream": {
-                            "events": [item.model_dump(mode="json") for item in thinking_events], "status": "running",
+                            "events": [item.model_dump(mode="json") for item in streamed_events], "status": "running",
                         }}
                         await stream_session.commit()
                         yield _encode_sse(thinking_event)
@@ -595,8 +627,9 @@ async def create_chat_turn(
                         thinking_steps=thinking_steps,
                         heartbeat_interval_ms=heartbeat_interval_ms,
                         start_sequence=next_sequence,
+                        emit_tokens=not live_tokens_emitted,
                     )
-                    all_events = thinking_events + post_graph_events
+                    all_events = streamed_events + post_graph_events
 
                     await persist_chat_turn_result(
                         stream_session,

@@ -29,6 +29,10 @@ class _TimeoutBoundClient:
         kwargs.setdefault("timeout", self._timeout)
         return await self._client.request(method, url, **kwargs)
 
+    def stream(self, method: str, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.stream(method, url, **kwargs)
+
 
 def get_http_client() -> httpx.AsyncClient:
     global _shared_client

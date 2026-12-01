@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from app.pipeline.prompts.registry import PromptRegistry
 from app.pipeline.state import Citation, GraphState, NodeOutcome, ProviderMessage, RetrievalMode
-from app.router.llm_router import LLMRouter
+from app.router.llm_router import LLMRouter, RouterCallResult
 
 
 def _build_context(documents) -> str:
@@ -41,6 +43,7 @@ async def answer_generator_node(
     *,
     router: LLMRouter,
     prompt_registry: PromptRegistry,
+    on_token: Callable[[str], None] | None = None,
 ) -> dict:
     grounded_docs = state.relevant_documents
     retrieval_mode = RetrievalMode.GROUNDED if grounded_docs else RetrievalMode.PARAMETRIC
@@ -53,14 +56,30 @@ async def answer_generator_node(
         feedback=state.hallucination_feedback or "",
     )
 
-    response = await router.call_node(
-        node_name="answer_generator",
-        messages=[
-            ProviderMessage(role="system", content=prompt),
-            ProviderMessage(role="user", content=state.active_query),
-        ],
-        timeout_ms=None,
-    )
+    messages = [
+        ProviderMessage(role="system", content=prompt),
+        ProviderMessage(role="user", content=state.active_query),
+    ]
+
+    response: RouterCallResult | None = None
+    stream_fn = getattr(router, "stream_node", None)
+    if on_token is not None and callable(stream_fn):
+        async for event in stream_fn(
+            node_name="answer_generator",
+            messages=messages,
+            timeout_ms=None,
+        ):
+            if event.kind == "token" and event.text:
+                on_token(event.text)
+            elif event.kind == "final" and event.result is not None:
+                response = event.result
+
+    if response is None:
+        response = await router.call_node(
+            node_name="answer_generator",
+            messages=messages,
+            timeout_ms=None,
+        )
 
     answer = response.content.strip()
     next_step = NodeOutcome.GENERATE if retrieval_mode == RetrievalMode.PARAMETRIC else NodeOutcome.REGENERATE

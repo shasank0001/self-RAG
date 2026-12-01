@@ -62,11 +62,30 @@ class Citation(BaseModel):
     version: int | None = None
 
 
+class ToolCall(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    arguments: dict[str, Any] | str = Field(default_factory=dict)
+
+
+class ToolDefinition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    description: str
+    parameters: dict[str, Any] = Field(default_factory=lambda: {"type": "object", "properties": {}})
+
+
 class ProviderMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    role: Literal["system", "user", "assistant"]
-    content: str
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str = ""
+    name: str | None = None
+    tool_call_id: str | None = None
+    tool_calls: list[ToolCall] | None = None
 
 
 class ProviderRequest(BaseModel):
@@ -78,6 +97,10 @@ class ProviderRequest(BaseModel):
     messages: list[ProviderMessage]
     timeout_ms: int
     temperature: float = 0.0
+    tools: list[ToolDefinition] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    response_format: dict[str, Any] | None = None
+    stream: bool = False
 
 
 class ProviderResponse(BaseModel):
@@ -88,6 +111,8 @@ class ProviderResponse(BaseModel):
     content: str
     raw_payload: dict[str, Any] = Field(default_factory=dict)
     usage: dict[str, int | float] = Field(default_factory=dict)
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    finish_reason: str | None = None
 
 
 class RetrievalDecisionPayload(BaseModel):
