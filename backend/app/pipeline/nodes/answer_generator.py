@@ -55,9 +55,19 @@ async def answer_generator_node(
         context=_build_context(grounded_docs),
         feedback=state.hallucination_feedback or "",
     )
+    if state.memory_context:
+        memory_block = "\n".join(f"- {fact}" for fact in state.memory_context if fact.strip())
+        if memory_block:
+            prompt = f"{prompt}\n\nRelevant workspace/user memory:\n{memory_block}"
 
+    history_messages = [
+        item
+        for item in state.conversation_history[-6:]
+        if item.role in {"user", "assistant"} and item.content.strip()
+    ]
     messages = [
         ProviderMessage(role="system", content=prompt),
+        *history_messages,
         ProviderMessage(role="user", content=state.active_query),
     ]
 

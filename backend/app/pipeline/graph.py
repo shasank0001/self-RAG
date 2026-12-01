@@ -20,7 +20,7 @@ from app.pipeline.nodes.relevance_grader import relevance_grader_node
 from app.pipeline.nodes.retrieval import retrieval_node
 from app.pipeline.nodes.retrieval_decision import retrieval_decision_node
 from app.pipeline.prompts.registry import PromptRegistry
-from app.pipeline.state import GraphError, GraphState, NodeOutcome, SelectedBin
+from app.pipeline.state import GraphError, GraphState, NodeOutcome, ProviderMessage, SelectedBin
 from app.router.embedding_router import EmbeddingAlignmentError, EmbeddingRouter
 from app.router.llm_router import LLMRouter, RouterCallError
 from app.router.error_types import RouterErrorType
@@ -44,6 +44,8 @@ class GraphRuntime:
     router: LLMRouter
     embedding_router: EmbeddingRouter
     vector_index: VectorIndex
+    checkpointer: Any = None
+    store: Any = None
 
 
 def build_graph_runtime(
@@ -53,6 +55,8 @@ def build_graph_runtime(
     router: LLMRouter | None = None,
     embedding_router: EmbeddingRouter | None = None,
     vector_index: VectorIndex | None = None,
+    checkpointer: Any = None,
+    store: Any = None,
 ) -> GraphRuntime:
     settings = settings or get_settings()
     pipeline_config = pipeline_config or get_pipeline_config()
@@ -69,6 +73,8 @@ def build_graph_runtime(
         router=llm_router,
         embedding_router=embed_router,
         vector_index=resolved_vector_index,
+        checkpointer=checkpointer,
+        store=store,
     )
 
 
@@ -160,12 +166,42 @@ def _with_node_timeout(
     node_callable: NodeCallable,
 ) -> NodeCallable:
     async def _wrapped(state: GraphState) -> dict[str, Any]:
+        if state.step_count >= state.max_steps:
+            metrics.inc("selfrag_graph_node_errors_total", node=node_name, error_type="guardrail_steps")
+            payload = _structured_graph_error(
+                code="max_steps_exceeded",
+                message=f"Execution exceeded max step guardrail ({state.max_steps})",
+                node_name=node_name,
+                error_type=RouterErrorType.BAD_REQUEST,
+                retryable=False,
+                details={"step_count": state.step_count, "max_steps": state.max_steps},
+            )
+            payload["edge_transitions"] = [*state.edge_transitions, f"{node_name}:max_steps_exceeded"]
+            return payload
+
+        if state.max_estimated_cost_usd is not None and state.total_estimated_cost_usd > state.max_estimated_cost_usd:
+            metrics.inc("selfrag_graph_node_errors_total", node=node_name, error_type="guardrail_cost")
+            payload = _structured_graph_error(
+                code="cost_budget_exceeded",
+                message="Execution exceeded estimated cost budget guardrail",
+                node_name=node_name,
+                error_type=RouterErrorType.BAD_REQUEST,
+                retryable=False,
+                details={
+                    "estimated_cost_usd": round(state.total_estimated_cost_usd, 6),
+                    "max_estimated_cost_usd": state.max_estimated_cost_usd,
+                },
+            )
+            payload["edge_transitions"] = [*state.edge_transitions, f"{node_name}:cost_budget_exceeded"]
+            return payload
+
         started = time.perf_counter()
         try:
             with start_span("graph.node", attributes={"node": node_name}):
                 result = await asyncio.wait_for(node_callable(state), timeout=max(timeout_ms, 1) / 1000)
             duration_ms = (time.perf_counter() - started) * 1000
             metrics.observe("selfrag_graph_node_latency_ms", duration_ms, node=node_name, status="ok")
+            result.setdefault("step_count", state.step_count + 1)
             return result
         except asyncio.TimeoutError:
             duration_ms = (time.perf_counter() - started) * 1000
@@ -349,17 +385,35 @@ def _build_compiled_graph(runtime: GraphRuntime, *, enable_token_streaming: bool
     builder.add_conditional_edges("hallucination_grader", _route_after_hallucination, ["answer_generator", END, "abort"])
     builder.add_edge("abort", END)
 
-    return builder.compile()
+    return builder.compile(checkpointer=runtime.checkpointer, store=runtime.store)
 
 
-def _initial_graph_state(*, user_query: str, selected_bins: list[SelectedBin]) -> GraphState:
+def _initial_graph_state(
+    *,
+    user_query: str,
+    selected_bins: list[SelectedBin],
+    conversation_history: list[ProviderMessage] | None = None,
+    memory_context: list[str] | None = None,
+    max_steps: int = 24,
+    max_estimated_cost_usd: float | None = None,
+) -> GraphState:
     selected_bin_ids = [item.id for item in selected_bins]
     return GraphState(
         user_query=user_query,
+        conversation_history=list(conversation_history or []),
+        memory_context=list(memory_context or []),
+        max_steps=max_steps,
+        max_estimated_cost_usd=max_estimated_cost_usd,
         selected_bins=selected_bins,
         selected_bin_ids=selected_bin_ids,
         bin_ids_used=selected_bin_ids,
     )
+
+
+def _run_config(*, runtime: GraphRuntime, thread_id: object | None) -> dict[str, Any] | None:
+    if runtime.checkpointer is None or thread_id is None:
+        return None
+    return {"configurable": {"thread_id": str(thread_id)}}
 
 
 def _finalize_graph_state(final_state: GraphState) -> None:
@@ -387,14 +441,27 @@ async def stream_self_rag_graph(
     runtime: GraphRuntime,
     user_query: str,
     selected_bins: list[SelectedBin],
+    conversation_history: list[ProviderMessage] | None = None,
+    memory_context: list[str] | None = None,
+    thread_id: object | None = None,
+    max_steps: int = 24,
+    max_estimated_cost_usd: float | None = None,
 ) -> AsyncIterator[tuple[str, Any]]:
-    initial_state = _initial_graph_state(user_query=user_query, selected_bins=selected_bins)
+    initial_state = _initial_graph_state(
+        user_query=user_query,
+        selected_bins=selected_bins,
+        conversation_history=conversation_history,
+        memory_context=memory_context,
+        max_steps=max_steps,
+        max_estimated_cost_usd=max_estimated_cost_usd,
+    )
     graph = _build_compiled_graph(runtime, enable_token_streaming=True)
+    run_config = _run_config(runtime=runtime, thread_id=thread_id)
     last_state_payload: dict[str, Any] | None = None
 
     logger.info("graph.execution.started", extra={"bin_count": len(selected_bins)})
     with start_span("graph.execution", attributes={"selected_bin_count": len(selected_bins)}):
-        async for item in graph.astream(initial_state, stream_mode=["tasks", "values", "custom"]):
+        async for item in graph.astream(initial_state, config=run_config, stream_mode=["tasks", "values", "custom"]):
             if isinstance(item, tuple) and len(item) == 2 and item[0] == "values" and isinstance(item[1], dict):
                 last_state_payload = item[1]
             yield item
@@ -408,12 +475,51 @@ async def run_self_rag_graph(
     runtime: GraphRuntime,
     user_query: str,
     selected_bins: list[SelectedBin],
+    conversation_history: list[ProviderMessage] | None = None,
+    memory_context: list[str] | None = None,
+    thread_id: object | None = None,
+    max_steps: int = 24,
+    max_estimated_cost_usd: float | None = None,
 ) -> GraphExecutionResult:
-    initial_state = _initial_graph_state(user_query=user_query, selected_bins=selected_bins)
+    initial_state = _initial_graph_state(
+        user_query=user_query,
+        selected_bins=selected_bins,
+        conversation_history=conversation_history,
+        memory_context=memory_context,
+        max_steps=max_steps,
+        max_estimated_cost_usd=max_estimated_cost_usd,
+    )
     graph = _build_compiled_graph(runtime)
+    run_config = _run_config(runtime=runtime, thread_id=thread_id)
     logger.info("graph.execution.started", extra={"bin_count": len(selected_bins)})
     with start_span("graph.execution", attributes={"selected_bin_count": len(selected_bins)}):
-        result = await graph.ainvoke(initial_state)
+        result = await graph.ainvoke(initial_state, config=run_config)
     final_state = GraphState.model_validate(result)
     _finalize_graph_state(final_state)
     return GraphExecutionResult(state=final_state)
+
+
+async def invoke_knowledge_search(
+    *,
+    runtime: GraphRuntime,
+    query: str,
+    selected_bins: list[SelectedBin],
+    conversation_history: list[ProviderMessage] | None = None,
+    memory_context: list[str] | None = None,
+) -> dict[str, Any]:
+    """Reusable Self-RAG subgraph tool entrypoint for MCP servers, A2A agents, and orchestrators."""
+    execution = await run_self_rag_graph(
+        runtime=runtime,
+        user_query=query,
+        selected_bins=selected_bins,
+        conversation_history=conversation_history,
+        memory_context=memory_context,
+    )
+    state = execution.state
+    return {
+        "answer": state.final_answer or "",
+        "retrieval_mode": state.retrieval_mode.value if state.retrieval_mode else "parametric",
+        "citations": [item.model_dump(mode="json") for item in state.citations],
+        "bin_ids_used": [str(item) for item in state.bin_ids_used],
+        "error": state.error.model_dump(mode="json") if state.error else None,
+    }

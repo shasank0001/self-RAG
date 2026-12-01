@@ -184,6 +184,12 @@ class GraphState(BaseModel):
     schema_version: int = SCHEMA_VERSION
     user_query: str
     rewritten_query: str | None = None
+    conversation_history: list[ProviderMessage] = Field(default_factory=list)
+    memory_context: list[str] = Field(default_factory=list)
+
+    step_count: int = 0
+    max_steps: int = 24
+    max_estimated_cost_usd: float | None = None
 
     selected_bin_ids: list[UUID] = Field(default_factory=list)
     selected_bins: list[SelectedBin] = Field(default_factory=list)
@@ -225,3 +231,7 @@ class GraphState(BaseModel):
     @property
     def active_query(self) -> str:
         return self.rewritten_query or self.user_query
+
+    @property
+    def total_estimated_cost_usd(self) -> float:
+        return sum(float(entry.estimated_cost_usd or 0.0) for entry in self.provider_trace)

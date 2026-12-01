@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.middleware.request_context import bind_request_context
@@ -16,7 +17,7 @@ from app.models.chat_session import ChatSession
 from app.models.user import User
 from app.observability.metrics import get_metrics_registry, record_usage_rollup
 from app.pipeline.graph import GraphExecutionResult, GraphRuntime, build_graph_runtime, run_self_rag_graph
-from app.pipeline.state import GraphState, NodeOutcome, RetrievalMode, SelectedBin
+from app.pipeline.state import GraphState, NodeOutcome, ProviderMessage, RetrievalMode, SelectedBin
 from app.services.authorization import list_owned_bins, require_session_owner, validate_session_bins
 from app.services.usage_rollups import upsert_usage_rollup
 
@@ -36,6 +37,7 @@ class PreparedChatTurn:
     graph_runtime: GraphRuntime
     selected_bin_ids: list[UUID]
     selected_bins: list[SelectedBin]
+    conversation_history: list[ProviderMessage] = field(default_factory=list)
 
 
 def _to_selected_bin(bin_record) -> SelectedBin:
@@ -181,6 +183,22 @@ async def prepare_chat_turn(
         workspace_id=getattr(chat_session, "workspace_id", None),
     )
 
+    conversation_history: list[ProviderMessage] = []
+    if isinstance(session, AsyncSession):
+        prior_rows = list(
+            await session.scalars(
+                select(ChatMessage)
+                .where(ChatMessage.session_id == chat_session.id)
+                .order_by(ChatMessage.created_at.desc())
+                .limit(6)
+            )
+        )
+        for row in reversed(prior_rows):
+            if row.content and row.content.strip() and row.role in {MessageRole.USER, MessageRole.ASSISTANT}:
+                conversation_history.append(
+                    ProviderMessage(role=row.role.value, content=row.content.strip())
+                )
+
     session.add(
         ChatMessage(
             session_id=chat_session.id,
@@ -201,6 +219,7 @@ async def prepare_chat_turn(
         graph_runtime=runtime or build_graph_runtime(),
         selected_bin_ids=selected_bin_ids,
         selected_bins=selected_bins,
+        conversation_history=conversation_history,
     )
 
 
@@ -281,11 +300,17 @@ async def run_chat_turn(
                 active_bin_ids=active_bin_ids,
                 runtime=runtime,
             )
-            execution = await run_self_rag_graph(
-                runtime=prepared_turn.graph_runtime,
-                user_query=user_message,
-                selected_bins=prepared_turn.selected_bins,
-            )
+            graph_kwargs: dict[str, Any] = {
+                "runtime": prepared_turn.graph_runtime,
+                "user_query": user_message,
+                "selected_bins": prepared_turn.selected_bins,
+            }
+            history = getattr(prepared_turn, "conversation_history", [])
+            if history:
+                graph_kwargs["conversation_history"] = history
+            if getattr(prepared_turn.graph_runtime, "checkpointer", None) is not None:
+                graph_kwargs["thread_id"] = session_id
+            execution = await run_self_rag_graph(**graph_kwargs)
 
         return await persist_chat_turn_result(
             session,

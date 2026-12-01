@@ -553,11 +553,18 @@ async def create_chat_turn(
                     task_context: dict[str, dict[str, Any]] = {}
                     last_graph_state_payload: dict[str, Any] | None = None
 
-                    async for mode, data in stream_self_rag_graph(
-                        runtime=prepared_turn.graph_runtime,
-                        user_query=payload.message,
-                        selected_bins=prepared_turn.selected_bins,
-                    ):
+                    stream_kwargs: dict[str, Any] = {
+                        "runtime": prepared_turn.graph_runtime,
+                        "user_query": payload.message,
+                        "selected_bins": prepared_turn.selected_bins,
+                    }
+                    history = getattr(prepared_turn, "conversation_history", [])
+                    if history:
+                        stream_kwargs["conversation_history"] = history
+                    if getattr(prepared_turn.graph_runtime, "checkpointer", None) is not None:
+                        stream_kwargs["thread_id"] = session_id
+
+                    async for mode, data in stream_self_rag_graph(**stream_kwargs):
                         if getattr(prepared_turn.chat_session, "workspace_id", None) is not None:
                             await check_delivery_access()
                         if mode == "values" and isinstance(data, dict):

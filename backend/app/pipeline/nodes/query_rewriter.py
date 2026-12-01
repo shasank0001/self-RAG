@@ -25,10 +25,16 @@ async def query_rewriter_node(
 
     prompt_spec = prompt_registry.get("query_rewriter")
     prompt = prompt_spec.template.format(query=state.active_query)
+    history_messages = [
+        item
+        for item in state.conversation_history[-4:]
+        if item.role in {"user", "assistant"} and item.content.strip()
+    ]
     response = await router.call_node(
         node_name="query_rewriter",
         messages=[
             ProviderMessage(role="system", content=prompt),
+            *history_messages,
             ProviderMessage(role="user", content=state.active_query),
         ],
     )
