@@ -24,6 +24,7 @@ from app.core.errors import register_error_handlers
 from app.core.http_client import close_http_client
 from app.core.logging import setup_logging
 from app.core.tracing import setup_tracing
+from app.mcp.server import router as mcp_router
 from app.observability.metrics import get_metrics_router
 from app.services.ingestion.worker import recover_ingestion_worker, schedule_ingestion_worker, shutdown_ingestion_worker
 
@@ -85,6 +86,7 @@ def create_app() -> FastAPI:
     api_v1.include_router(chat_router)
     api_v1.include_router(observability_router)
     app.include_router(api_v1)
+    app.include_router(mcp_router)
     app.include_router(webhooks_router)
     if settings.prometheus_enabled:
         app.include_router(get_metrics_router())
