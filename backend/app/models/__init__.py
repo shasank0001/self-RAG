@@ -1,3 +1,4 @@
+from app.models.a2a import A2APeer, A2ATask
 from app.models.api_key import ApiKey
 from app.models.bin import Bin
 from app.models.chat_message import ChatMessage
@@ -20,6 +21,8 @@ from app.models.user import User
 from app.models.webhook_event import WebhookEvent
 
 __all__ = [
+    "A2APeer",
+    "A2ATask",
     "ApiKey",
     "Bin",
     "ChatMessage",

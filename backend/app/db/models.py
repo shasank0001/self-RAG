@@ -1,4 +1,6 @@
 from app.models import (
+    A2APeer,
+    A2ATask,
     ApiKey,
     Bin,
     ChatMessage,
@@ -28,6 +30,8 @@ from app.models.workspace import (
 
 __all__ = [
     "User",
+    "A2APeer",
+    "A2ATask",
     "ApiKey",
     "Bin",
     "Connector",

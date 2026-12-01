@@ -60,6 +60,7 @@ class Settings(BaseSettings):
     connector_web_max_pages: int = Field(default=25, alias="CONNECTOR_WEB_MAX_PAGES", ge=1, le=200)
     google_oauth_client_id: str = Field(default="", alias="GOOGLE_OAUTH_CLIENT_ID")
     google_oauth_client_secret: str = Field(default="", alias="GOOGLE_OAUTH_CLIENT_SECRET")
+    a2a_allowed_internal_hosts: str = Field(default="companion-agent", alias="A2A_ALLOWED_INTERNAL_HOSTS")
 
     pipeline_config_path: str = Field(default="config.yaml", alias="PIPELINE_CONFIG_PATH")
 
