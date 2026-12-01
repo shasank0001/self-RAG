@@ -26,19 +26,34 @@ def _allowed_internal_hosts(settings: Settings | None = None) -> set[str]:
     }
 
 
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
 async def validate_a2a_url(
     url: str,
     *,
     settings: Settings | None = None,
     resolve_dns: bool = True,
+    allow_internal_host: str | None = None,
 ) -> str:
     trimmed = (url or "").strip()
     parsed = urlparse(trimmed)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise BadRequestError(code="invalid_a2a_url", message="A2A URL must be a valid http:// or https:// URL.")
     hostname = parsed.hostname.strip().lower()
-    if hostname in _allowed_internal_hosts(settings):
-        return trimmed
+    allowed_hosts = _allowed_internal_hosts(settings)
+    if hostname in allowed_hosts:
+        if allow_internal_host is None or allow_internal_host == hostname:
+            return trimmed
+        raise BadRequestError(
+            code="invalid_a2a_url",
+            message="Public A2A peers cannot redirect or point to internal allowlisted hosts.",
+        )
     try:
         return await validate_public_http_url_async(trimmed, resolve_dns=resolve_dns)
     except ConnectorError as exc:
@@ -64,13 +79,22 @@ async def _fetch_json_safe(
     settings: Settings | None = None,
     resolve_dns: bool = True,
 ) -> dict[str, Any]:
-    current = await validate_a2a_url(url, settings=settings, resolve_dns=resolve_dns)
+    initial_host = (urlparse(url).hostname or "").strip().lower()
+    allowed_internal = initial_host if initial_host in _allowed_internal_hosts(settings) else ""
+    current = await validate_a2a_url(
+        url,
+        settings=settings,
+        resolve_dns=resolve_dns,
+        allow_internal_host=allowed_internal,
+    )
+    active_headers = dict(headers or {})
+
     for _ in range(_MAX_REDIRECTS + 1):
         try:
             response = await client.request(
                 method,
                 current,
-                headers=headers,
+                headers=active_headers,
                 json=json_body,
                 follow_redirects=False,
             )
@@ -80,12 +104,27 @@ async def _fetch_json_safe(
         if response.status_code in {301, 302, 303, 307, 308}:
             location = response.headers.get("location")
             if not location:
-                break
-            current = await validate_a2a_url(
-                urljoin(current, location.strip()),
+                raise UpstreamError(message=f"A2A peer returned redirect ({response.status_code}) without Location.")
+            next_url = urljoin(current, location.strip())
+            next_validated = await validate_a2a_url(
+                next_url,
                 settings=settings,
                 resolve_dns=resolve_dns,
+                allow_internal_host=allowed_internal,
             )
+            prev_origin = _origin_tuple(current)
+            next_origin = _origin_tuple(next_validated)
+            if method.upper() == "POST":
+                if response.status_code in {301, 302, 303} or prev_origin != next_origin:
+                    raise UpstreamError(
+                        message="Refused cross-origin or method-changing redirect during A2A POST delegation."
+                    )
+            elif prev_origin != next_origin:
+                # Never forward Authorization or Cookie headers across origins or scheme downgrades.
+                active_headers = {
+                    k: v for k, v in active_headers.items() if k.lower() not in {"authorization", "cookie"}
+                }
+            current = next_validated
             continue
 
         if response.status_code >= 400:
@@ -114,6 +153,9 @@ async def discover_agent_card(
     if auth_header:
         headers["Authorization"] = auth_header
 
+    initial_host = (urlparse(agent_card_url).hostname or "").strip().lower()
+    allowed_internal = initial_host if initial_host in _allowed_internal_hosts(settings) else ""
+
     async with managed_http_client(httpx.AsyncClient, timeout=15.0) as client:
         card = await _fetch_json_safe(
             client,
@@ -134,7 +176,12 @@ async def discover_agent_card(
         parsed = urlparse(agent_card_url)
         endpoint_url = f"{parsed.scheme}://{parsed.netloc}/a2a"
 
-    validated_endpoint = await validate_a2a_url(endpoint_url, settings=settings, resolve_dns=resolve_dns)
+    validated_endpoint = await validate_a2a_url(
+        endpoint_url,
+        settings=settings,
+        resolve_dns=resolve_dns,
+        allow_internal_host=allowed_internal,
+    )
     capabilities = card.get("capabilities") if isinstance(card.get("capabilities"), dict) else {}
     raw_skills = card.get("skills") if isinstance(card.get("skills"), list) else []
     skills = [s for s in raw_skills if isinstance(s, dict)]

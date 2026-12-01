@@ -203,6 +203,48 @@ async def test_a2a_url_validation_allows_companion_and_blocks_metadata() -> None
     with pytest.raises(BadRequestError):
         await a2a_client.validate_a2a_url("http://169.254.169.254/latest/meta-data/", resolve_dns=False)
 
+    # Public peer must NEVER pivot to an allowlisted internal host.
+    with pytest.raises(BadRequestError, match="internal allowlisted"):
+        await a2a_client.validate_a2a_url(
+            "http://companion-agent:8010/a2a",
+            resolve_dns=False,
+            allow_internal_host="",
+        )
+
+
+@pytest.mark.asyncio
+async def test_a2a_client_strips_auth_on_cross_origin_get_redirect(monkeypatch) -> None:
+    seen_headers: list[dict[str, str]] = []
+
+    class RedirectingClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def request(self, method: str, url: str, headers=None, **_kwargs):
+            seen_headers.append(dict(headers or {}))
+            if url.startswith("https://peer-a.example.com"):
+                return httpx.Response(302, headers={"location": "https://peer-b.example.com/.well-known/agent.json"})
+            return httpx.Response(
+                200,
+                json={"name": "Peer B", "url": "https://peer-b.example.com/a2a"},
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", RedirectingClient)
+    card = await a2a_client.discover_agent_card(
+        "https://peer-a.example.com/.well-known/agent.json",
+        auth_header="Bearer top_secret",
+        resolve_dns=False,
+    )
+    assert card.name == "Peer B"
+    assert "Authorization" in seen_headers[0]
+    assert "Authorization" not in seen_headers[1]
+
 
 def test_a2a_peers_crud_and_human_in_the_loop_approval(monkeypatch) -> None:
     user = User(id=uuid4(), clerk_user_id="usr_a2a_peers", email="a2a@example.com")

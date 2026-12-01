@@ -344,9 +344,16 @@ async def a2a_endpoint(
             }
             yield f"data: {json.dumps(final_evt)}\n\n"
 
-        return StreamingResponse(event_stream(), media_type="text/event-stream")
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     if method in {"tasks/get", "tasks/cancel"}:
+        if not principal.has_scope("read"):
+            return _jsonrpc_err(req_id, code=-32000, message="Principal lacks read scope for A2A tasks.")
+
         raw_task_id = params.get("id")
         try:
             task_id = UUID(str(raw_task_id))
@@ -365,8 +372,28 @@ async def a2a_endpoint(
         if task is None:
             return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
 
+        # Ensure bin-restricted API keys cannot read or cancel tasks touching bins outside their scope.
+        if principal.allowed_bin_ids is not None:
+            bins_used = (task.result_json or {}).get("bin_ids_used") or []
+            for used_id in bins_used:
+                try:
+                    if UUID(str(used_id)) not in principal.allowed_bin_ids:
+                        return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
+                except ValueError:
+                    return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
+
         if method == "tasks/cancel" and task.state not in {"completed", "failed", "canceled"}:
             task.state = "canceled"
+            if principal.workspace_id is not None:
+                audit(
+                    session,
+                    principal.workspace_id,
+                    principal.user_id,
+                    "a2a.task_canceled",
+                    "a2a_task",
+                    task.id,
+                    actor=principal.actor_label,
+                )
             await session.commit()
 
         return _jsonrpc_ok(req_id, _format_a2a_task(task))

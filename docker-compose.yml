@@ -138,7 +138,7 @@ services:
     environment:
       COMPANION_PUBLIC_URL: http://companion-agent:8010
     ports:
-      - "8010:8010"
+      - "127.0.0.1:8010:8010"
     healthcheck:
       test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8010/health\")'"]
       interval: 10s

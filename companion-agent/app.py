@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
 from datetime import UTC, datetime
 from typing import Any
@@ -9,7 +10,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 app = FastAPI(title="Engineering Research Companion A2A Agent", version="1.0.0")
-_TASKS: dict[str, dict[str, Any]] = {}
+_MAX_TASKS = 1000
+_TASKS: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
 
 def _public_base_url() -> str:
@@ -83,7 +85,18 @@ def _synthesize_response(prompt: str) -> tuple[str, dict[str, Any]]:
 
 @app.post("/a2a")
 async def a2a_rpc(request: Request) -> JSONResponse:
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse(
+            status_code=400,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error: invalid JSON"}},
+        )
+    if not isinstance(body, dict) or body.get("jsonrpc") != "2.0":
+        return JSONResponse(
+            status_code=400,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}},
+        )
     req_id = body.get("id")
     method = body.get("method")
     params = body.get("params") if isinstance(body.get("params"), dict) else {}
@@ -119,6 +132,8 @@ async def a2a_rpc(request: Request) -> JSONResponse:
             ],
         }
         _TASKS[task_id] = task
+        while len(_TASKS) > _MAX_TASKS:
+            _TASKS.popitem(last=False)
         return JSONResponse(content={"jsonrpc": "2.0", "id": req_id, "result": task})
 
     if method == "tasks/get":

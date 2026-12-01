@@ -57,6 +57,7 @@ class A2APeerResponse(BaseModel):
     require_approval: bool
     capabilities: dict[str, Any] = Field(default_factory=dict)
     skills: list[dict[str, Any]] = Field(default_factory=list)
+    can_manage: bool = False
     last_discovered_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -77,7 +78,7 @@ class A2ADelegateResponse(BaseModel):
     data: list[dict[str, Any]] = Field(default_factory=list)
 
 
-def _serialize_peer(peer: A2APeer) -> A2APeerResponse:
+def _serialize_peer(peer: A2APeer, *, can_manage: bool = False) -> A2APeerResponse:
     return A2APeerResponse(
         id=peer.id,
         workspace_id=peer.workspace_id,
@@ -90,10 +91,24 @@ def _serialize_peer(peer: A2APeer) -> A2APeerResponse:
         require_approval=peer.require_approval,
         capabilities=dict(peer.capabilities_json or {}),
         skills=list(peer.skills_json or []),
+        can_manage=can_manage,
         last_discovered_at=peer.last_discovered_at,
         created_at=peer.created_at,
         updated_at=peer.updated_at,
     )
+
+
+def _decrypt_auth_header_safe(encrypted_auth_header: str | None) -> str | None:
+    if not encrypted_auth_header:
+        return None
+    try:
+        payload = decrypt_secret_payload(encrypted_auth_header, settings=get_settings())
+    except CredentialCipherError as exc:
+        raise BadRequestError(
+            code="credential_decrypt_failed",
+            message="Stored A2A auth header could not be decrypted; please re-save it.",
+        ) from exc
+    return str(payload.get("authorization") or "") or None
 
 
 async def _load_peer_for_user(
@@ -127,8 +142,12 @@ async def list_a2a_peers(
     session: AsyncSession = Depends(get_db_session),
     workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
 ) -> list[A2APeerResponse]:
+    is_ws_admin = False
+    is_viewer = False
     if workspace_id is not None:
-        await require_workspace_member(session, workspace_id, current_user.id)
+        member = await require_workspace_member(session, workspace_id, current_user.id)
+        is_ws_admin = member.role in {"owner", "admin"}
+        is_viewer = member.role == "viewer"
         stmt = select(A2APeer).where(A2APeer.workspace_id == workspace_id)
     else:
         stmt = select(A2APeer).where(
@@ -136,7 +155,13 @@ async def list_a2a_peers(
             A2APeer.created_by == current_user.id,
         )
     peers = list(await session.scalars(stmt.order_by(A2APeer.created_at.desc())))
-    return [_serialize_peer(peer) for peer in peers]
+    return [
+        _serialize_peer(
+            peer,
+            can_manage=(not is_viewer) and (workspace_id is None or is_ws_admin or peer.created_by == current_user.id),
+        )
+        for peer in peers
+    ]
 
 
 @router.post("", response_model=A2APeerResponse, status_code=status.HTTP_201_CREATED)
@@ -210,7 +235,7 @@ async def create_a2a_peer(
             require_approval=peer.require_approval,
         )
     await session.commit()
-    return _serialize_peer(peer)
+    return _serialize_peer(peer, can_manage=True)
 
 
 @router.patch("/{peer_id}", response_model=A2APeerResponse)
@@ -233,7 +258,14 @@ async def update_a2a_peer(
     if payload.name is not None:
         peer.name = payload.name
     if payload.agent_card_url is not None:
-        peer.agent_card_url = await validate_a2a_url(payload.agent_card_url, settings=settings, resolve_dns=False)
+        new_url = await validate_a2a_url(payload.agent_card_url, settings=settings, resolve_dns=False)
+        if new_url != peer.agent_card_url:
+            peer.agent_card_url = new_url
+            # Clear cached endpoint/card metadata so credentials are never sent to a stale endpoint.
+            peer.endpoint_url = None
+            peer.capabilities_json = {}
+            peer.skills_json = []
+            peer.last_discovered_at = None
     if payload.enabled is not None:
         peer.enabled = payload.enabled
     if payload.require_approval is not None:
@@ -251,11 +283,7 @@ async def update_a2a_peer(
             peer.key_hint = None
 
     if payload.refresh_card:
-        auth_val: str | None = None
-        if peer.encrypted_auth_header:
-            auth_val = str(
-                decrypt_secret_payload(peer.encrypted_auth_header, settings=settings).get("authorization") or ""
-            ) or None
+        auth_val = _decrypt_auth_header_safe(peer.encrypted_auth_header)
         card = await discover_agent_card(peer.agent_card_url, auth_header=auth_val, settings=settings)
         peer.endpoint_url = card.endpoint_url
         peer.capabilities_json = card.capabilities
@@ -274,7 +302,7 @@ async def update_a2a_peer(
             require_approval=peer.require_approval,
         )
     await session.commit()
-    return _serialize_peer(peer)
+    return _serialize_peer(peer, can_manage=True)
 
 
 @router.delete("/{peer_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -314,6 +342,11 @@ async def delegate_to_peer_endpoint(
     session: AsyncSession = Depends(get_db_session),
     workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
 ) -> A2ADelegateResponse:
+    if workspace_id is not None:
+        member = await require_workspace_member(session, workspace_id, current_user.id)
+        if member.role == "viewer":
+            raise ForbiddenError(message="Workspace viewers cannot delegate tasks to external A2A peers.")
+
     peer = await _load_peer_for_user(
         session,
         peer_id=peer_id,
@@ -332,11 +365,7 @@ async def delegate_to_peer_endpoint(
         )
 
     settings = get_settings()
-    auth_val: str | None = None
-    if peer.encrypted_auth_header:
-        auth_val = str(
-            decrypt_secret_payload(peer.encrypted_auth_header, settings=settings).get("authorization") or ""
-        ) or None
+    auth_val = _decrypt_auth_header_safe(peer.encrypted_auth_header)
 
     endpoint_url = peer.endpoint_url
     if not endpoint_url:
