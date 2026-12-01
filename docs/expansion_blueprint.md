@@ -82,6 +82,9 @@ We are evolving `self-RAG` from a workspace RAG chat app into an **Agent Knowled
 - [x] **LangGraph Checkpointer + Memory Seam + Guardrails:**
   - Added [memory.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/memory.py) (`MemoryLayer` with `AsyncPostgresSaver` + `AsyncPostgresStore` and in-memory fallback, workspace/user namespace isolation).
   - Wired multi-turn `conversation_history` + `memory_context`, hard `max_steps` & `max_estimated_cost_usd` guardrails, and reusable `invoke_knowledge_search` subgraph entrypoint in [graph.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/graph.py) & [chat_service.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/chat_service.py).
+- [x] **Structure-Aware Chunking & Metadata Filtering:**
+  - Upgraded [chunking.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/ingestion/chunking.py) to split by Markdown heading hierarchy (`#`–`####`), keep fenced code blocks and Markdown tables intact, attach contextual embedding headers (`[Source: ... | Section: ...]`), and store `file_ext`, `section_heading`, `section_path`, `has_code`, `has_table`, and `connector_id` in `metadata_json`.
+  - Added allow-listed `RetrievalFilters` + safe automatic query-to-filter extraction with unfiltered fallback in [filters.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/retrieval/filters.py) and [retrieval.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/nodes/retrieval.py), plus collapsible `"Filter sources"` controls in [ChatPage.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/pages/ChatPage.tsx).
 - [x] **Eval Harness & Ablation Table:**
   - Added 4-mode ablation suite (`dense_only` → `hybrid_rrf` → `hybrid_rerank` → `full_self_rag`) in [ablation.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/pipeline/evals/ablation.py) + `--ablation` CLI flag in [run_phase4_evals.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/scripts/run_phase4_evals.py).
 - [x] **Frontend Streaming Timeline:**
@@ -89,18 +92,18 @@ We are evolving `self-RAG` from a workspace RAG chat app into an **Agent Knowled
 
 ---
 
-### Phase 3 — Automated Data Connectors (Onyx Pattern) ⏳ PLANNED
-- **Schema (`connectors`, `connector_credentials`, `sync_runs` + external fields on `items`):**
-  - Fernet-encrypted OAuth/API credentials at rest (`CONNECTOR_ENCRYPTION_KEY`).
-  - `Item` columns: `connector_id`, `external_id` (unique per connector+bin), `external_url`, `source_updated_at`, `deleted_at` (tombstone).
-- **Connector Interface (`BaseConnector`):**
-  - `validate_credentials()`, `fetch_changes(cursor) -> AsyncIterator[ExternalDoc]`, `fetch_deleted_ids(cursor)`.
-  - **3 v1 Connectors:**
-    1. **Web Crawler** (single URL / docs sitemap crawl with HTML-to-Markdown extraction — zero OAuth setup for instant demos)
-    2. **Notion** (OAuth/integration token, recursive block-to-Markdown parser, `last_edited_time` incremental cursor)
-    3. **Google Drive** (OAuth2 + refresh token, Drive Changes API cursor, Google Docs/PDF/DOCX export)
-- **Celery Execution:** Dedicated `connectors` queue + Celery Beat scheduler for hourly/daily syncs, HTTP 429 exponential backoff, manual "Sync Now", and tombstone vector cleanup.
-- **Frontend UI:** Connectors management panel under Workspace/Settings (`Sources` tab) with setup wizard, sync status history, schedule selector, and "Sync now" trigger.
+### Phase 3 — Automated Data Connectors (Onyx Pattern) ✅ COMPLETED
+- [x] **Schema & Encryption (`connectors`, `connector_credentials`, `sync_runs` + external fields on `items`):**
+  - Added Fernet credential encryption at rest (`CONNECTOR_ENCRYPTION_KEY`) in [crypto.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/core/crypto.py) (fails closed outside local/dev environments, never logs or returns plaintext tokens).
+  - Added `Connector`, `ConnectorCredential`, and `SyncRun` models in [connector.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/models/connector.py), extended `Item` with `connector_id`, `external_id`, `external_url`, `source_updated_at`, `deleted_at`, and `ItemSourceType.{WEB,NOTION,GDRIVE}` in [item.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/models/item.py) + reversible migration [20261201_0009_connectors.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/alembic/versions/20261201_0009_connectors.py).
+- [x] **3 v1 Connectors + Delta Sync Engine:**
+  - **Web Crawler** ([web_crawler.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/connectors/web_crawler.py)): single-page, same-origin BFS crawl, and XML sitemap modes with SSRF protection, structure-preserving HTML-to-Markdown conversion, and removed-URL tombstone detection.
+  - **Notion** ([notion.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/connectors/notion.py)): Notion REST API block-to-Markdown conversion, `last_edited_time` incremental cursor, archived-page deletion handling, and HTTP 429 retry metadata.
+  - **Google Drive** ([gdrive.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/connectors/gdrive.py)): Drive v3 Changes API incremental cursor, Google Docs/Sheets/Slides export + PDF/DOCX/TXT/MD download, refresh-token support, and trashed/removed deletion detection.
+  - **Incremental Sync Engine & Celery Scheduling** ([sync_engine.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/connectors/sync_engine.py), [tasks.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/worker/tasks.py), [celery_app.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/worker/celery_app.py)): add/update/skip/tombstone delta sync with vector purge, dedicated `connectors` queue, HTTP 429 exponential backoff retries, and Celery Beat periodic scheduler.
+- [x] **REST API & Frontend `Settings → Sources` UI:**
+  - Added RBAC-enforced CRUD, manual sync trigger, and run history endpoints in [connectors.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/api/v1/routes/connectors.py).
+  - Added [ConnectorSourcesPanel.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/components/ConnectorSourcesPanel.tsx) mounted under the `"Sources"` tab in [SettingsPage.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/pages/SettingsPage.tsx) (available in both Personal and Company workspaces).
 
 ---
 
