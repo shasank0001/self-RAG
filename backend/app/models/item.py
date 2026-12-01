@@ -12,6 +12,7 @@ from app.db.base import Base
 if TYPE_CHECKING:
     from app.models.bin import Bin
     from app.models.ingestion_job import IngestionJob
+    from app.models.item_version import ItemVersion
     from app.models.user import User
 
 
@@ -41,6 +42,8 @@ class Item(Base):
     raw_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    current_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    change_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
     embedding_provider: Mapped[str | None] = mapped_column(String(100), nullable=True)
     embedding_model: Mapped[str | None] = mapped_column(String(255), nullable=True)
     embedding_dimensions: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -53,3 +56,8 @@ class Item(Base):
     user: Mapped["User"] = relationship(back_populates="items")
     bin: Mapped["Bin"] = relationship(back_populates="items")
     ingestion_jobs: Mapped[list["IngestionJob"]] = relationship(back_populates="item", cascade="all, delete-orphan")
+    versions: Mapped[list["ItemVersion"]] = relationship(
+        back_populates="item",
+        cascade="all, delete-orphan",
+        order_by="ItemVersion.version_number.desc()",
+    )

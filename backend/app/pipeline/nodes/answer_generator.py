@@ -19,6 +19,8 @@ def _build_citations(documents, *, relevance_scores: dict[str, float]) -> list[C
     citations: list[Citation] = []
     for item in documents:
         excerpt = item.chunk_text[:320]
+        raw_version = item.metadata.get("version") if isinstance(item.metadata, dict) else None
+        version = int(raw_version) if isinstance(raw_version, int) else None
         citations.append(
             Citation(
                 item_name=item.item_name,
@@ -26,6 +28,9 @@ def _build_citations(documents, *, relevance_scores: dict[str, float]) -> list[C
                 bin_title=item.bin_title,
                 chunk_id=item.chunk_id,
                 score=relevance_scores.get(item.chunk_id, item.score),
+                bin_id=item.bin_id,
+                item_id=item.item_id,
+                version=version,
             )
         )
     return citations

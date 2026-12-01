@@ -1,4 +1,15 @@
-from app.models import Bin, ChatMessage, ChatSession, IngestionJob, Item, TelemetryEvent, User, WebhookEvent
+from app.models import (
+    Bin,
+    ChatMessage,
+    ChatSession,
+    DocumentChunk,
+    IngestionJob,
+    Item,
+    ItemVersion,
+    TelemetryEvent,
+    User,
+    WebhookEvent,
+)
 
 from app.models.usage_rollup import UsageRollup
 from app.models.workspace import (
@@ -14,8 +25,10 @@ from app.models.workspace import (
 __all__ = [
     "User",
     "Bin",
+    "DocumentChunk",
     "IngestionJob",
     "Item",
+    "ItemVersion",
     "ChatSession",
     "ChatMessage",
     "TelemetryEvent",

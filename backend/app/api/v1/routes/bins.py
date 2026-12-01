@@ -16,10 +16,12 @@ from app.core.pipeline_config import get_pipeline_config
 from app.db.session import get_db_session
 from app.models.bin import Bin
 from app.models.item import Item
+from app.models.item_version import ItemVersion
 from app.models.user import User
 from app.models.workspace import BinGrant, WorkspaceGroup
 from app.services.authorization import bin_access_clause, bin_capabilities, require_bin_access, require_workspace_member
 from app.services.ingestion.vector_index import build_vector_index
+from app.services.storage import build_object_store
 from app.services.workspaces import audit, lock_workspace, utcnow
 
 router = APIRouter(prefix="/bins", tags=["bins"])
@@ -250,11 +252,20 @@ async def delete_bin(
         await lock_workspace(session, record.workspace_id, current_user.id, admin=False)
     await session.execute(select(Bin.id).where(Bin.id == bin_id).with_for_update())
     record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
-    paths = list(await session.scalars(select(Item.storage_path).where(Item.bin_id == bin_id)))
-    await build_vector_index(get_settings()).delete_namespace(namespace=record.vector_namespace)
+    item_paths = list(await session.scalars(select(Item.storage_path).where(Item.bin_id == bin_id)))
+    version_paths = list(
+        await session.scalars(
+            select(ItemVersion.storage_path)
+            .join(Item, Item.id == ItemVersion.item_id)
+            .where(Item.bin_id == bin_id, ItemVersion.storage_path.is_not(None))
+        )
+    )
+    paths = {path for path in [*item_paths, *version_paths] if path}
+    settings = get_settings()
+    await build_vector_index(settings).delete_namespace(namespace=record.vector_namespace)
+    store = build_object_store(settings)
     for storage_path in paths:
-        if storage_path:
-            Path(storage_path).unlink(missing_ok=True)
+        store.delete(storage_path)
     if record.workspace_id:
         audit(session, record.workspace_id, current_user.id, "bin.deleted", "bin", bin_id)
     await session.delete(record)

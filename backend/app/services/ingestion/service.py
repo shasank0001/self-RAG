@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -18,6 +18,7 @@ from app.services.authorization import bin_access_clause
 from app.models.bin import Bin
 from app.models.ingestion_job import IngestionJob, IngestionStatus
 from app.models.item import Item, ItemSourceType
+from app.models.item_version import ItemVersion
 from app.models.user import User
 from app.services.ingestion.chunking import build_chunks
 from app.services.ingestion.embeddings import EmbeddingProvider, build_embedding_provider_from_values, validate_embedding_dimensions
@@ -25,6 +26,7 @@ from app.services.ingestion.errors import IngestionError, ParserExecutionError
 from app.services.ingestion.metrics import get_ingestion_metrics_registry
 from app.services.ingestion.parsers import ParsePayload, ParserFactory
 from app.services.ingestion.vector_index import VectorIndex, VectorPayload, build_vector_index
+from app.services.storage import build_object_store
 
 logger = logging.getLogger(__name__)
 metrics = get_ingestion_metrics_registry()
@@ -122,6 +124,18 @@ async def queue_text_ingestion(
     session.add(item)
     await session.flush()
 
+    session.add(
+        ItemVersion(
+            item_id=item.id,
+            version_number=item.current_version or 1,
+            uploaded_by=user.id,
+            source_name=item.source_name,
+            media_type=item.media_type,
+            raw_text=text,
+            status="queued",
+        )
+    )
+
     job = _create_job(
         user_id=user.id,
         bin_id=bin_record.id,
@@ -161,6 +175,18 @@ async def queue_upload_ingestion(
     session.add(item)
     await session.flush()
 
+    session.add(
+        ItemVersion(
+            item_id=item.id,
+            version_number=item.current_version or 1,
+            uploaded_by=user.id,
+            source_name=item.source_name,
+            media_type=item.media_type,
+            storage_path=storage_path,
+            status="queued",
+        )
+    )
+
     job = _create_job(
         user_id=user.id,
         bin_id=bin_record.id,
@@ -177,17 +203,42 @@ async def queue_upload_ingestion(
     return QueuedIngestionResult(item=item, job=job)
 
 
-def persist_uploaded_file(*, source_name: str, content: bytes, settings: Settings | None = None) -> str:
-    settings = settings or get_settings()
-    storage_root = Path(settings.ingestion_storage_dir)
-    if not storage_root.is_absolute():
-        storage_root = (Path.cwd() / storage_root).resolve()
+async def _sync_item_version_status(
+    session: AsyncSession,
+    *,
+    item_id: UUID | None,
+    version_number: int,
+    status: str,
+    content_hash: str | None = None,
+    chunk_count: int | None = None,
+) -> None:
+    if item_id is None or not isinstance(session, AsyncSession):
+        return
+    if status == "ready":
+        await session.execute(
+            update(ItemVersion)
+            .where(
+                ItemVersion.item_id == item_id,
+                ItemVersion.version_number != version_number,
+                ItemVersion.status == "ready",
+            )
+            .values(status="superseded")
+        )
+    values: dict[str, object] = {"status": status}
+    if content_hash is not None:
+        values["content_hash"] = content_hash
+    if chunk_count is not None:
+        values["chunk_count"] = chunk_count
+    await session.execute(
+        update(ItemVersion)
+        .where(ItemVersion.item_id == item_id, ItemVersion.version_number == version_number)
+        .values(**values)
+    )
 
-    storage_root.mkdir(parents=True, exist_ok=True)
-    extension = Path(source_name).suffix.lower()
-    target_path = storage_root / f"{uuid4()}{extension}"
-    target_path.write_bytes(content)
-    return str(target_path)
+
+def persist_uploaded_file(*, source_name: str, content: bytes, settings: Settings | None = None) -> str:
+    store = build_object_store(settings)
+    return store.put(source_name=source_name, content=content)
 
 
 async def claim_next_queued_job(session: AsyncSession) -> UUID | None:
@@ -247,16 +298,17 @@ def _log_stage(job: IngestionJob, stage: str, duration_ms: float) -> None:
     metrics.observe_stage(stage, duration_ms)
 
 
-def _load_file_bytes(item: Item) -> bytes | None:
+def _load_file_bytes(item: Item, settings: Settings | None = None) -> bytes | None:
     if item.source_type == ItemSourceType.TEXT:
         return None
     if not item.storage_path:
         raise ParserExecutionError(message="Upload item is missing storage_path")
 
-    path = Path(item.storage_path)
-    if not path.exists():
-        raise ParserExecutionError(message="Uploaded source file is missing from storage")
-    return path.read_bytes()
+    store = build_object_store(settings)
+    try:
+        return store.get(item.storage_path)
+    except FileNotFoundError as exc:
+        raise ParserExecutionError(message="Uploaded source file is missing from storage") from exc
 
 
 async def process_running_job(
@@ -270,11 +322,12 @@ async def process_running_job(
     settings = settings or get_settings()
     vector_index = vector_index or build_vector_index(settings)
 
-    # Take the bin lock first, matching deletion's lock order.
+    # Take a shared lock on the bin so concurrent uploads to the same bin can run
+    # in parallel while bin deletion (exclusive FOR UPDATE) still waits for in-flight work.
     await session.execute(
         select(Bin.id)
         .where(Bin.id == select(IngestionJob.bin_id).where(IngestionJob.id == job_id).scalar_subquery())
-        .with_for_update()
+        .with_for_update(read=True)
     )
     result = await session.execute(
         select(IngestionJob)
@@ -312,7 +365,7 @@ async def process_running_job(
         source_type=job.item.source_type,
         media_type=job.item.media_type,
         raw_text=job.item.raw_text,
-        file_bytes=_load_file_bytes(job.item),
+        file_bytes=_load_file_bytes(job.item, settings=settings),
     )
     parser = ParserFactory.create_parser(payload)
     parsed = parser.parse(payload)
@@ -324,12 +377,21 @@ async def process_running_job(
     if job.item.content_hash == content_hash and job.item.chunk_count > 0 and job.item.last_ingested_at is not None:
         _apply_transition(job, to_status=IngestionStatus.SUCCEEDED, now=datetime.now(UTC))
         job.last_error = None
+        await _sync_item_version_status(
+            session,
+            item_id=job.item.id,
+            version_number=getattr(job.item, "current_version", 1) or 1,
+            status="ready",
+            content_hash=content_hash,
+            chunk_count=job.item.chunk_count,
+        )
         await session.commit()
         metrics.incr("succeeded")
         _log_stage(job, "idempotency_skip", 0.0)
         return
 
     chunk_start = time.perf_counter()
+    current_version = getattr(job.item, "current_version", 1) or 1
     chunk_records = build_chunks(
         text=parsed.normalized_text,
         item_id=job.item.id,
@@ -338,6 +400,7 @@ async def process_running_job(
         source_type=job.item.source_type,
         content_hash=content_hash,
         settings=settings,
+        version_number=current_version,
     )
     if not chunk_records:
         raise IngestionError(
@@ -348,7 +411,7 @@ async def process_running_job(
         )
     _log_stage(job, "chunk", (time.perf_counter() - chunk_start) * 1000)
 
-    if job.item.chunk_count > 0:
+    if job.item.chunk_count > 0 or current_version > 1:
         delete_start = time.perf_counter()
         await vector_index.delete_by_item_id(namespace=job.bin.vector_namespace, item_id=job.item.id)
         _log_stage(job, "delete_old_vectors", (time.perf_counter() - delete_start) * 1000)
@@ -394,6 +457,14 @@ async def process_running_job(
     job.item.embedding_model = embedding_provider.model_name
     job.item.last_ingested_at = now
     _apply_transition(job, to_status=IngestionStatus.SUCCEEDED, now=now, last_error=None)
+    await _sync_item_version_status(
+        session,
+        item_id=job.item.id,
+        version_number=current_version,
+        status="ready",
+        content_hash=content_hash,
+        chunk_count=len(chunk_records),
+    )
 
     await session.commit()
     metrics.incr("succeeded")
@@ -446,6 +517,15 @@ async def handle_job_failure(
         return FailureAction(requeued=True, retry_delay_seconds=retry_delay)
 
     _apply_transition(job, to_status=IngestionStatus.FAILED, now=now, last_error=message)
+    if isinstance(session, AsyncSession) and job.item_id is not None:
+        item_row = await session.get(Item, job.item_id)
+        if item_row is not None:
+            await _sync_item_version_status(
+                session,
+                item_id=item_row.id,
+                version_number=item_row.current_version or 1,
+                status="failed",
+            )
     await session.commit()
     metrics.incr("failed")
     metrics.add_failure(

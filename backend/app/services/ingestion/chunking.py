@@ -85,6 +85,7 @@ def build_chunks(
     content_hash: str,
     settings: Settings,
     parser_metadata: dict[str, str | int] | None = None,
+    version_number: int | None = None,
 ) -> list[ChunkRecord]:
     try:
         from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -110,6 +111,8 @@ def build_chunks(
             "content_hash": content_hash,
             "chunk_text": chunk_text,
         }
+        if version_number is not None:
+            raw_metadata["version"] = version_number
         if parser_metadata:
             for key, value in parser_metadata.items():
                 metadata_key = "parser_name" if key == "parser" else f"parser_{key}"

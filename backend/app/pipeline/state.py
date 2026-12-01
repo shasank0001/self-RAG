@@ -57,6 +57,9 @@ class Citation(BaseModel):
     bin_title: str
     chunk_id: str
     score: float | None = None
+    bin_id: UUID | None = None
+    item_id: UUID | None = None
+    version: int | None = None
 
 
 class ProviderMessage(BaseModel):

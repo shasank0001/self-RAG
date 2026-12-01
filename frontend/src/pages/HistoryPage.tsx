@@ -1,15 +1,22 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { CitationPanel } from "@/components/CitationPanel";
 import { MessageContent } from "@/components/MessageContent";
 import { RetrievalModeBadge } from "@/components/RetrievalModeBadge";
+import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
 import { ThinkingPanel } from "@/components/ThinkingPanel";
 import { useDeleteSession, useHistoryList, useMessageViewModel, useSessionMessages } from "@/hooks/useChat";
+import type { Citation } from "@/types/chat";
 
 export function HistoryPage() {
   const navigate = useNavigate();
   const { sessionId } = useParams<{ sessionId?: string }>();
+  const [previewTarget, setPreviewTarget] = useState<{
+    binId: string;
+    itemId: string;
+    chunkId?: string | null;
+  } | null>(null);
   const history = useHistoryList();
   const detail = useSessionMessages(sessionId);
   const messages = useMessageViewModel(detail.data);
@@ -65,7 +72,20 @@ export function HistoryPage() {
                   </header>
                   {message.role === "assistant" ? <MessageContent content={message.content} /> : <p>{message.content}</p>}
                   {message.role === "assistant" ? <ThinkingPanel steps={message.thinkingSteps} /> : null}
-                  {message.role === "assistant" ? <CitationPanel citations={message.citationsNormalized} /> : null}
+                  {message.role === "assistant" ? (
+                    <CitationPanel
+                      citations={message.citationsNormalized}
+                      onInspectCitation={(citation: Citation) => {
+                        if (citation.bin_id && citation.item_id) {
+                          setPreviewTarget({
+                            binId: citation.bin_id,
+                            itemId: citation.item_id,
+                            chunkId: citation.chunk_id,
+                          });
+                        }
+                      }}
+                    />
+                  ) : null}
                 </article>
               ))}
             </div>
@@ -77,6 +97,12 @@ export function HistoryPage() {
           <div className="history-empty">Select a session from the left to view its read-only transcript.</div>
         )}
       </main>
+      <SourcePreviewDrawer
+        binId={previewTarget?.binId ?? null}
+        itemId={previewTarget?.itemId ?? null}
+        chunkId={previewTarget?.chunkId ?? null}
+        onClose={() => setPreviewTarget(null)}
+      />
     </section>
   );
 }

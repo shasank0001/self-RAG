@@ -1,9 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
-import { apiDownload, apiFetch } from "@/lib/api/client";
+import { useEffect, useState, type FormEvent } from "react";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
+import { apiDownload, apiFetch, apiUpload } from "@/lib/api/client";
 import { useWorkspace } from "@/lib/workspace/context";
-import type { BinRecord } from "@/types/chat";
-import type { Group, Member } from "@/pages/SettingsPage";
+import type { BinRecord, DocumentRecord } from "@/types/chat";
+import type { Group, Member } from "@/types/workspace";
 
 type Grant = {
   user_id: string | null;
@@ -14,15 +16,6 @@ type Access = {
   visibility: "private" | "workspace" | "restricted";
   grants: Grant[];
   updated_at: string;
-};
-type Document = {
-  id: string;
-  name: string;
-  uploaded_by: string;
-  created_at: string;
-  chunk_count: number;
-  status: string;
-  last_error: string | null;
 };
 
 function BinAccess({ bin }: { bin: BinRecord }) {
@@ -53,6 +46,9 @@ function BinAccess({ bin }: { bin: BinRecord }) {
   const [principal, setPrincipal] = useState("");
   const [notice, setNotice] = useState("");
   const [newOwner, setNewOwner] = useState("");
+  const [pendingConfirm, setPendingConfirm] = useState<
+    "discard-access" | "transfer-ownership" | null
+  >(null);
   useEffect(() => {
     if (access.data && !dirty) {
       setVisibility(access.data.visibility);
@@ -73,7 +69,10 @@ function BinAccess({ bin }: { bin: BinRecord }) {
     onSuccess: async () => {
       setDirty(false);
       setNotice("Access updated.");
-      await client.invalidateQueries();
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["bin-access", bin.id] }),
+        client.invalidateQueries({ queryKey: ["bins"] }),
+      ]);
     },
   });
   const transfer = useMutation({
@@ -84,7 +83,11 @@ function BinAccess({ bin }: { bin: BinRecord }) {
       }),
     onSuccess: async () => {
       setNewOwner("");
-      await client.invalidateQueries();
+      setPendingConfirm(null);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["bin-access", bin.id] }),
+        client.invalidateQueries({ queryKey: ["bins"] }),
+      ]);
       setNotice("Ownership transferred.");
     },
   });
@@ -246,15 +249,7 @@ function BinAccess({ bin }: { bin: BinRecord }) {
         {save.isPending ? "Saving…" : "Save access"}
       </button>
       {dirty ? (
-        <button
-          onClick={() => {
-            if (window.confirm("Discard unsaved access changes and reload?")) {
-              setDirty(false);
-              save.reset();
-              void access.refetch();
-            }
-          }}
-        >
+        <button onClick={() => setPendingConfirm("discard-access")}>
           Reload access
         </button>
       ) : null}
@@ -289,30 +284,56 @@ function BinAccess({ bin }: { bin: BinRecord }) {
           </label>
           <button
             disabled={!newOwner || transfer.isPending}
-            onClick={() => {
-              if (
-                window.confirm(
-                  `Transfer ownership of ${bin.title}? You may lose access if it is private.`,
-                )
-              )
-                transfer.mutate();
-            }}
+            onClick={() => setPendingConfirm("transfer-ownership")}
           >
             Transfer ownership
           </button>
         </div>
       </div>
+      <ConfirmDialog
+        open={pendingConfirm === "discard-access"}
+        title="Discard unsaved access changes?"
+        description="Your edits to bin visibility and access grants will be replaced with the latest server version."
+        confirmLabel="Discard and reload"
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => {
+          setPendingConfirm(null);
+          setDirty(false);
+          save.reset();
+          void access.refetch();
+        }}
+      />
+      <ConfirmDialog
+        open={pendingConfirm === "transfer-ownership"}
+        title={`Transfer ownership of ${bin.title}?`}
+        description="You may lose access to this bin if it is private. Uploaded documents keep their original contributor attribution."
+        confirmLabel="Transfer ownership"
+        destructive
+        pending={transfer.isPending}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => transfer.mutate()}
+      />
     </div>
   );
 }
 
 export function BinDetails({ bin }: { bin: BinRecord }) {
+  const client = useQueryClient();
   const [tab, setTab] = useState("Documents");
   const [offset, setOffset] = useState(0);
+  const [previewItemId, setPreviewItemId] = useState<string | null>(null);
+  const [deletingDoc, setDeletingDoc] = useState<DocumentRecord | null>(null);
+  const [replacingDoc, setReplacingDoc] = useState<DocumentRecord | null>(null);
+  const [replaceFile, setReplaceFile] = useState<File | null>(null);
+  const [changeNote, setChangeNote] = useState("");
+  const [docNotice, setDocNotice] = useState("");
+
   const documents = useQuery({
     queryKey: ["documents", bin.id, offset],
     queryFn: () =>
-      apiFetch<Document[]>(`/api/v1/bins/${bin.id}/documents?offset=${offset}`),
+      apiFetch<DocumentRecord[]>(
+        `/api/v1/bins/${bin.id}/documents?offset=${offset}`,
+      ),
     refetchInterval: (query) =>
       query.state.data?.some((item) =>
         ["queued", "running"].includes(item.status),
@@ -321,12 +342,75 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
         : false,
   });
   const download = useMutation({
-    mutationFn: (item: Document) =>
+    mutationFn: (item: DocumentRecord) =>
       apiDownload(
         `/api/v1/bins/${bin.id}/documents/${item.id}/download`,
         item.name,
       ),
   });
+  const removeDocument = useMutation({
+    mutationFn: (item: DocumentRecord) =>
+      apiFetch<void>(`/api/v1/bins/${bin.id}/documents/${item.id}`, {
+        method: "DELETE",
+      }),
+    onSuccess: async (_data, item) => {
+      setDeletingDoc(null);
+      if (previewItemId === item.id) setPreviewItemId(null);
+      setDocNotice(`Deleted ${item.name}.`);
+      await client.invalidateQueries({ queryKey: ["documents", bin.id] });
+    },
+  });
+  const replaceDocument = useMutation({
+    mutationFn: async ({
+      item,
+      file,
+      note,
+    }: {
+      item: DocumentRecord;
+      file: File;
+      note: string;
+    }) => {
+      const formData = new FormData();
+      formData.append("file", file);
+      if (note.trim()) formData.append("change_note", note.trim());
+      return apiUpload<{ version: number }>(
+        `/api/v1/bins/${bin.id}/documents/${item.id}/replace`,
+        formData,
+      );
+    },
+    onSuccess: async (result, vars) => {
+      setReplacingDoc(null);
+      setReplaceFile(null);
+      setChangeNote("");
+      setDocNotice(
+        `Queued replacement v${result.version} for ${vars.item.name}.`,
+      );
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["documents", bin.id] }),
+        client.invalidateQueries({
+          queryKey: ["document-preview", bin.id, vars.item.id],
+        }),
+      ]);
+    },
+  });
+
+  const handleReplaceSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!replacingDoc || !replaceFile) return;
+    setDocNotice("");
+    replaceDocument.mutate({
+      item: replacingDoc,
+      file: replaceFile,
+      note: changeNote,
+    });
+  };
+
+  const docError =
+    documents.error ??
+    download.error ??
+    removeDocument.error ??
+    replaceDocument.error;
+
   return (
     <section className="bins-section bin-details">
       <div className="bins-section-heading">
@@ -361,32 +445,133 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
       {tab === "Documents" ? (
         <>
           {documents.isLoading ? <p>Loading documents…</p> : null}
-          {documents.error || download.error ? (
+          {docError ? (
             <p role="alert" className="bins-inline-error">
-              {(documents.error ?? download.error)?.message}
+              {docError.message}
             </p>
+          ) : null}
+          {docNotice ? (
+            <p role="status" className="company-notice">
+              {docNotice}
+            </p>
+          ) : null}
+          {replacingDoc && bin.can_edit ? (
+            <form className="doc-replace-panel" onSubmit={handleReplaceSubmit}>
+              <div className="doc-replace-header">
+                <strong>
+                  Replace {replacingDoc.name} (v{replacingDoc.version ?? 1})
+                </strong>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReplacingDoc(null);
+                    setReplaceFile(null);
+                    setChangeNote("");
+                    replaceDocument.reset();
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+              <label>
+                Replacement file
+                <input
+                  type="file"
+                  accept=".pdf,.txt,.docx,.md"
+                  required
+                  onChange={(event) =>
+                    setReplaceFile(event.target.files?.[0] ?? null)
+                  }
+                />
+              </label>
+              <label>
+                Change note (optional)
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={changeNote}
+                  placeholder="Describe what changed in this version"
+                  onChange={(event) => setChangeNote(event.target.value)}
+                />
+              </label>
+              <div className="company-row-actions">
+                <button
+                  type="submit"
+                  className="bins-primary-button"
+                  disabled={!replaceFile || replaceDocument.isPending}
+                >
+                  {replaceDocument.isPending
+                    ? "Uploading…"
+                    : "Upload replacement"}
+                </button>
+              </div>
+            </form>
           ) : null}
           {!documents.error ? (
             <div className="company-list">
               {documents.data?.map((item) => (
                 <article key={item.id}>
                   <div>
-                    <strong>{item.name}</strong>
+                    <div className="doc-title-row">
+                      <strong>{item.name}</strong>
+                      <span className="doc-version-badge">
+                        v{item.version ?? 1}
+                      </span>
+                    </div>
                     <p>
                       {item.status} · Added{" "}
                       {new Date(item.created_at).toLocaleDateString()} ·
                       Contributor {item.uploaded_by.slice(0, 8)}
                     </p>
+                    {item.change_note ? (
+                      <p className="doc-change-note-inline">{item.change_note}</p>
+                    ) : null}
                     {item.last_error ? (
                       <p className="bins-inline-error">{item.last_error}</p>
                     ) : null}
                   </div>
-                  <button
-                    disabled={download.isPending}
-                    onClick={() => download.mutate(item)}
-                  >
-                    Download
-                  </button>
+                  <div className="company-row-actions">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewItemId(item.id)}
+                    >
+                      Preview
+                    </button>
+                    <button
+                      type="button"
+                      disabled={download.isPending}
+                      onClick={() => download.mutate(item)}
+                    >
+                      Download
+                    </button>
+                    {bin.can_edit ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReplacingDoc(item);
+                            setReplaceFile(null);
+                            setChangeNote("");
+                            setDocNotice("");
+                            replaceDocument.reset();
+                          }}
+                        >
+                          Replace
+                        </button>
+                        <button
+                          type="button"
+                          className="company-danger"
+                          disabled={removeDocument.isPending}
+                          onClick={() => {
+                            setDocNotice("");
+                            setDeletingDoc(item);
+                          }}
+                        >
+                          Delete
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
                 </article>
               ))}
             </div>
@@ -420,6 +605,23 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
       {tab === "Access" && bin.can_manage && bin.workspace_id ? (
         <BinAccess bin={bin} />
       ) : null}
+      <SourcePreviewDrawer
+        binId={previewItemId ? bin.id : null}
+        itemId={previewItemId}
+        onClose={() => setPreviewItemId(null)}
+      />
+      <ConfirmDialog
+        open={deletingDoc !== null}
+        title={`Delete ${deletingDoc?.name ?? "document"}?`}
+        description="This removes the document, its version history, and its indexed chunks from search. This action cannot be undone."
+        confirmLabel="Delete document"
+        destructive
+        pending={removeDocument.isPending}
+        onCancel={() => setDeletingDoc(null)}
+        onConfirm={() => {
+          if (deletingDoc) removeDocument.mutate(deletingDoc);
+        }}
+      />
     </section>
   );
 }

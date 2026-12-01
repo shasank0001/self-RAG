@@ -44,6 +44,60 @@ export type Citation = {
   bin_title: string;
   chunk_id: string;
   score?: number | null;
+  bin_id?: string | null;
+  item_id?: string | null;
+  version?: number | null;
+};
+
+export type DocumentRecord = {
+  id: string;
+  name: string;
+  uploaded_by: string;
+  created_at: string;
+  updated_at?: string;
+  chunk_count: number;
+  version?: number;
+  change_note?: string | null;
+  media_type?: string | null;
+  source_type?: string;
+  status: string;
+  last_error: string | null;
+};
+
+export type DocumentPreviewChunk = {
+  chunk_id: string;
+  chunk_index: number;
+  text: string;
+};
+
+export type DocumentVersionRecord = {
+  id: string;
+  version_number: number;
+  source_name: string;
+  uploaded_by: string | null;
+  chunk_count: number;
+  change_note: string | null;
+  status: string;
+  created_at: string;
+};
+
+export type DocumentPreviewResponse = {
+  id: string;
+  bin_id: string;
+  name: string;
+  source_type: string;
+  media_type: string | null;
+  version: number;
+  change_note: string | null;
+  uploaded_by: string;
+  created_at: string;
+  updated_at: string;
+  chunk_count: number;
+  status: string;
+  last_error: string | null;
+  highlighted_chunk_id: string | null;
+  chunks: DocumentPreviewChunk[];
+  versions: DocumentVersionRecord[];
 };
 
 export type ThinkingStatus = "started" | "completed" | "failed" | "skipped";
@@ -66,6 +120,8 @@ export type SessionRecord = {
   title: string;
   initial_bin_ids: string[];
   last_active_bin_ids: string[];
+  created_at?: string | null;
+  updated_at?: string | null;
 };
 
 export type MessageRecord = {

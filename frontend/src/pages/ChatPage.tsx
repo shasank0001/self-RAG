@@ -5,7 +5,9 @@ import { BinPicker } from "@/components/BinPicker";
 import { CitationPanel } from "@/components/CitationPanel";
 import { MessageContent } from "@/components/MessageContent";
 import { RetrievalModeBadge } from "@/components/RetrievalModeBadge";
+import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
 import { ThinkingPanel } from "@/components/ThinkingPanel";
+import type { Citation } from "@/types/chat";
 import {
   toStreamError,
   useBins,
@@ -24,6 +26,11 @@ export function ChatPage() {
   const { sessionId } = useParams<{ sessionId?: string }>();
   const [draft, setDraft] = useState("");
   const [selectedBinIds, setSelectedBinIds] = useState<string[]>([]);
+  const [previewTarget, setPreviewTarget] = useState<{
+    binId: string;
+    itemId: string;
+    chunkId?: string | null;
+  } | null>(null);
   const messageListRef = useRef<HTMLDivElement | null>(null);
   const shouldStickToBottomRef = useRef(true);
 
@@ -256,7 +263,20 @@ export function ChatPage() {
               </header>
               {message.role === "assistant" ? <MessageContent content={message.content} /> : <p>{message.content}</p>}
               {message.role === "assistant" ? <ThinkingPanel steps={message.thinkingSteps} /> : null}
-              {message.role === "assistant" ? <CitationPanel citations={message.citationsNormalized} /> : null}
+              {message.role === "assistant" ? (
+                <CitationPanel
+                  citations={message.citationsNormalized}
+                  onInspectCitation={(citation: Citation) => {
+                    if (citation.bin_id && citation.item_id) {
+                      setPreviewTarget({
+                        binId: citation.bin_id,
+                        itemId: citation.item_id,
+                        chunkId: citation.chunk_id,
+                      });
+                    }
+                  }}
+                />
+              ) : null}
             </article>
           ))}
 
@@ -268,7 +288,18 @@ export function ChatPage() {
               </header>
               <ThinkingPanel steps={streamThinkingSteps} isStreaming />
               {draftAssistantText ? <MessageContent content={draftAssistantText} /> : null}
-              <CitationPanel citations={streamCitations} />
+              <CitationPanel
+                citations={streamCitations}
+                onInspectCitation={(citation: Citation) => {
+                  if (citation.bin_id && citation.item_id) {
+                    setPreviewTarget({
+                      binId: citation.bin_id,
+                      itemId: citation.item_id,
+                      chunkId: citation.chunk_id,
+                    });
+                  }
+                }}
+              />
             </article>
           ) : null}
         </div>
@@ -295,6 +326,12 @@ export function ChatPage() {
           </div>
         </footer>
       </main>
+      <SourcePreviewDrawer
+        binId={previewTarget?.binId ?? null}
+        itemId={previewTarget?.itemId ?? null}
+        chunkId={previewTarget?.chunkId ?? null}
+        onClose={() => setPreviewTarget(null)}
+      />
     </section>
   );
 }
