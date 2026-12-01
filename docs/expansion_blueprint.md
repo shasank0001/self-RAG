@@ -107,13 +107,15 @@ We are evolving `self-RAG` from a workspace RAG chat app into an **Agent Knowled
 
 ---
 
-### Phase 4 — Inbound MCP Server (Read-Only, RBAC-Scoped) ⏳ PLANNED
-- **Unified `Principal` Auth (`backend/app/auth/principal.py`):**
-  - Support both Clerk user JWTs and scoped workspace API keys (`api_keys` table storing SHA-256 hash, prefix, workspace_id, created_by, allowed_bin_ids/scopes, expires_at, revoked_at).
-- **Mounted Streamable HTTP MCP Server (`/mcp`):**
-  - Mount `FastMCP` onto FastAPI sharing lifespan, `Principal` auth, `authorization.py`, `usage_rollups`, and `workspace_audit_events`.
-  - **Read-only MCP Tools:** `list_bins`, `search_bins`, `ask_bins`, `get_document`.
-- **Frontend UI:** API Keys & MCP Connection Guide tab in Settings (generate one-time key, copy ready-to-paste Claude Desktop / Cursor MCP config snippet, revoke keys, view MCP audit events).
+### Phase 4 — Inbound MCP Server (Read-Only, RBAC-Scoped) ✅ COMPLETED
+- [x] **Unified `Principal` Auth & Scoped API Keys:**
+  - Added `ApiKey` model ([api_key.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/models/api_key.py)), reversible migration [20261201_0010_api_keys.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/alembic/versions/20261201_0010_api_keys.py), and `Principal` auth ([principal.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/auth/principal.py)) supporting both Clerk JWTs and SHA-256 hashed `srk_*` API keys with workspace/bin-level RBAC scoping, expiration, and revocation.
+  - Added workspace-scoped CRUD/revocation routes (`GET/POST /api/v1/api-keys`, `DELETE /api/v1/api-keys/{id}`) with one-time plaintext reveal and audit logging in [api_keys.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/api/v1/routes/api_keys.py).
+- [x] **Mounted Streamable HTTP MCP Server (`/mcp`):**
+  - Mounted JSON-RPC 2.0 Streamable HTTP MCP endpoint ([server.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/mcp/server.py), [tools.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/mcp/tools.py)) sharing FastAPI `Principal` auth, `authorization.py`, `invoke_knowledge_search`, and `workspace_audit_events`.
+  - Exposed 4 read-only MCP tools (`list_bins`, `search_bins`, `ask_bins`, `get_document`) with strict bin-scope enforcement.
+- [x] **Frontend UI (`Settings → API & MCP`):**
+  - Added [ApiKeysMcpPanel.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/components/ApiKeysMcpPanel.tsx) in [SettingsPage.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/pages/SettingsPage.tsx) with bin-scoped key generation, one-time copyable reveal, ready-to-paste Cursor/Claude Desktop MCP config snippet, and confirmed revocation.
 
 ---
 
