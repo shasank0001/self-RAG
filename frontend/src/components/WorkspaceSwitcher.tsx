@@ -5,14 +5,29 @@ import { apiFetch } from "@/lib/api/client";
 import { useWorkspace, type Workspace } from "@/lib/workspace/context";
 
 export function WorkspaceSwitcher() {
-  const { workspace, selectWorkspace } = useWorkspace();
+  const { workspace, preferredWorkspaceId, selectWorkspace } = useWorkspace();
   const navigate = useNavigate();
   const query = useQuery({
     queryKey: ["workspaces"],
     queryFn: () => apiFetch<Workspace[]>("/api/v1/workspaces"),
   });
+
   useEffect(() => {
-    if (!workspace || !query.data) return;
+    if (!query.data) return;
+
+    // Re-hydrate persisted workspace after full-page reloads (e.g., OAuth callbacks)
+    // using the server's authoritative membership list.
+    if (!workspace && preferredWorkspaceId) {
+      const restored = query.data.find((item) => item.id === preferredWorkspaceId);
+      if (restored) {
+        selectWorkspace(restored);
+      } else {
+        selectWorkspace(null);
+      }
+      return;
+    }
+
+    if (!workspace) return;
     const current = query.data.find((item) => item.id === workspace.id);
     if (
       !current ||
@@ -22,7 +37,8 @@ export function WorkspaceSwitcher() {
       selectWorkspace(current ?? null);
       navigate("/");
     }
-  }, [query.data, workspace, selectWorkspace, navigate]);
+  }, [query.data, workspace, preferredWorkspaceId, selectWorkspace, navigate]);
+
   return (
     <div className="workspace-switcher">
       <label htmlFor="workspace-picker">Workspace</label>

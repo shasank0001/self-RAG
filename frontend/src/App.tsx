@@ -1,6 +1,7 @@
 import { Show, SignInButton, SignUpButton, UserButton } from "@clerk/react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { WorkspaceSwitcher } from "@/components/WorkspaceSwitcher";
 import { useChatStore } from "@/store/chatStore";
 
@@ -57,7 +58,9 @@ export default function App() {
         </div>
       </header>
       <main className={isChatRoute ? "content is-chat-route" : "content"}>
-        <Outlet />
+        <ErrorBoundary>
+          <Outlet />
+        </ErrorBoundary>
       </main>
     </div>
   );

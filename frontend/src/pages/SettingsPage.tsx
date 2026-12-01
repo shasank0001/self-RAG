@@ -1,36 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { apiFetch } from "@/lib/api/client";
 import { useWorkspace, type Workspace } from "@/lib/workspace/context";
+import type { Activity, Group, Invitation, Member } from "@/types/workspace";
 
-export type Member = {
-  id: string;
-  user_id: string;
-  email: string | null;
-  role: Workspace["role"];
-  is_you: boolean;
-};
-export type Group = {
-  id: string;
-  name: string;
-  kind: "department" | "project";
-  user_ids: string[];
-};
-type Invitation = {
-  id: string;
-  email: string;
-  role: string;
-  status: string;
-  expires_at: string;
-  token?: string;
-};
-type Activity = {
-  id: string;
-  action: string;
-  actor_id: string;
-  created_at: string;
-  details: Record<string, unknown>;
-};
+export type { Group, Member };
 
 export function SettingsPage() {
   const { workspace, selectWorkspace } = useWorkspace();
@@ -50,6 +25,12 @@ export function SettingsPage() {
   const [originalGroupUsers, setOriginalGroupUsers] = useState<string[]>([]);
   const [memberOffset, setMemberOffset] = useState(0);
   const [activityOffset, setActivityOffset] = useState(0);
+  const [confirmAction, setConfirmAction] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    path: string;
+  } | null>(null);
   const admin = workspace?.role === "owner" || workspace?.role === "admin";
   const base = `/api/v1/workspaces/${workspace?.id}`;
   const members = useQuery({
@@ -359,17 +340,14 @@ export function SettingsPage() {
                           <button
                             className="company-danger"
                             disabled={mutation.isPending}
-                            onClick={() => {
-                              if (
-                                window.confirm(
-                                  `Remove ${member.email ?? "this member"} from ${workspace.name}? Their company access will end.`,
-                                )
-                              )
-                                void run(
-                                  `${base}/members/${member.id}`,
-                                  "DELETE",
-                                );
-                            }}
+                            onClick={() =>
+                              setConfirmAction({
+                                title: `Remove ${member.email ?? "this member"}?`,
+                                description: `Their access to ${workspace.name} and its shared bins will end immediately.`,
+                                confirmLabel: "Remove member",
+                                path: `${base}/members/${member.id}`,
+                              })
+                            }
                           >
                             Remove
                           </button>
@@ -472,14 +450,15 @@ export function SettingsPage() {
                       <button
                         className="company-danger"
                         disabled={mutation.isPending}
-                        onClick={() => {
-                          if (
-                            window.confirm(
-                              `Delete ${group.name}? Group grants will be removed.`,
-                            )
-                          )
-                            void run(`${base}/groups/${group.id}`, "DELETE");
-                        }}
+                        onClick={() =>
+                          setConfirmAction({
+                            title: `Delete ${group.name}?`,
+                            description:
+                              "All bin access grants assigned to this group will be removed.",
+                            confirmLabel: "Delete group",
+                            path: `${base}/groups/${group.id}`,
+                          })
+                        }
                       >
                         Delete
                       </button>
@@ -630,6 +609,21 @@ export function SettingsPage() {
           </div>
         </>
       ) : null}
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={confirmAction?.title ?? ""}
+        description={confirmAction?.description ?? ""}
+        confirmLabel={confirmAction?.confirmLabel ?? "Confirm"}
+        destructive
+        pending={mutation.isPending}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={() => {
+          if (!confirmAction) return;
+          const targetPath = confirmAction.path;
+          setConfirmAction(null);
+          void run(targetPath, "DELETE");
+        }}
+      />
     </section>
   );
 }

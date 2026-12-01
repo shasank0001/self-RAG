@@ -17,6 +17,23 @@ export type ApiUploadOptions = {
   headers?: Record<string, string>;
 };
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    message: string,
+    options: { status: number; code?: string; details?: Record<string, unknown> },
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = options.status;
+    this.code = options.code ?? "request_failed";
+    this.details = options.details;
+  }
+}
+
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
 
 let selectedWorkspaceId: string | null = null;
@@ -34,24 +51,41 @@ function captureScope(signal?: AbortSignal): { signal: AbortSignal; headers: Rec
   };
 }
 
-async function responseError(response: Response): Promise<Error> {
+async function responseError(response: Response): Promise<ApiError> {
   try {
-    const body = await response.json();
-    return new Error(body.error?.message ?? `Request failed (${response.status})`);
-  } catch { return new Error(`Request failed (${response.status}). Please try again.`); }
+    const body = (await response.json()) as {
+      error?: { message?: string; code?: string; details?: Record<string, unknown> };
+    };
+    return new ApiError(body.error?.message ?? `Request failed (${response.status})`, {
+      status: response.status,
+      code: body.error?.code,
+      details: body.error?.details,
+    });
+  } catch {
+    return new ApiError(`Request failed (${response.status}). Please try again.`, {
+      status: response.status,
+    });
+  }
 }
 
 export async function apiDownload(path: string, filename: string): Promise<void> {
   const scope = captureScope();
   const token = await getToken();
-  const response = await fetch(`${API_BASE_URL}${path}`, { headers: { ...scope.headers,
-    ...(token ? { Authorization: `Bearer ${token}` } : {}) }, signal: scope.signal });
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    headers: {
+      ...scope.headers,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    signal: scope.signal,
+  });
   if (!response.ok) throw await responseError(response);
   const blob = await response.blob();
   if (scope.signal.aborted) return;
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
-  link.href = url; link.download = filename; link.click();
+  link.href = url;
+  link.download = filename;
+  link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
