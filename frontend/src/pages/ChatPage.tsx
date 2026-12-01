@@ -46,6 +46,7 @@ export function ChatPage() {
   const draftAssistantText = useChatStore((state) => state.draftAssistantText);
   const streamCitations = useChatStore((state) => state.citations);
   const streamThinkingSteps = useChatStore((state) => state.thinkingSteps);
+  const streamTimelineEvents = useChatStore((state) => state.timelineEvents);
   const lastError = useChatStore((state) => state.lastError);
   const resumeCursor = useChatStore((state) => state.cursor);
   const activeSessionId = useChatStore((state) => state.activeSessionId);
@@ -261,8 +262,13 @@ export function ChatPage() {
                 <strong>{message.role === "assistant" ? "Assistant" : "You"}</strong>
                 {message.role === "assistant" ? <RetrievalModeBadge mode={message.retrieval_mode} /> : null}
               </header>
+              {message.role === "assistant" ? (
+                <ThinkingPanel
+                  steps={message.thinkingSteps}
+                  events={message.timelineEvents}
+                />
+              ) : null}
               {message.role === "assistant" ? <MessageContent content={message.content} /> : <p>{message.content}</p>}
-              {message.role === "assistant" ? <ThinkingPanel steps={message.thinkingSteps} /> : null}
               {message.role === "assistant" ? (
                 <CitationPanel
                   citations={message.citationsNormalized}
@@ -280,13 +286,17 @@ export function ChatPage() {
             </article>
           ))}
 
-          {draftAssistantText || streamThinkingSteps.length > 0 ? (
+          {draftAssistantText || streamThinkingSteps.length > 0 || streamTimelineEvents.length > 0 ? (
             <article className="message-row is-assistant is-draft">
               <header className="message-meta">
                 <strong>Assistant</strong>
                 <RetrievalModeBadge mode={streamCitations.length ? "grounded" : "parametric"} />
               </header>
-              <ThinkingPanel steps={streamThinkingSteps} isStreaming />
+              <ThinkingPanel
+                steps={streamThinkingSteps}
+                events={streamTimelineEvents}
+                isStreaming
+              />
               {draftAssistantText ? <MessageContent content={draftAssistantText} /> : null}
               <CitationPanel
                 citations={streamCitations}

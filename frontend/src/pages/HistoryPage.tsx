@@ -70,8 +70,13 @@ export function HistoryPage() {
                     <strong>{message.role === "assistant" ? "Assistant" : "You"}</strong>
                     {message.role === "assistant" ? <RetrievalModeBadge mode={message.retrieval_mode} /> : null}
                   </header>
+                  {message.role === "assistant" ? (
+                    <ThinkingPanel
+                      steps={message.thinkingSteps}
+                      events={message.timelineEvents}
+                    />
+                  ) : null}
                   {message.role === "assistant" ? <MessageContent content={message.content} /> : <p>{message.content}</p>}
-                  {message.role === "assistant" ? <ThinkingPanel steps={message.thinkingSteps} /> : null}
                   {message.role === "assistant" ? (
                     <CitationPanel
                       citations={message.citationsNormalized}

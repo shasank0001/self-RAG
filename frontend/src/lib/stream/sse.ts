@@ -131,6 +131,9 @@ export function isKnownStreamEvent(name: string): name is StreamEventName {
     name === "thinking" ||
     name === "token" ||
     name === "citations" ||
+    name === "tool_call" ||
+    name === "tool_result" ||
+    name === "agent_handoff" ||
     name === "done" ||
     name === "heartbeat" ||
     name === "error"

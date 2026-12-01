@@ -2,18 +2,24 @@ import { useCallback, useEffect, useRef } from "react";
 
 import { decodeStreamEnvelope, isKnownStreamEvent, openSSE } from "@/lib/stream/sse";
 import type {
+  AgentHandoffEventPayload,
   Citation,
   StreamDonePayload,
   StreamEnvelope,
   StreamErrorPayload,
   StreamEventName,
   StreamThinkingPayload,
+  ToolCallEventPayload,
+  ToolResultEventPayload,
 } from "@/types/chat";
 
 type SSEHandlerMap = {
   onThinking?: (payload: StreamThinkingPayload, cursor: string) => void;
   onToken?: (payload: { text: string }, cursor: string) => void;
   onCitations?: (payload: { citations: Citation[]; retrieval_mode: string }, cursor: string) => void;
+  onToolCall?: (payload: ToolCallEventPayload, cursor: string) => void;
+  onToolResult?: (payload: ToolResultEventPayload, cursor: string) => void;
+  onAgentHandoff?: (payload: AgentHandoffEventPayload, cursor: string) => void;
   onDone?: (payload: StreamDonePayload, cursor: string) => void | Promise<void>;
   onHeartbeat?: (payload: { status: string }, cursor: string) => void;
   onError?: (payload: StreamErrorPayload, cursor: string) => void;
@@ -77,6 +83,21 @@ export function useSSE() {
               if (knownEvent === "citations") {
                 const envelope = decodeStreamEnvelope<{ citations: Citation[]; retrieval_mode: string }>(event);
                 handlers.onCitations?.(envelope.data, envelope.id);
+                return;
+              }
+              if (knownEvent === "tool_call") {
+                const envelope = decodeStreamEnvelope<ToolCallEventPayload>(event);
+                handlers.onToolCall?.(envelope.data, envelope.id);
+                return;
+              }
+              if (knownEvent === "tool_result") {
+                const envelope = decodeStreamEnvelope<ToolResultEventPayload>(event);
+                handlers.onToolResult?.(envelope.data, envelope.id);
+                return;
+              }
+              if (knownEvent === "agent_handoff") {
+                const envelope = decodeStreamEnvelope<AgentHandoffEventPayload>(event);
+                handlers.onAgentHandoff?.(envelope.data, envelope.id);
                 return;
               }
               if (knownEvent === "done") {

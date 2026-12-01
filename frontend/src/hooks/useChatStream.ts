@@ -6,6 +6,7 @@ import { ApiError } from "@/lib/api/client";
 import { useChatStore } from "@/store/chatStore";
 import type {
   Citation,
+  ExecutionEvent,
   MessageRecord,
   StreamDonePayload,
   StreamErrorPayload,
@@ -56,11 +57,13 @@ export function useChatStream() {
   const operationControllerRef = useRef<AbortController | null>(null);
   const setStatus = useChatStore((state) => state.setStatus);
   const upsertThinkingStep = useChatStore((state) => state.upsertThinkingStep);
+  const appendTimelineEvent = useChatStore((state) => state.appendTimelineEvent);
   const appendDraft = useChatStore((state) => state.appendDraft);
   const setCitations = useChatStore((state) => state.setCitations);
   const markDone = useChatStore((state) => state.markDone);
   const markError = useChatStore((state) => state.markError);
   const incrementRetry = useChatStore((state) => state.incrementRetry);
+  const resetSessionStream = useChatStore((state) => state.resetSessionStream);
 
   const applyDone = useCallback(
     async (payload: StreamDonePayload, _cursor: string) => {
@@ -169,18 +172,8 @@ export function useChatStream() {
       }
 
       const key = ["messages", sessionId];
-      setStatus(cursor ? "reconnecting" : "connecting");
-
       if (!cursor) {
-        useChatStore.setState((state) => ({
-          ...state,
-          cursor: null,
-          draftAssistantText: "",
-          citations: [],
-          thinkingSteps: [],
-          retryCount: 0,
-          lastError: null,
-        }));
+        resetSessionStream(sessionId);
         queryClient.setQueryData<MessageRecord[]>(key, (prev = []) => [
           ...prev,
           {
@@ -197,6 +190,7 @@ export function useChatStream() {
           },
         ]);
       }
+      setStatus(cursor ? "reconnecting" : "connecting", sessionId);
 
       const attemptConnect = async (
         attempt: number,
@@ -216,21 +210,33 @@ export function useChatStream() {
             {
               onThinking: (payload, eventCursor) => {
                 if (!isCurrent()) return;
-                upsertThinkingStep(payload, eventCursor);
+                upsertThinkingStep(payload, eventCursor, sessionId);
               },
               onToken: (payload, eventCursor) => {
                 if (!isCurrent()) return;
-                appendDraft(payload.text, eventCursor);
+                appendDraft(payload.text, eventCursor, sessionId);
               },
               onCitations: (payload, eventCursor) => {
                 if (!isCurrent()) return;
-                setCitations(payload.citations, eventCursor);
+                setCitations(payload.citations, eventCursor, sessionId);
+              },
+              onToolCall: (payload, eventCursor) => {
+                if (!isCurrent()) return;
+                appendTimelineEvent({ kind: "tool_call", ...payload }, eventCursor, sessionId);
+              },
+              onToolResult: (payload, eventCursor) => {
+                if (!isCurrent()) return;
+                appendTimelineEvent({ kind: "tool_result", ...payload }, eventCursor, sessionId);
+              },
+              onAgentHandoff: (payload, eventCursor) => {
+                if (!isCurrent()) return;
+                appendTimelineEvent({ kind: "agent_handoff", ...payload }, eventCursor, sessionId);
               },
               onDone: async (payload, eventCursor) => {
                 if (!isCurrent()) return;
                 await applyDone(payload, eventCursor);
                 if (!isCurrent()) return;
-                markDone(payload, eventCursor);
+                markDone(payload, eventCursor, sessionId);
                 await queryClient.invalidateQueries({ queryKey: ["sessions"] });
                 await queryClient.invalidateQueries({
                   queryKey: ["session", sessionId],
@@ -238,12 +244,12 @@ export function useChatStream() {
               },
               onHeartbeat: () => {
                 if (!isCurrent()) return;
-                setStatus("streaming");
+                setStatus("streaming", sessionId);
               },
               onError: (payload) => {
                 if (!isCurrent()) return;
                 streamError = payload;
-                markError(payload);
+                markError(payload, sessionId);
                 if (payload.code === "access_changed") {
                   queryClient.setQueryData(["messages", sessionId], []);
                   void queryClient.invalidateQueries({
@@ -269,7 +275,7 @@ export function useChatStream() {
             return;
           }
           streamError = toStreamError(error);
-          markError(streamError);
+          markError(streamError, sessionId);
         }
 
         if (!isCurrent() || !streamError) {
@@ -286,12 +292,13 @@ export function useChatStream() {
           return;
         }
 
-        const resumeCursor = useChatStore.getState().cursor;
+        const sessionState = useChatStore.getState().sessionStreams[sessionId];
+        const resumeCursor = sessionState?.cursor ?? useChatStore.getState().cursor;
         if (!resumeCursor) {
           return;
         }
 
-        incrementRetry();
+        incrementRetry(sessionId);
         await new Promise<void>((resolve) => {
           const finish = () => {
             clearTimeout(timer);
@@ -309,12 +316,14 @@ export function useChatStream() {
     },
     [
       appendDraft,
+      appendTimelineEvent,
       applyDone,
       connect,
       incrementRetry,
       markDone,
       markError,
       queryClient,
+      resetSessionStream,
       setCitations,
       setStatus,
       upsertThinkingStep,
@@ -362,14 +371,22 @@ export function useChatStream() {
 
 export function useMessageViewModel(messages: MessageRecord[] | undefined) {
   return useMemo(() => {
-    return (messages ?? []).map((message) => ({
-      ...message,
-      citationsNormalized: normalizeCitations(message.citations),
-      thinkingSteps: normalizeThinkingSteps(
+    return (messages ?? []).map((message) => {
+      const thinkingSteps = normalizeThinkingSteps(
         (message.provider_metadata as { thinking_steps?: unknown } | null)
           ?.thinking_steps,
-      ),
-    }));
+      );
+      const timelineEvents: ExecutionEvent[] = thinkingSteps.map((step) => ({
+        kind: "thinking",
+        step,
+      }));
+      return {
+        ...message,
+        citationsNormalized: normalizeCitations(message.citations),
+        thinkingSteps,
+        timelineEvents,
+      };
+    });
   }, [messages]);
 }
 

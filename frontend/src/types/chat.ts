@@ -164,7 +164,45 @@ export type StreamEnvelope<T = Record<string, unknown>> = {
   ts: string;
 };
 
-export type StreamEventName = "thinking" | "token" | "citations" | "done" | "heartbeat" | "error";
+export type StreamEventName =
+  | "thinking"
+  | "token"
+  | "citations"
+  | "tool_call"
+  | "tool_result"
+  | "agent_handoff"
+  | "done"
+  | "heartbeat"
+  | "error";
+
+export type ToolCallEventPayload = {
+  id: string;
+  name: string;
+  arguments?: Record<string, unknown> | string;
+  ts?: string;
+};
+
+export type ToolResultEventPayload = {
+  id: string;
+  name: string;
+  status: "ok" | "error";
+  summary: string;
+  ts?: string;
+};
+
+export type AgentHandoffEventPayload = {
+  id: string;
+  agent_name: string;
+  status: string;
+  detail: string;
+  ts?: string;
+};
+
+export type ExecutionEvent =
+  | { kind: "thinking"; step: ThinkingStep }
+  | ({ kind: "tool_call" } & ToolCallEventPayload)
+  | ({ kind: "tool_result" } & ToolResultEventPayload)
+  | ({ kind: "agent_handoff" } & AgentHandoffEventPayload);
 
 export type SessionListItem = {
   id: string;
