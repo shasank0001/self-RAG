@@ -66,8 +66,11 @@ def test_extract_auto_filters_detects_filename_extension_and_connector() -> None
     assert by_file.source_name == "pgvector_runbook.md"
     assert by_file.to_metadata_filter() == {"source_name": "pgvector_runbook.md"}
 
-    by_ext = extract_auto_filters("Summarize our uploaded PDFs on incident response")
+    by_ext = extract_auto_filters("Summarize the incident response guide in the PDFs")
     assert by_ext.file_ext == ".pdf"
+
+    no_false_positive = extract_auto_filters("How do I export a report to PDF?")
+    assert no_false_positive.file_ext is None
 
     by_source = extract_auto_filters("What did we document in Notion about onboarding?")
     assert by_source.source_type == "notion"

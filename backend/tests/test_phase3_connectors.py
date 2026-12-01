@@ -65,6 +65,7 @@ def test_credential_encryption_roundtrip_and_prod_fail_closed() -> None:
         "http://127.0.0.1/internal",
         "http://169.254.169.254/latest/meta-data/",
         "http://10.0.0.5/secret",
+        "http://100.64.0.1/cgnat",
         "http://192.168.1.10/router",
         "https://metadata.google.internal/computeMetadata/v1/",
         "https://service.local/api",
@@ -497,23 +498,33 @@ async def test_find_due_connector_ids_respects_schedule_and_last_sync() -> None:
         enabled=True,
         sync_schedule=ConnectorSchedule.HOURLY,
         last_synced_at=now - timedelta(hours=2),
+        last_sync_status="succeeded",
+    )
+    c_hourly_running = SimpleNamespace(
+        id=uuid4(),
+        enabled=True,
+        sync_schedule=ConnectorSchedule.HOURLY,
+        last_synced_at=now - timedelta(hours=3),
+        last_sync_status="running",
     )
     c_hourly_recent = SimpleNamespace(
         id=uuid4(),
         enabled=True,
         sync_schedule=ConnectorSchedule.HOURLY,
         last_synced_at=now - timedelta(minutes=15),
+        last_sync_status="succeeded",
     )
     c_daily_never = SimpleNamespace(
         id=uuid4(),
         enabled=True,
         sync_schedule=ConnectorSchedule.DAILY,
         last_synced_at=None,
+        last_sync_status=None,
     )
 
     class FakeSession:
         async def scalars(self, _stmt):
-            return [c_hourly_due, c_hourly_recent, c_daily_never]
+            return [c_hourly_due, c_hourly_running, c_hourly_recent, c_daily_never]
 
     due = await find_due_connector_ids(FakeSession(), now=now)  # type: ignore[arg-type]
     assert due == [c_hourly_due.id, c_daily_never.id]
@@ -603,4 +614,123 @@ def test_connectors_api_create_rejects_ssrf_and_hides_secrets(monkeypatch) -> No
         creds = [obj for obj in stored if isinstance(obj, ConnectorCredential)]
         assert len(creds) == 1
         assert "ntn_super_secret" not in creds[0].encrypted_payload
+
+
+@pytest.mark.asyncio
+async def test_web_crawler_blocks_ssrf_redirect_hop(monkeypatch) -> None:
+    class RedirectingClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url: str, **_kwargs):
+            if url == "https://docs.example.com/start":
+                return httpx.Response(302, headers={"location": "http://169.254.169.254/latest/meta-data/"})
+            raise AssertionError(f"Should never fetch internal redirect target: {url}")
+
+    monkeypatch.setattr(httpx, "AsyncClient", RedirectingClient)
+    crawler = WebCrawlerConnector(config={"url": "https://docs.example.com/start", "mode": "single"}, resolve_dns=False)
+    with pytest.raises(ConnectorError, match="non-global|private|loopback"):
+        await crawler.fetch_changes()
+
+
+def test_connectors_api_workspace_audit_and_cross_workspace_isolation(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.api.v1.routes import connectors as connector_routes
+    from app.auth.dependencies import get_current_user
+    from app.db.session import get_db_session
+    from app.main import create_app
+    from app.models.user import User
+    from app.models.workspace import WorkspaceAuditEvent
+
+    user = User(id=uuid4(), clerk_user_id="user_ws_conn", email="ws@example.com")
+    workspace_id = uuid4()
+    bin_id = uuid4()
+    company_bin = Bin(
+        id=bin_id,
+        user_id=user.id,
+        title="Company Docs",
+        vector_namespace="ns_company",
+        workspace_id=workspace_id,
+    )
+    stored: list[object] = []
+
+    class FakeSession:
+        def add(self, obj: object) -> None:
+            if getattr(obj, "id", None) is None and hasattr(obj, "id"):
+                obj.id = uuid4()
+            stored.append(obj)
+
+        async def flush(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+    async def fake_require_bin_access(*_args, **_kwargs):
+        return company_bin
+
+    monkeypatch.setattr(connector_routes, "require_bin_access", fake_require_bin_access)
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: user
+
+    async def override_db():
+        yield FakeSession()
+
+    app.dependency_overrides[get_db_session] = override_db
+
+    with TestClient(app) as client:
+        # Personal mode (no X-Workspace-ID) must not create connector on a company workspace bin.
+        blocked = client.post(
+            "/api/v1/connectors",
+            json={
+                "bin_id": str(bin_id),
+                "provider": "web",
+                "name": "Cross-workspace attempt",
+                "config": {"url": "https://docs.example.com"},
+            },
+        )
+        assert blocked.status_code == 403
+
+        # Matching X-Workspace-ID succeeds and records WorkspaceAuditEvent cleanly.
+        ok = client.post(
+            "/api/v1/connectors",
+            headers={"X-Workspace-ID": str(workspace_id)},
+            json={
+                "bin_id": str(bin_id),
+                "provider": "web",
+                "name": "Company Docs Crawl",
+                "config": {"url": "https://docs.example.com"},
+            },
+        )
+        assert ok.status_code == 201
+        audits = [obj for obj in stored if isinstance(obj, WorkspaceAuditEvent)]
+        assert len(audits) == 1
+        assert audits[0].action == "connector.created"
+        assert audits[0].details["provider"] == "web"
+
+
+def test_connector_text_items_load_without_storage_path_and_preserve_code_indent() -> None:
+    from app.services.ingestion.parsers import normalize_text
+    from app.services.ingestion.service import _load_file_bytes
+
+    web_item = Item(
+        id=uuid4(),
+        user_id=uuid4(),
+        bin_id=uuid4(),
+        source_type=ItemSourceType.WEB,
+        source_name="guide.md",
+        raw_text="# Guide\n\n```python\ndef foo():\n    return 42\n```",
+        storage_path=None,
+    )
+    assert _load_file_bytes(web_item) is None
+    normalized = normalize_text(web_item.raw_text or "")
+    assert "    return 42" in normalized
+
 

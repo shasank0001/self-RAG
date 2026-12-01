@@ -288,6 +288,7 @@ async def run_chat_turn(
     session_id: UUID,
     user_message: str,
     active_bin_ids: list[UUID] | None = None,
+    retrieval_filters: Any = None,
     runtime: GraphRuntime | None = None,
 ) -> ChatTurnResult:
     with bind_request_context(chat_id=str(session_id)):
@@ -308,6 +309,8 @@ async def run_chat_turn(
             history = getattr(prepared_turn, "conversation_history", [])
             if history:
                 graph_kwargs["conversation_history"] = history
+            if retrieval_filters is not None and not retrieval_filters.is_empty():
+                graph_kwargs["retrieval_filters"] = retrieval_filters
             if getattr(prepared_turn.graph_runtime, "checkpointer", None) is not None:
                 graph_kwargs["thread_id"] = session_id
             execution = await run_self_rag_graph(**graph_kwargs)

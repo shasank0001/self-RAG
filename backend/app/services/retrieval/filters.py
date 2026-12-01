@@ -92,11 +92,11 @@ def extract_auto_filters(query: str) -> RetrievalFilters:
         source_name = filename_match.group(1)
 
     if source_name is None:
-        if re.search(r"\b(pdf|pdfs)\b", lowered):
+        if re.search(r"\b(in|from|inside)\s+(the\s+)?(pdf|pdfs)\b|\bpdf\s+(file|files|doc|docs|document|documents)\b", lowered):
             file_ext = ".pdf"
-        elif re.search(r"\b(markdown)\b", lowered):
+        elif re.search(r"\b(in|from|inside)\s+(the\s+)?markdown\b|\bmarkdown\s+(file|files|doc|docs)\b", lowered):
             file_ext = ".md"
-        elif re.search(r"\b(docx|word doc|word document)\b", lowered):
+        elif re.search(r"\b(in|from|inside)\s+(the\s+)?(docx|word\s+doc|word\s+document)\b|\bdocx\s+(file|files)\b", lowered):
             file_ext = ".docx"
 
     if re.search(r"\b(from|in)\s+notion\b|\bnotion\s+(docs|pages|notes)\b", lowered):

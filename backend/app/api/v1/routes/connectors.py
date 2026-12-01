@@ -13,7 +13,7 @@ from sqlalchemy.orm import selectinload
 from app.auth.dependencies import get_current_user
 from app.core.config import get_settings
 from app.core.crypto import CredentialCipherError, build_key_hint, encrypt_secret_payload
-from app.core.errors import BadRequestError, ForbiddenError, NotFoundError
+from app.core.errors import AppError, BadRequestError, ForbiddenError, NotFoundError
 from app.db.session import get_db_session
 from app.models.bin import Bin
 from app.models.connector import (
@@ -179,6 +179,7 @@ async def _load_connector_for_user(
     *,
     connector_id: UUID,
     user_id: UUID,
+    workspace_id: UUID | None,
     write: bool = False,
 ) -> tuple[Connector, Bin]:
     connector = await session.scalar(
@@ -194,6 +195,8 @@ async def _load_connector_for_user(
         user_id=user_id,
         write=write,
     )
+    if target_bin.workspace_id != workspace_id:
+        raise NotFoundError(message="Connector not found")
     return connector, target_bin
 
 
@@ -241,7 +244,7 @@ async def create_connector(
         user_id=current_user.id,
         write=True,
     )
-    if workspace_id is not None and target_bin.workspace_id != workspace_id:
+    if target_bin.workspace_id != workspace_id:
         raise ForbiddenError(message="Selected bin does not belong to the active workspace")
 
     cleaned_config = _validate_connector_inputs(
@@ -284,8 +287,9 @@ async def create_connector(
             current_user.id,
             "connector.created",
             "connector",
-            str(connector.id),
-            {"provider": payload.provider.value, "bin_id": str(target_bin.id)},
+            connector.id,
+            provider=payload.provider.value,
+            bin_id=str(target_bin.id),
         )
 
     await session.commit()
@@ -300,11 +304,13 @@ async def update_connector(
     payload: ConnectorUpdateRequest,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
+    workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
 ) -> ConnectorResponse:
     connector, target_bin = await _load_connector_for_user(
         session,
         connector_id=connector_id,
         user_id=current_user.id,
+        workspace_id=workspace_id,
         write=True,
     )
 
@@ -315,7 +321,14 @@ async def update_connector(
             provider=connector.provider,
             config=payload.config,
             credentials=payload.credentials,
-            require_credentials=False,
+            require_credentials=payload.credentials is not None,
+        )
+    elif payload.credentials is not None:
+        _validate_connector_inputs(
+            provider=connector.provider,
+            config=connector.config_json or {},
+            credentials=payload.credentials,
+            require_credentials=True,
         )
     if payload.sync_schedule is not None:
         connector.sync_schedule = payload.sync_schedule
@@ -347,8 +360,9 @@ async def update_connector(
             current_user.id,
             "connector.updated",
             "connector",
-            str(connector.id),
-            {"provider": connector.provider.value, "enabled": connector.enabled},
+            connector.id,
+            provider=connector.provider.value,
+            enabled=connector.enabled,
         )
 
     await session.commit()
@@ -361,11 +375,13 @@ async def delete_connector(
     connector_id: UUID,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
+    workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
 ) -> Response:
     connector, target_bin = await _load_connector_for_user(
         session,
         connector_id=connector_id,
         user_id=current_user.id,
+        workspace_id=workspace_id,
         write=True,
     )
     if target_bin.workspace_id is not None:
@@ -375,8 +391,9 @@ async def delete_connector(
             current_user.id,
             "connector.deleted",
             "connector",
-            str(connector.id),
-            {"provider": connector.provider.value, "bin_id": str(target_bin.id)},
+            connector.id,
+            provider=connector.provider.value,
+            bin_id=str(target_bin.id),
         )
     await session.delete(connector)
     await session.commit()
@@ -388,13 +405,21 @@ async def trigger_connector_sync(
     connector_id: UUID,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
+    workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
 ) -> SyncRunResponse:
     connector, target_bin = await _load_connector_for_user(
         session,
         connector_id=connector_id,
         user_id=current_user.id,
+        workspace_id=workspace_id,
         write=True,
     )
+    if connector.last_sync_status in {SyncRunStatus.QUEUED.value, SyncRunStatus.RUNNING.value}:
+        raise AppError(
+            status_code=409,
+            code="sync_in_progress",
+            message="A sync is already queued or running for this source.",
+        )
     sync_run = SyncRun(
         connector_id=connector.id,
         status=SyncRunStatus.QUEUED,
@@ -410,8 +435,8 @@ async def trigger_connector_sync(
             current_user.id,
             "connector.sync_triggered",
             "connector",
-            str(connector.id),
-            {"provider": connector.provider.value},
+            connector.id,
+            provider=connector.provider.value,
         )
     await session.commit()
 
@@ -428,11 +453,13 @@ async def list_connector_runs(
     connector_id: UUID,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
+    workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
 ) -> list[SyncRunResponse]:
     connector, _target_bin = await _load_connector_for_user(
         session,
         connector_id=connector_id,
         user_id=current_user.id,
+        workspace_id=workspace_id,
         write=False,
     )
     runs = list(

@@ -778,11 +778,13 @@ async def create_chat_turn_sync(
         raise BadRequestError(code="message_required", message="Message is required")
     guard_text_payload(text=payload.message, field_name="message")
 
-    result = await run_chat_turn(
-        session,
-        current_user=current_user,
-        session_id=session_id,
-        user_message=payload.message,
-        active_bin_ids=payload.bin_ids,
-    )
+    run_kwargs: dict[str, Any] = {
+        "current_user": current_user,
+        "session_id": session_id,
+        "user_message": payload.message,
+        "active_bin_ids": payload.bin_ids,
+    }
+    if payload.retrieval_filters is not None and not payload.retrieval_filters.is_empty():
+        run_kwargs["retrieval_filters"] = payload.retrieval_filters
+    result = await run_chat_turn(session, **run_kwargs)
     return _legacy_chat_turn_response(result.assistant_message)
