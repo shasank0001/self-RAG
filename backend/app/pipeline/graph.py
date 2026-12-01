@@ -26,6 +26,7 @@ from app.router.llm_router import LLMRouter, RouterCallError
 from app.router.error_types import RouterErrorType
 from app.services.ingestion.errors import ExternalDependencyError
 from app.services.ingestion.vector_index import VectorIndex, build_vector_index
+from app.services.retrieval.filters import RetrievalFilters
 
 logger = logging.getLogger(__name__)
 metrics = get_metrics_registry()
@@ -394,6 +395,7 @@ def _initial_graph_state(
     selected_bins: list[SelectedBin],
     conversation_history: list[ProviderMessage] | None = None,
     memory_context: list[str] | None = None,
+    retrieval_filters: RetrievalFilters | None = None,
     max_steps: int = 24,
     max_estimated_cost_usd: float | None = None,
 ) -> GraphState:
@@ -402,6 +404,7 @@ def _initial_graph_state(
         user_query=user_query,
         conversation_history=list(conversation_history or []),
         memory_context=list(memory_context or []),
+        retrieval_filters=retrieval_filters,
         max_steps=max_steps,
         max_estimated_cost_usd=max_estimated_cost_usd,
         selected_bins=selected_bins,
@@ -443,6 +446,7 @@ async def stream_self_rag_graph(
     selected_bins: list[SelectedBin],
     conversation_history: list[ProviderMessage] | None = None,
     memory_context: list[str] | None = None,
+    retrieval_filters: RetrievalFilters | None = None,
     thread_id: object | None = None,
     max_steps: int = 24,
     max_estimated_cost_usd: float | None = None,
@@ -452,6 +456,7 @@ async def stream_self_rag_graph(
         selected_bins=selected_bins,
         conversation_history=conversation_history,
         memory_context=memory_context,
+        retrieval_filters=retrieval_filters,
         max_steps=max_steps,
         max_estimated_cost_usd=max_estimated_cost_usd,
     )
@@ -477,6 +482,7 @@ async def run_self_rag_graph(
     selected_bins: list[SelectedBin],
     conversation_history: list[ProviderMessage] | None = None,
     memory_context: list[str] | None = None,
+    retrieval_filters: RetrievalFilters | None = None,
     thread_id: object | None = None,
     max_steps: int = 24,
     max_estimated_cost_usd: float | None = None,
@@ -486,6 +492,7 @@ async def run_self_rag_graph(
         selected_bins=selected_bins,
         conversation_history=conversation_history,
         memory_context=memory_context,
+        retrieval_filters=retrieval_filters,
         max_steps=max_steps,
         max_estimated_cost_usd=max_estimated_cost_usd,
     )
@@ -506,6 +513,7 @@ async def invoke_knowledge_search(
     selected_bins: list[SelectedBin],
     conversation_history: list[ProviderMessage] | None = None,
     memory_context: list[str] | None = None,
+    retrieval_filters: RetrievalFilters | None = None,
 ) -> dict[str, Any]:
     """Reusable Self-RAG subgraph tool entrypoint for MCP servers, A2A agents, and orchestrators."""
     execution = await run_self_rag_graph(
@@ -514,6 +522,7 @@ async def invoke_knowledge_search(
         selected_bins=selected_bins,
         conversation_history=conversation_history,
         memory_context=memory_context,
+        retrieval_filters=retrieval_filters,
     )
     state = execution.state
     return {

@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.router.error_types import RouterErrorType
+from app.services.retrieval.filters import RetrievalFilters
 
 SCHEMA_VERSION = 1
 
@@ -193,6 +194,7 @@ class GraphState(BaseModel):
 
     selected_bin_ids: list[UUID] = Field(default_factory=list)
     selected_bins: list[SelectedBin] = Field(default_factory=list)
+    retrieval_filters: RetrievalFilters | None = None
 
     retrieved_documents: list[RetrievedDocument] = Field(default_factory=list)
     relevant_documents: list[RetrievedDocument] = Field(default_factory=list)

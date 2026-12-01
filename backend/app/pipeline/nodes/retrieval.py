@@ -11,6 +11,7 @@ from app.observability.metrics import get_metrics_registry
 from app.pipeline.state import GraphState, NodeOutcome, RetrievedDocument, RetrievalMode, SelectedBin
 from app.router.embedding_router import EmbeddingRouter
 from app.services.ingestion.vector_index import VectorIndex, VectorSearchMatch
+from app.services.retrieval.filters import extract_auto_filters
 from app.services.retrieval.reranker import Reranker, build_reranker
 
 logger = logging.getLogger(__name__)
@@ -144,9 +145,21 @@ async def retrieval_node(
         query_vector, resolution = await embedding_router.embed_query(query=state.active_query, selected_bins=state.selected_bins)
 
         bin_lookup = {str(item.id): item for item in state.selected_bins}
-        grouped: dict[str, list[RetrievedDocument]] = {}
 
-        async def _query_namespace(bin_item: SelectedBin) -> tuple[str, list[RetrievedDocument]]:
+        explicit_filter = (
+            state.retrieval_filters.to_metadata_filter()
+            if state.retrieval_filters is not None and not state.retrieval_filters.is_empty()
+            else {}
+        )
+        auto_filter = {} if explicit_filter else extract_auto_filters(state.active_query).to_metadata_filter()
+        active_filter = explicit_filter or auto_filter
+        using_auto_filter = bool(auto_filter)
+
+        async def _query_namespace(
+            bin_item: SelectedBin,
+            *,
+            metadata_filter: dict | None,
+        ) -> tuple[str, list[RetrievedDocument]]:
             namespace = bin_item.vector_namespace
             hybrid_fn = getattr(vector_index, "query_hybrid", None)
             if hybrid_enabled and callable(hybrid_fn) and state.active_query.strip():
@@ -155,7 +168,15 @@ async def retrieval_node(
                     vector=query_vector,
                     query_text=state.active_query,
                     top_k=top_k,
+                    metadata_filter=metadata_filter,
                     rrf_k=rrf_k,
+                )
+            elif metadata_filter is not None:
+                matches = await vector_index.query(
+                    namespace=namespace,
+                    vector=query_vector,
+                    top_k=top_k,
+                    metadata_filter=metadata_filter,
                 )
             else:
                 matches = await vector_index.query(namespace=namespace, vector=query_vector, top_k=top_k)
@@ -169,11 +190,20 @@ async def retrieval_node(
             normalized.sort(key=lambda item: item.score, reverse=True)
             return (f"{namespace}:{bin_item.id}", normalized)
 
-        queried = await asyncio.gather(*[_query_namespace(item) for item in state.selected_bins])
-        for group_key, normalized in queried:
-            grouped[group_key] = normalized
+        async def _run_batch(metadata_filter: dict | None) -> list[RetrievedDocument]:
+            grouped: dict[str, list[RetrievedDocument]] = {}
+            queried = await asyncio.gather(
+                *[_query_namespace(item, metadata_filter=metadata_filter) for item in state.selected_bins]
+            )
+            for group_key, normalized in queried:
+                grouped[group_key] = normalized
+            return _round_robin_merge(grouped_matches=grouped, merged_top_n=merged_top_n)
 
-        merged = _round_robin_merge(grouped_matches=grouped, merged_top_n=merged_top_n)
+        merged = await _run_batch(active_filter or None)
+        if not merged and using_auto_filter:
+            # Safe fallback: never let an auto-extracted filter hurt recall.
+            merged = await _run_batch(None)
+
         if merged and reranker_enabled:
             active_reranker = reranker or build_reranker(pipeline_config)
             merged = await active_reranker.rerank(

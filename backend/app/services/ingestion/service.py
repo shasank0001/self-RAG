@@ -421,7 +421,7 @@ async def process_running_job(
     batch_size = max(1, settings.ingestion_batch_size)
     for offset in range(0, len(chunk_records), batch_size):
         batch = chunk_records[offset : offset + batch_size]
-        embeddings = await embedding_provider.embed([chunk.text for chunk in batch])
+        embeddings = await embedding_provider.embed([chunk.embedding_text or chunk.text for chunk in batch])
         if len(embeddings) != len(batch):
             raise IngestionError(
                 code="embedding_count_mismatch",

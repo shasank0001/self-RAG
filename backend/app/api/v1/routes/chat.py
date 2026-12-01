@@ -27,6 +27,7 @@ from app.pipeline.graph import stream_self_rag_graph
 from app.pipeline.state import GraphState, NodeOutcome
 from app.services.authorization import require_session_owner, validate_session_bins
 from app.services.chat_service import persist_chat_turn_result, prepare_chat_turn, run_chat_turn
+from app.services.retrieval.filters import RetrievalFilters
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 logger = logging.getLogger(__name__)
@@ -61,6 +62,7 @@ class ChatTurnRequest(BaseModel):
     message: str | None = Field(default=None, min_length=1)
     bin_ids: list[UUID] | None = Field(default=None, max_length=500)
     cursor: str | None = Field(default=None, max_length=200)
+    retrieval_filters: RetrievalFilters | None = None
 
 
 class ChatTurnResponse(BaseModel):
@@ -561,6 +563,8 @@ async def create_chat_turn(
                     history = getattr(prepared_turn, "conversation_history", [])
                     if history:
                         stream_kwargs["conversation_history"] = history
+                    if payload.retrieval_filters and not payload.retrieval_filters.is_empty():
+                        stream_kwargs["retrieval_filters"] = payload.retrieval_filters
                     if getattr(prepared_turn.graph_runtime, "checkpointer", None) is not None:
                         stream_kwargs["thread_id"] = session_id
 

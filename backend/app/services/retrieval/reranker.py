@@ -3,14 +3,16 @@ from __future__ import annotations
 import logging
 import math
 import re
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import httpx
 
 from app.core.config import Settings, get_settings
 from app.core.http_client import managed_http_client
 from app.core.pipeline_config import SelfRagConfig
-from app.pipeline.state import RetrievedDocument
+
+if TYPE_CHECKING:
+    from app.pipeline.state import RetrievedDocument
 
 logger = logging.getLogger(__name__)
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
