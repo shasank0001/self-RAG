@@ -3,18 +3,22 @@ from __future__ import annotations
 from typing import Any, Callable
 from uuid import UUID
 
+from fastapi.encoders import jsonable_encoder
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.principal import Principal, resolve_principal_bins
-from app.core.errors import BadRequestError, ForbiddenError
-from app.core.pipeline_config import get_pipeline_config
+from app.core.errors import AppError, BadRequestError, ForbiddenError, UpstreamError
 from app.models.bin import Bin
 from app.models.item import Item
 from app.pipeline.graph import GraphRuntime, build_graph_runtime, invoke_knowledge_search
 from app.pipeline.nodes.retrieval import retrieval_node
 from app.pipeline.state import GraphState, SelectedBin
+from app.router.embedding_router import EmbeddingAlignmentError
+from app.router.llm_router import RouterCallError
 from app.services.documents import get_document_preview
+from app.services.ingestion.errors import ExternalDependencyError
 from app.services.retrieval.filters import RetrievalFilters
 from app.services.workspaces import audit
 
@@ -150,6 +154,16 @@ def _parse_uuid(raw: Any, *, field_name: str) -> UUID:
         raise BadRequestError(code="invalid_mcp_argument", message=f"Invalid UUID for '{field_name}'") from exc
 
 
+def _parse_top_k(raw: Any, *, default: int = 5) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise BadRequestError(code="invalid_mcp_argument", message="'top_k' must be an integer between 1 and 20")
+    if raw < 1 or raw > 20:
+        raise BadRequestError(code="invalid_mcp_argument", message="'top_k' must be between 1 and 20")
+    return raw
+
+
 def _build_filters(arguments: dict[str, Any]) -> RetrievalFilters | None:
     filter_data: dict[str, Any] = {}
     for key in ("source_type", "file_ext", "source_name"):
@@ -158,7 +172,10 @@ def _build_filters(arguments: dict[str, Any]) -> RetrievalFilters | None:
             filter_data[key] = str(val).strip()
     if not filter_data:
         return None
-    filters = RetrievalFilters.model_validate(filter_data)
+    try:
+        filters = RetrievalFilters.model_validate(filter_data)
+    except ValidationError as exc:
+        raise BadRequestError(code="invalid_mcp_argument", message=f"Invalid retrieval filter: {exc.errors()[0]['msg']}") from exc
     return None if filters.is_empty() else filters
 
 
@@ -247,7 +264,7 @@ async def execute_mcp_tool(
         if not query:
             raise BadRequestError(code="invalid_mcp_argument", message="'query' is required")
         requested_bin_ids = _parse_uuid_list(args.get("bin_ids"), field_name="bin_ids")
-        top_k = max(1, min(int(args.get("top_k") or 5), 20))
+        top_k = _parse_top_k(args.get("top_k"))
         filters = _build_filters(args)
 
         bins = await resolve_principal_bins(session, principal, requested_bin_ids=requested_bin_ids)
@@ -260,17 +277,36 @@ async def execute_mcp_tool(
             return {"results": [], "bin_ids_searched": []}
 
         runtime = runtime_factory() if runtime_factory is not None else build_graph_runtime()
+        # Ensure pipeline retrieval caps do not truncate a higher requested top_k (up to 20).
+        retrieval_cfg = runtime.pipeline_config.pipeline.retrieval.model_copy(
+            update={
+                "top_k_per_namespace": max(runtime.pipeline_config.pipeline.retrieval.top_k_per_namespace, top_k),
+                "merged_top_n": max(runtime.pipeline_config.pipeline.retrieval.merged_top_n, top_k),
+                "reranker_top_n": max(runtime.pipeline_config.pipeline.retrieval.reranker_top_n, top_k),
+            }
+        )
+        effective_config = runtime.pipeline_config.model_copy(
+            update={
+                "pipeline": runtime.pipeline_config.pipeline.model_copy(update={"retrieval": retrieval_cfg})
+            }
+        )
         state = GraphState(
             user_query=query,
             selected_bins=selected_bins,
             retrieval_filters=filters,
         )
-        updated = await retrieval_node(
-            state,
-            vector_index=runtime.vector_index,
-            embedding_router=runtime.embedding_router,
-            pipeline_config=runtime.pipeline_config,
-        )
+        try:
+            updated = await retrieval_node(
+                state,
+                vector_index=runtime.vector_index,
+                embedding_router=runtime.embedding_router,
+                pipeline_config=effective_config,
+            )
+        except EmbeddingAlignmentError as exc:
+            raise BadRequestError(code="embedding_alignment_mismatch", message=str(exc)) from exc
+        except (ExternalDependencyError, RouterCallError) as exc:
+            raise UpstreamError(message=str(exc)) from exc
+
         docs = (updated.get("retrieved_documents") or [])[:top_k]
         return {
             "bin_ids_searched": [str(b.id) for b in selected_bins],
@@ -303,23 +339,39 @@ async def execute_mcp_tool(
         if principal.workspace_id is not None:
             await session.commit()
 
+        if not selected_bins:
+            return {
+                "answer": "No indexed knowledge bins are available in your authorized scope to answer this question.",
+                "retrieval_mode": "grounded",
+                "citations": [],
+                "bin_ids_used": [],
+                "error": None,
+            }
+
         runtime = runtime_factory() if runtime_factory is not None else build_graph_runtime()
-        result = await invoke_knowledge_search(
-            runtime=runtime,
-            query=question,
-            selected_bins=selected_bins,
-            retrieval_filters=filters,
-        )
-        return result
+        try:
+            result = await invoke_knowledge_search(
+                runtime=runtime,
+                query=question,
+                selected_bins=selected_bins,
+                retrieval_filters=filters,
+            )
+        except EmbeddingAlignmentError as exc:
+            raise BadRequestError(code="embedding_alignment_mismatch", message=str(exc)) from exc
+        except (ExternalDependencyError, RouterCallError) as exc:
+            raise UpstreamError(message=str(exc)) from exc
+        return jsonable_encoder(result)
 
     if tool_name == "get_document":
         bin_id = _parse_uuid(args.get("bin_id"), field_name="bin_id")
         item_id = _parse_uuid(args.get("item_id"), field_name="item_id")
-        await resolve_principal_bins(session, principal, requested_bin_ids=[bin_id])
+        authorized_bins = await resolve_principal_bins(session, principal, requested_bin_ids=[bin_id])
+        if not authorized_bins:
+            raise ForbiddenError(message="Requested bin is outside your authorized scope")
         preview = await get_document_preview(session, bin_id=bin_id, item_id=item_id)
         _record_mcp_audit(session, principal=principal, tool_name=tool_name, bin_count=1)
         if principal.workspace_id is not None:
             await session.commit()
-        return preview
+        return jsonable_encoder(preview)
 
     raise BadRequestError(code="unknown_mcp_tool", message=f"Unknown MCP tool: {tool_name}")

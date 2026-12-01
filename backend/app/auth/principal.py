@@ -86,8 +86,9 @@ async def resolve_principal_from_bearer(
         if workspace_id_header is not None and api_key.workspace_id != workspace_id_header:
             raise ForbiddenError(message="API key is not scoped to the requested workspace")
 
-        api_key.last_used_at = now
-        await session.commit()
+        if api_key.last_used_at is None or (now - api_key.last_used_at).total_seconds() >= 60:
+            api_key.last_used_at = now
+            await session.commit()
 
         allowed_bins: frozenset[UUID] | None = None
         if api_key.allowed_bin_ids is not None:
@@ -153,6 +154,8 @@ async def resolve_principal_bins(
     stmt = select(Bin).where(workspace_clause, bin_access_clause(principal.user_id))
     if principal.allowed_bin_ids is not None:
         if not principal.allowed_bin_ids:
+            if requested_bin_ids:
+                raise ForbiddenError(message="One or more requested bins are outside your authorized scope")
             return []
         stmt = stmt.where(Bin.id.in_(principal.allowed_bin_ids))
     if requested_bin_ids is not None:

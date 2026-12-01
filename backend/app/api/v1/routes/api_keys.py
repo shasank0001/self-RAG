@@ -27,7 +27,7 @@ AllowedScope = Literal["read"]
 class ApiKeyCreateRequest(BaseModel):
     name: ApiKeyName
     scopes: list[AllowedScope] = Field(default_factory=lambda: ["read"], min_length=1)
-    allowed_bin_ids: list[UUID] | None = None
+    allowed_bin_ids: list[UUID] | None = Field(default=None, min_length=1)
     expires_in_days: int | None = Field(default=None, ge=1, le=365)
 
 

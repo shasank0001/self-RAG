@@ -6,6 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, Request, Response, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -80,13 +81,20 @@ async def mcp_endpoint(
         return _jsonrpc_error(None, code=-32600, message="Invalid Request: expected JSON-RPC 2.0 object", http_status=400)
 
     method = body.get("method")
+    is_notification = "id" not in body
     req_id = body.get("id")
-    params = body.get("params") if isinstance(body.get("params"), dict) else {}
+    raw_params = body.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        if is_notification:
+            return Response(status_code=status.HTTP_202_ACCEPTED)
+        return _jsonrpc_error(req_id, code=-32602, message="Invalid params: expected JSON object")
+    params: dict[str, Any] = raw_params or {}
 
     if not isinstance(method, str):
         return _jsonrpc_error(req_id, code=-32600, message="Invalid Request: missing method", http_status=400)
 
-    if method == "notifications/initialized":
+    # JSON-RPC 2.0 notifications omit "id" and must not receive a JSON-RPC response body.
+    if is_notification:
         return Response(status_code=status.HTTP_202_ACCEPTED)
 
     if method == "initialize":
@@ -124,15 +132,19 @@ async def mcp_endpoint(
                 tool_name=tool_name.strip(),
                 arguments=arguments or {},
             )
+            encoded = jsonable_encoder(result)
+            has_tool_error = isinstance(encoded, dict) and bool(encoded.get("error"))
             return _jsonrpc_result(
                 req_id,
                 {
-                    "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
-                    "structuredContent": result,
-                    "isError": False,
+                    "content": [{"type": "text", "text": json.dumps(encoded, ensure_ascii=False)}],
+                    "structuredContent": encoded,
+                    "isError": has_tool_error,
                 },
             )
         except AppError as exc:
+            if exc.code in {"unknown_mcp_tool", "invalid_mcp_argument"}:
+                return _jsonrpc_error(req_id, code=-32602, message=exc.message)
             return _jsonrpc_result(
                 req_id,
                 {

@@ -68,6 +68,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Mcp-Session-Id"],
     )
     register_error_handlers(app)
     setup_tracing(app, settings)

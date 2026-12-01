@@ -232,10 +232,11 @@ def test_mcp_streamable_http_protocol_and_all_four_tools(monkeypatch) -> None:
 
     async def fake_get_preview(_session, *, bin_id, item_id, **_kwargs):
         return {
-            "id": str(item_id),
-            "bin_id": str(bin_id),
+            "id": item_id,
+            "bin_id": bin_id,
             "name": "failover.md",
             "version": 2,
+            "created_at": datetime(2026, 12, 1, 10, 0, tzinfo=UTC),
             "chunks": [{"chunk_id": "c1", "chunk_index": 0, "text": "Failover steps."}],
         }
 
@@ -390,3 +391,45 @@ def test_mcp_streamable_http_protocol_and_all_four_tools(monkeypatch) -> None:
 
         # Workspace audit events recorded for each successful MCP tool call.
         assert [a.details["tool"] for a in audits] == ["list_bins", "search_bins", "ask_bins", "get_document"]
+
+        # 9. Invalid top_k returns JSON-RPC -32602 (never opaque 500)
+        bad_top_k = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "search_bins", "arguments": {"query": "failover", "top_k": True}},
+            },
+        )
+        assert bad_top_k.json()["error"]["code"] == -32602
+
+        # 10. Arbitrary JSON-RPC notification returns 202 Accepted
+        cancel_notif = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
+        )
+        assert cancel_notif.status_code == 202
+
+
+@pytest.mark.asyncio
+async def test_empty_allowed_bin_ids_never_bypasses_authorization() -> None:
+    from app.auth.principal import resolve_principal_bins
+
+    empty_scope_principal = Principal(
+        kind="api_key",
+        user_id=uuid4(),
+        workspace_id=None,
+        scopes=frozenset({"read"}),
+        allowed_bin_ids=frozenset(),
+        api_key_id=uuid4(),
+        actor_label="api_key:srk_empty",
+    )
+
+    class DummySession:
+        pass
+
+    assert await resolve_principal_bins(DummySession(), empty_scope_principal) == []  # type: ignore[arg-type]
+    with pytest.raises(ForbiddenError):
+        await resolve_principal_bins(DummySession(), empty_scope_principal, requested_bin_ids=[uuid4()])  # type: ignore[arg-type]
+
