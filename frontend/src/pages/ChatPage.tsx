@@ -70,6 +70,9 @@ export function ChatPage() {
       cancelStream();
       setActiveSession(sessionId ?? null);
       resetStreamState();
+      setSourceTypeFilter("");
+      setFileExtFilter("");
+      setSourceNameFilter("");
     }
   }, [cancelStream, resetStreamState, sessionId, setActiveSession]);
 
@@ -297,7 +300,7 @@ export function ChatPage() {
                 </select>
               </label>
               <label className="chat-filter-field">
-                <span>Document name</span>
+                <span>Document name (exact)</span>
                 <input
                   type="text"
                   aria-label="Filter by document name"

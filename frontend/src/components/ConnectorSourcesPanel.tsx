@@ -4,6 +4,7 @@ import { useState, type FormEvent } from "react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useBins } from "@/hooks/useBins";
 import { apiFetch } from "@/lib/api/client";
+import { useWorkspace } from "@/lib/workspace/context";
 import type {
   ConnectorProvider,
   ConnectorRecord,
@@ -74,11 +75,13 @@ function ConnectorRunHistory({ connectorId }: { connectorId: string }) {
 
 export function ConnectorSourcesPanel() {
   const client = useQueryClient();
+  const { workspace } = useWorkspace();
+  const workspaceKey = workspace?.id ?? "personal";
   const binsQuery = useBins();
   const editableBins = (binsQuery.data ?? []).filter((bin) => bin.can_edit !== false);
 
   const connectorsQuery = useQuery({
-    queryKey: ["connectors"],
+    queryKey: ["connectors", workspaceKey],
     queryFn: () => apiFetch<ConnectorRecord[]>("/api/v1/connectors"),
   });
 
@@ -106,7 +109,9 @@ export function ConnectorSourcesPanel() {
   const [notice, setNotice] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<ConnectorRecord | null>(null);
 
-  const selectedBinId = binId || editableBins[0]?.id || "";
+  const selectedBinId = editableBins.some((bin) => bin.id === binId)
+    ? binId
+    : (editableBins[0]?.id ?? "");
 
   const createMutation = useMutation({
     mutationFn: (body: Record<string, unknown>) =>
@@ -121,7 +126,7 @@ export function ConnectorSourcesPanel() {
       setGdriveRefreshToken("");
       setGdriveFolderId("");
       setNotice("Source connected. Trigger a sync whenever you are ready.");
-      void client.invalidateQueries({ queryKey: ["connectors"] });
+      void client.invalidateQueries({ queryKey: ["connectors", workspaceKey] });
     },
   });
 
@@ -130,7 +135,7 @@ export function ConnectorSourcesPanel() {
       apiFetch<ConnectorRecord>(`/api/v1/connectors/${id}`, { method: "PATCH", body }),
     onSuccess: () => {
       setNotice("Source updated.");
-      void client.invalidateQueries({ queryKey: ["connectors"] });
+      void client.invalidateQueries({ queryKey: ["connectors", workspaceKey] });
     },
   });
 
@@ -139,7 +144,7 @@ export function ConnectorSourcesPanel() {
       apiFetch<void>(`/api/v1/connectors/${id}`, { method: "DELETE" }),
     onSuccess: () => {
       setNotice("Source removed.");
-      void client.invalidateQueries({ queryKey: ["connectors"] });
+      void client.invalidateQueries({ queryKey: ["connectors", workspaceKey] });
     },
   });
 
@@ -148,10 +153,17 @@ export function ConnectorSourcesPanel() {
       apiFetch<SyncRunRecord>(`/api/v1/connectors/${id}/sync`, { method: "POST" }),
     onSuccess: (_run, id) => {
       setNotice("Sync queued.");
-      void client.invalidateQueries({ queryKey: ["connectors"] });
+      void client.invalidateQueries({ queryKey: ["connectors", workspaceKey] });
       void client.invalidateQueries({ queryKey: ["connector-runs", id] });
     },
   });
+
+  const clearErrors = () => {
+    createMutation.reset();
+    updateMutation.reset();
+    deleteMutation.reset();
+    syncMutation.reset();
+  };
 
   const activeError =
     createMutation.error ||
@@ -160,10 +172,20 @@ export function ConnectorSourcesPanel() {
     syncMutation.error ||
     connectorsQuery.error;
 
+  const isCreateValid =
+    Boolean(name.trim()) &&
+    Boolean(selectedBinId) &&
+    (provider === "web"
+      ? Boolean(webUrl.trim())
+      : provider === "notion"
+        ? Boolean(notionToken.trim())
+        : Boolean(gdriveToken.trim() || gdriveRefreshToken.trim()));
+
   const onCreate = (event: FormEvent) => {
     event.preventDefault();
     setNotice("");
-    if (!selectedBinId) {
+    clearErrors();
+    if (!isCreateValid) {
       return;
     }
 
@@ -272,6 +294,7 @@ export function ConnectorSourcesPanel() {
                         disabled={syncMutation.isPending}
                         onClick={() => {
                           setNotice("");
+                          clearErrors();
                           syncMutation.mutate(connector.id);
                         }}
                       >
@@ -312,6 +335,7 @@ export function ConnectorSourcesPanel() {
 
                   <button
                     type="button"
+                    aria-expanded={isExpanded}
                     onClick={() =>
                       setExpandedRunsId(isExpanded ? null : connector.id)
                     }
@@ -361,7 +385,10 @@ export function ConnectorSourcesPanel() {
               <select
                 aria-label="Source provider"
                 value={provider}
-                onChange={(event) => setProvider(event.target.value as ConnectorProvider)}
+                onChange={(event) => {
+                  clearErrors();
+                  setProvider(event.target.value as ConnectorProvider);
+                }}
               >
                 <option value="web">Web crawler (URL or sitemap)</option>
                 <option value="notion">Notion</option>
@@ -519,7 +546,7 @@ export function ConnectorSourcesPanel() {
             <button
               type="submit"
               className="bins-primary-button"
-              disabled={createMutation.isPending || !name.trim() || !selectedBinId}
+              disabled={createMutation.isPending || !isCreateValid}
             >
               {createMutation.isPending ? "Saving…" : "Add source"}
             </button>
