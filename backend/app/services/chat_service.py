@@ -38,6 +38,7 @@ class PreparedChatTurn:
     selected_bin_ids: list[UUID]
     selected_bins: list[SelectedBin]
     conversation_history: list[ProviderMessage] = field(default_factory=list)
+    memory_context: list[str] = field(default_factory=list)
 
 
 def _to_selected_bin(bin_record) -> SelectedBin:
@@ -184,7 +185,10 @@ async def prepare_chat_turn(
     )
 
     conversation_history: list[ProviderMessage] = []
+    memory_context: list[str] = []
     if isinstance(session, AsyncSession):
+        from app.services.memory_service import recall_relevant_memories
+
         prior_rows = list(
             await session.scalars(
                 select(ChatMessage)
@@ -198,6 +202,16 @@ async def prepare_chat_turn(
                 conversation_history.append(
                     ProviderMessage(role=row.role.value, content=row.content.strip())
                 )
+        try:
+            memory_context = await recall_relevant_memories(
+                session,
+                user_id=current_user.id,
+                workspace_id=getattr(chat_session, "workspace_id", None),
+                query=user_message,
+                top_k=5,
+            )
+        except Exception:  # noqa: BLE001
+            memory_context = []
 
     session.add(
         ChatMessage(
@@ -220,6 +234,7 @@ async def prepare_chat_turn(
         selected_bin_ids=selected_bin_ids,
         selected_bins=selected_bins,
         conversation_history=conversation_history,
+        memory_context=memory_context,
     )
 
 
@@ -278,6 +293,16 @@ async def persist_chat_turn_result(
     await session.refresh(assistant_record)
 
     await _record_usage_metrics(session, session_id=session_id, graph_state=graph_state)
+    if isinstance(session, AsyncSession) and graph_state.user_query:
+        from app.services.memory_service import dispatch_memory_extraction
+
+        await dispatch_memory_extraction(
+            user_id=current_user.id,
+            workspace_id=getattr(prepared_turn.chat_session, "workspace_id", None),
+            session_id=session_id,
+            user_message=graph_state.user_query,
+            assistant_answer=graph_state.final_answer or "",
+        )
     return ChatTurnResult(assistant_message=assistant_record, graph_state=graph_state)
 
 
@@ -309,6 +334,9 @@ async def run_chat_turn(
             history = getattr(prepared_turn, "conversation_history", [])
             if history:
                 graph_kwargs["conversation_history"] = history
+            memories = getattr(prepared_turn, "memory_context", [])
+            if memories:
+                graph_kwargs["memory_context"] = memories
             if retrieval_filters is not None and not retrieval_filters.is_empty():
                 graph_kwargs["retrieval_filters"] = retrieval_filters
             if getattr(prepared_turn.graph_runtime, "checkpointer", None) is not None:

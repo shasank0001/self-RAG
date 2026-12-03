@@ -12,10 +12,12 @@ from app.api.v1.routes.api_keys import router as api_keys_router
 from app.api.v1.routes.auth import router as auth_router
 from app.api.v1.routes.bins import router as bins_router
 from app.api.v1.routes.connectors import router as connectors_router
+from app.api.v1.routes.digests import router as digests_router
 from app.api.v1.routes.documents import router as documents_router
 from app.api.v1.routes.chat import router as chat_router, shutdown_chat_streams
 from app.api.v1.routes.health import router as health_router
 from app.api.v1.routes.ingestion import router as ingestion_router
+from app.api.v1.routes.memories import router as memories_router
 from app.api.v1.routes.messages import router as messages_router
 from app.api.v1.routes.observability import router as observability_router
 from app.api.v1.routes.sessions import router as sessions_router
@@ -82,7 +84,9 @@ def create_app() -> FastAPI:
     api_v1.include_router(a2a_peers_router)
     api_v1.include_router(bins_router)
     api_v1.include_router(connectors_router)
+    api_v1.include_router(digests_router)
     api_v1.include_router(documents_router)
+    api_v1.include_router(memories_router)
     api_v1.include_router(workspaces_router)
     api_v1.include_router(ingestion_router)
     api_v1.include_router(sessions_router)

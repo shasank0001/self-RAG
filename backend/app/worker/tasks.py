@@ -207,3 +207,119 @@ def sync_connector_task(
 @celery_app.task(name="app.worker.tasks.schedule_due_connector_syncs")
 def schedule_due_connector_syncs() -> dict[str, int]:
     return asyncio.run(_schedule_due_connectors_async())
+
+
+async def _extract_turn_memories_async(
+    user_id: UUID,
+    workspace_id: UUID | None,
+    session_id: UUID | None,
+    user_message: str,
+    assistant_answer: str,
+) -> dict[str, int]:
+    from app.services.memory_service import extract_candidate_memories, store_extracted_memories
+
+    candidates = extract_candidate_memories(user_message=user_message, assistant_answer=assistant_answer)
+    if not candidates:
+        return {"stored": 0}
+    settings = get_settings()
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            created = await store_extracted_memories(
+                session,
+                user_id=user_id,
+                workspace_id=workspace_id,
+                source_session_id=session_id,
+                candidates=candidates,
+            )
+            return {"stored": len(created)}
+    finally:
+        await engine.dispose()
+
+
+async def _run_digest_async(schedule_id: UUID, trigger: str, run_id: UUID | None) -> dict[str, object]:
+    from app.services.digests import run_digest
+
+    settings = get_settings()
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            run = await run_digest(session, schedule_id=schedule_id, trigger=trigger, run_id=run_id)
+            return {
+                "schedule_id": str(schedule_id),
+                "run_id": str(run.id),
+                "status": run.status.value,
+                "items_covered": run.items_covered,
+            }
+    finally:
+        await engine.dispose()
+
+
+async def _schedule_due_digests_async() -> dict[str, int]:
+    from app.models.memory_and_digest import DigestRun, DigestRunStatus, DigestSchedule
+    from app.services.digests import find_due_digest_schedule_ids
+
+    settings = get_settings()
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        dispatched: list[tuple[UUID, UUID]] = []
+        async with session_factory() as session:
+            due_ids = await find_due_digest_schedule_ids(session)
+            for sched_id in due_ids:
+                sched = await session.scalar(
+                    select(DigestSchedule).where(DigestSchedule.id == sched_id).with_for_update(skip_locked=True)
+                )
+                if sched is None or sched.last_run_status in {
+                    DigestRunStatus.QUEUED.value,
+                    DigestRunStatus.RUNNING.value,
+                }:
+                    continue
+                run = DigestRun(
+                    schedule_id=sched.id,
+                    status=DigestRunStatus.QUEUED,
+                    trigger="scheduled",
+                )
+                sched.last_run_status = DigestRunStatus.QUEUED.value
+                session.add(run)
+                await session.flush()
+                dispatched.append((sched.id, run.id))
+            await session.commit()
+        for sched_id, run_id in dispatched:
+            run_digest_task.delay(str(sched_id), "scheduled", str(run_id))
+        return {"dispatched": len(dispatched)}
+    finally:
+        await engine.dispose()
+
+
+@celery_app.task(name="app.worker.tasks.extract_turn_memories_task")
+def extract_turn_memories_task(
+    user_id: str,
+    workspace_id: str | None,
+    session_id: str | None,
+    user_message: str,
+    assistant_answer: str,
+) -> dict[str, int]:
+    return asyncio.run(
+        _extract_turn_memories_async(
+            UUID(user_id),
+            UUID(workspace_id) if workspace_id else None,
+            UUID(session_id) if session_id else None,
+            user_message,
+            assistant_answer,
+        )
+    )
+
+
+@celery_app.task(name="app.worker.tasks.run_digest_task")
+def run_digest_task(schedule_id: str, trigger: str = "manual", run_id: str | None = None) -> dict[str, object]:
+    return asyncio.run(
+        _run_digest_async(UUID(schedule_id), trigger, UUID(run_id) if run_id else None)
+    )
+
+
+@celery_app.task(name="app.worker.tasks.schedule_due_digests")
+def schedule_due_digests() -> dict[str, int]:
+    return asyncio.run(_schedule_due_digests_async())

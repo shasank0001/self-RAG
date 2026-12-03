@@ -563,6 +563,9 @@ async def create_chat_turn(
                     history = getattr(prepared_turn, "conversation_history", [])
                     if history:
                         stream_kwargs["conversation_history"] = history
+                    memories = getattr(prepared_turn, "memory_context", [])
+                    if memories:
+                        stream_kwargs["memory_context"] = memories
                     if payload.retrieval_filters and not payload.retrieval_filters.is_empty():
                         stream_kwargs["retrieval_filters"] = payload.retrieval_filters
                     if getattr(prepared_turn.graph_runtime, "checkpointer", None) is not None:

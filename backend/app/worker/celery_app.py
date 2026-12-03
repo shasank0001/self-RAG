@@ -31,6 +31,9 @@ def create_celery_app() -> Celery:
             "app.worker.tasks.recover_abandoned_ingestion_jobs": {"queue": "ingestion"},
             "app.worker.tasks.sync_connector_task": {"queue": "connectors"},
             "app.worker.tasks.schedule_due_connector_syncs": {"queue": "connectors"},
+            "app.worker.tasks.run_digest_task": {"queue": "digests"},
+            "app.worker.tasks.schedule_due_digests": {"queue": "digests"},
+            "app.worker.tasks.extract_turn_memories_task": {"queue": "default"},
         },
         beat_schedule={
             "recover-abandoned-ingestion-jobs": {
@@ -40,6 +43,10 @@ def create_celery_app() -> Celery:
             "schedule-due-connector-syncs": {
                 "task": "app.worker.tasks.schedule_due_connector_syncs",
                 "schedule": float(settings.connector_sync_poll_minutes * 60),
+            },
+            "schedule-due-digests": {
+                "task": "app.worker.tasks.schedule_due_digests",
+                "schedule": 1800.0,
             },
         },
     )
