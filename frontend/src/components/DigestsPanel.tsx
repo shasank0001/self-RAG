@@ -3,6 +3,7 @@ import { useEffect, useState, type FormEvent } from "react";
 
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { MessageContent } from "@/components/MessageContent";
+import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
 import { useBins } from "@/hooks/useBins";
 import { apiFetch } from "@/lib/api/client";
 import { useWorkspace } from "@/lib/workspace/context";
@@ -40,6 +41,10 @@ export function DigestsPanel() {
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<DigestScheduleRecord | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<{
+    binId: string;
+    itemId: string;
+  } | null>(null);
 
   const createMutation = useMutation({
     mutationFn: (body: Record<string, unknown>) =>
@@ -90,6 +95,7 @@ export function DigestsPanel() {
     setBinId("");
     setCadence("daily");
     setExpandedRunId(null);
+    setPreviewTarget(null);
     setNotice("");
     setConfirmDelete(null);
     createMutation.reset();
@@ -169,7 +175,9 @@ export function DigestsPanel() {
               <div className="connector-run-head">
                 <strong>{sched.name}</strong>
                 <span className="connector-meta">
-                  {sched.enabled ? sched.cadence : "Paused"}
+                  {sched.enabled
+                    ? sched.cadence.charAt(0).toUpperCase() + sched.cadence.slice(1)
+                    : "Paused"}
                 </span>
               </div>
               <p className="connector-meta">
@@ -252,25 +260,53 @@ export function DigestsPanel() {
                 {run.error_message ? (
                   <p className="bins-inline-error">{run.error_message}</p>
                 ) : null}
-                <div className="connector-actions">
-                  {run.summary_markdown ? (
-                    <>
-                      <button
-                        type="button"
-                        aria-expanded={expanded}
-                        onClick={() => setExpandedRunId(expanded ? null : run.id)}
-                      >
-                        {expanded ? "Hide digest" : "Read digest"}
-                      </button>
-                      <button type="button" onClick={() => exportMarkdown(run)}>
-                        Export Markdown
-                      </button>
-                    </>
-                  ) : null}
-                </div>
+                {run.summary_markdown ? (
+                  <div className="connector-actions">
+                    <button
+                      type="button"
+                      aria-expanded={expanded}
+                      onClick={() => setExpandedRunId(expanded ? null : run.id)}
+                    >
+                      {expanded ? "Hide digest" : "Read digest"}
+                    </button>
+                    <button type="button" onClick={() => exportMarkdown(run)}>
+                      Export Markdown
+                    </button>
+                  </div>
+                ) : null}
                 {expanded && run.summary_markdown ? (
                   <div className="digest-markdown-body">
                     <MessageContent content={run.summary_markdown} />
+                    {run.citations?.length ? (
+                      <div className="digest-citations">
+                        <p className="chat-sidebar-label">Cited sources</p>
+                        <div className="digest-citation-pills">
+                          {run.citations.map((cite, idx) => {
+                            const canInspect = Boolean(cite.bin_id && cite.item_id);
+                            return (
+                              <button
+                                key={`${cite.item_id ?? cite.item_name ?? idx}-${idx}`}
+                                type="button"
+                                className="digest-citation-pill"
+                                disabled={!canInspect}
+                                onClick={() => {
+                                  if (cite.bin_id && cite.item_id) {
+                                    setPreviewTarget({
+                                      binId: cite.bin_id,
+                                      itemId: cite.item_id,
+                                    });
+                                  }
+                                }}
+                              >
+                                [{idx + 1}] {cite.item_name ?? "Document"}
+                                {cite.version ? ` · v${cite.version}` : ""}
+                                {cite.bin_title ? ` · ${cite.bin_title}` : ""}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
               </article>
@@ -285,8 +321,8 @@ export function DigestsPanel() {
       <article className="bin-workbench-card">
         <h3>Create digest schedule</h3>
         <p className="bin-panel-copy">
-          Celery Beat runs due daily and weekly digests automatically, or you can trigger a digest
-          immediately at any time.
+          Scheduled daily and weekly digests run automatically in the background, or you can
+          trigger a digest immediately at any time.
         </p>
 
         {!canCreate ? (
@@ -355,6 +391,11 @@ export function DigestsPanel() {
           setNotice("");
           deleteMutation.mutate(confirmDelete.id);
         }}
+      />
+      <SourcePreviewDrawer
+        binId={previewTarget?.binId ?? null}
+        itemId={previewTarget?.itemId ?? null}
+        onClose={() => setPreviewTarget(null)}
       />
     </div>
   );

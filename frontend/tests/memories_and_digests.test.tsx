@@ -125,5 +125,8 @@ test("Settings Memories and Digests tabs create, toggle, run, read, and delete",
   await waitFor(() => expect(runTriggered).toHaveLength(1));
 
   fireEvent.click(screen.getByRole("button", { name: "Read digest" }));
-  await waitFor(() => expect(screen.getByText(/pgvector_rfc\.md/)).toBeTruthy());
+  await waitFor(() =>
+    expect(screen.getAllByText(/pgvector_rfc\.md/).length).toBeGreaterThanOrEqual(2),
+  );
+  expect(screen.getByRole("button", { name: /pgvector_rfc\.md/ })).toBeTruthy();
 });

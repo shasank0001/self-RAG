@@ -12,6 +12,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import Settings, get_settings
 from app.models.bin import Bin
+from app.models.document_chunk import DocumentChunk
 from app.models.item import Item
 from app.models.memory_and_digest import (
     DigestCadence,
@@ -70,7 +71,9 @@ def build_digest_markdown(
     window_start: datetime,
     window_end: datetime,
     items: list[tuple[Item, str]],
+    excerpts_by_item: dict[UUID, str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
+    excerpts = excerpts_by_item or {}
     lines: list[str] = [
         f"# {schedule_name}",
         "",
@@ -87,20 +90,22 @@ def build_digest_markdown(
 
     lines.append("## New & Updated Documents")
     lines.append("")
-    for item, bin_title in items:
+    for index, (item, bin_title) in enumerate(items, start=1):
         version = getattr(item, "current_version", 1) or 1
         updated_str = (item.updated_at or window_end).strftime("%Y-%m-%d %H:%M UTC")
         change_note = getattr(item, "change_note", None)
+        raw_excerpt = excerpts.get(item.id) or item.raw_text or ""
         excerpt = ""
-        if item.raw_text:
-            snippet = " ".join(item.raw_text.strip().split())
-            excerpt = f" — {snippet[:180]}…" if len(snippet) > 180 else f" — {snippet}"
+        if raw_excerpt:
+            snippet = " ".join(raw_excerpt.strip().split())
+            excerpt = f" — {snippet[:220]}…" if len(snippet) > 220 else f" — {snippet}"
         note_suffix = f" ({change_note})" if change_note else ""
         lines.append(
-            f"- **{item.source_name}** (`v{version}`, *{bin_title}*, updated {updated_str}){note_suffix}{excerpt}"
+            f"- [{index}] **{item.source_name}** (`v{version}`, *{bin_title}*, updated {updated_str}){note_suffix}{excerpt}"
         )
         citations.append(
             {
+                "index": index,
                 "item_id": str(item.id),
                 "bin_id": str(item.bin_id),
                 "bin_title": bin_title,
@@ -114,6 +119,115 @@ def build_digest_markdown(
     return "\n".join(lines), citations
 
 
+async def _load_item_chunk_excerpts(
+    session: AsyncSession,
+    *,
+    item_ids: list[UUID],
+) -> dict[UUID, str]:
+    if not item_ids:
+        return {}
+    chunk_rows = list(
+        await session.scalars(
+            select(DocumentChunk)
+            .where(
+                DocumentChunk.item_id.in_(item_ids),
+                DocumentChunk.chunk_index < 3,
+            )
+            .order_by(DocumentChunk.item_id.asc(), DocumentChunk.chunk_index.asc())
+        )
+    )
+    grouped: dict[UUID, list[str]] = {}
+    for row in chunk_rows:
+        if row.item_id is None or not row.chunk_text:
+            continue
+        bucket = grouped.setdefault(row.item_id, [])
+        if len(bucket) < 2:
+            bucket.append(" ".join(row.chunk_text.strip().split()))
+    return {item_id: " ".join(parts)[:1200] for item_id, parts in grouped.items() if parts}
+
+
+async def _synthesize_digest_with_llm(
+    *,
+    schedule_name: str,
+    cadence: DigestCadence,
+    window_start: datetime,
+    window_end: datetime,
+    items: list[tuple[Item, str]],
+    excerpts_by_item: dict[UUID, str],
+    citations: list[dict[str, Any]],
+    settings: Settings,
+    llm_router: Any | None = None,
+) -> str | None:
+    if not items:
+        return None
+    if llm_router is None and not (settings.openrouter_api_key or settings.openai_api_key):
+        return None
+
+    try:
+        from app.core.pipeline_config import get_pipeline_config
+        from app.pipeline.state import ProviderMessage
+        from app.router.llm_router import LLMRouter
+
+        router = llm_router or LLMRouter(settings=settings, config=get_pipeline_config())
+        source_blocks: list[str] = []
+        for idx, (item, bin_title) in enumerate(items[:25], start=1):
+            version = getattr(item, "current_version", 1) or 1
+            note = getattr(item, "change_note", None) or "updated"
+            body = excerpts_by_item.get(item.id) or (item.raw_text or "")[:1000]
+            clean_body = " ".join(body.strip().split())[:800] if body else "(no extracted text preview)"
+            source_blocks.append(
+                f"[{idx}] {item.source_name} (v{version}, bin: {bin_title}, note: {note})\n{clean_body}"
+            )
+
+        messages = [
+            ProviderMessage(
+                role="system",
+                content=(
+                    "You are an engineering knowledge curator writing a concise, factual Markdown digest.\n"
+                    "Use ONLY the provided document excerpts. Do not invent facts.\n"
+                    "Structure your response with these exact Markdown headings:\n"
+                    "## Executive Summary\n"
+                    "## Key Changes by Topic\n"
+                    "## Action Items & Highlights\n"
+                    "Cite documents inline using bracketed numbers like [1], [2] matching the provided sources."
+                ),
+            ),
+            ProviderMessage(
+                role="user",
+                content=(
+                    f"Digest: {schedule_name} ({cadence.value})\n"
+                    f"Window: {window_start.strftime('%Y-%m-%d %H:%M UTC')} to {window_end.strftime('%Y-%m-%d %H:%M UTC')}\n\n"
+                    "Changed documents:\n\n" + "\n\n".join(source_blocks)
+                ),
+            ),
+        ]
+        result = await router.call_node(node_name="answer_generator", messages=messages, timeout_ms=20000)
+        synthesized = (result.content or "").strip()
+        if not synthesized:
+            return None
+
+        header = [
+            f"# {schedule_name}",
+            "",
+            f"- **Cadence:** {cadence.value.capitalize()}",
+            f"- **Window:** {window_start.strftime('%Y-%m-%d %H:%M UTC')} → {window_end.strftime('%Y-%m-%d %H:%M UTC')}",
+            f"- **Documents changed:** {len(items)}",
+            "",
+            synthesized,
+            "",
+            "## Referenced Documents",
+            "",
+        ]
+        for cite in citations:
+            header.append(
+                f"- [{cite['index']}] **{cite['item_name']}** (`v{cite['version']}`, *{cite['bin_title']}*)"
+            )
+        return "\n".join(header)
+    except Exception:  # noqa: BLE001
+        logger.warning("LLM digest synthesis failed; falling back to deterministic markdown", exc_info=True)
+        return None
+
+
 async def run_digest(
     session: AsyncSession,
     *,
@@ -121,7 +235,10 @@ async def run_digest(
     trigger: str = "manual",
     run_id: UUID | None = None,
     now: datetime | None = None,
+    llm_router: Any | None = None,
+    settings: Settings | None = None,
 ) -> DigestRun:
+    resolved_settings = settings or get_settings()
     reference = now or datetime.now(UTC)
     stmt = select(DigestSchedule).where(DigestSchedule.id == schedule_id).options(selectinload(DigestSchedule.bin))
     if isinstance(session, AsyncSession):
@@ -185,13 +302,31 @@ async def run_digest(
             )
             items_with_bins = [(item, bin_titles.get(item.bin_id, "Knowledge Bin")) for item in items]
 
+        excerpts_by_item = await _load_item_chunk_excerpts(
+            session,
+            item_ids=[item.id for item, _ in items_with_bins],
+        )
         markdown, citations = build_digest_markdown(
             schedule_name=schedule.name,
             cadence=schedule.cadence,
             window_start=window_start,
             window_end=window_end,
             items=items_with_bins,
+            excerpts_by_item=excerpts_by_item,
         )
+        synthesized_markdown = await _synthesize_digest_with_llm(
+            schedule_name=schedule.name,
+            cadence=schedule.cadence,
+            window_start=window_start,
+            window_end=window_end,
+            items=items_with_bins,
+            excerpts_by_item=excerpts_by_item,
+            citations=citations,
+            settings=resolved_settings,
+            llm_router=llm_router,
+        )
+        if synthesized_markdown:
+            markdown = synthesized_markdown
 
         completed_at = datetime.now(UTC)
         digest_run.status = DigestRunStatus.SUCCEEDED

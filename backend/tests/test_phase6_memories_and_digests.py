@@ -218,6 +218,102 @@ async def test_run_digest_and_due_schedule_detection() -> None:
     assert schedule.last_run_status == "succeeded"
 
 
+@pytest.mark.asyncio
+async def test_run_digest_uses_document_chunks_and_llm_synthesis() -> None:
+    from types import SimpleNamespace
+    from app.models.document_chunk import DocumentChunk
+
+    user_id = uuid4()
+    bin_id = uuid4()
+    schedule_id = uuid4()
+    pdf_item_id = uuid4()
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+
+    target_bin = Bin(id=bin_id, user_id=user_id, title="Engineering", vector_namespace="ns_eng")
+    schedule = DigestSchedule(
+        id=schedule_id,
+        workspace_id=None,
+        bin_id=bin_id,
+        created_by=user_id,
+        name="Weekly PDF Brief",
+        cadence=DigestCadence.WEEKLY,
+        enabled=True,
+        last_run_at=None,
+        last_run_status=None,
+    )
+    schedule.bin = target_bin
+    pdf_item = Item(
+        id=pdf_item_id,
+        user_id=user_id,
+        bin_id=bin_id,
+        source_type=ItemSourceType.UPLOAD,
+        source_name="q4_architecture.pdf",
+        raw_text=None,  # Uploaded PDFs have raw_text=None
+        current_version=3,
+        updated_at=now - timedelta(hours=2),
+    )
+    pdf_chunk = DocumentChunk(
+        id=f"{pdf_item_id}:0",
+        namespace="ns_eng",
+        bin_id=bin_id,
+        item_id=pdf_item_id,
+        chunk_index=0,
+        chunk_text="Migrated search layer to Postgres pgvector HNSW with Reciprocal Rank Fusion.",
+        embedding=[0.1, 0.2],
+        metadata_json={},
+    )
+
+    class _FakeSession:
+        def add(self, obj: object) -> None:
+            if isinstance(obj, DigestRun) and obj.id is None:
+                obj.id = uuid4()
+
+        async def flush(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+        async def scalar(self, stmt):
+            if "FROM digest_schedules" in str(stmt):
+                return schedule
+            return None
+
+        async def scalars(self, stmt):
+            sql = str(stmt)
+            if "FROM bins" in sql:
+                return [target_bin]
+            if "FROM items" in sql:
+                return [pdf_item]
+            if "FROM document_chunks" in sql:
+                return [pdf_chunk]
+            return []
+
+    class _FakeLLMRouter:
+        def __init__(self) -> None:
+            self.seen_prompt = ""
+
+        async def call_node(self, *, node_name, messages, timeout_ms=None):
+            self.seen_prompt = messages[-1].content
+            return SimpleNamespace(
+                content="## Executive Summary\nAdopted pgvector HNSW + RRF [1].\n\n## Key Changes by Topic\n- Search migration [1].\n\n## Action Items & Highlights\n- Benchmark recall."
+            )
+
+    fake_router = _FakeLLMRouter()
+    run = await run_digest(
+        _FakeSession(),  # type: ignore[arg-type]
+        schedule_id=schedule_id,
+        trigger="manual",
+        now=now,
+        llm_router=fake_router,
+    )
+    assert run.status == DigestRunStatus.SUCCEEDED
+    assert "Migrated search layer to Postgres pgvector HNSW" in fake_router.seen_prompt
+    assert "## Executive Summary" in run.summary_markdown
+    assert "## Referenced Documents" in run.summary_markdown
+    assert "q4_architecture.pdf" in run.summary_markdown
+
+
 def test_digests_api_trigger_conflict_and_markdown_export(monkeypatch) -> None:
     user = User(id=uuid4(), clerk_user_id="usr_digest_api", email="digest@example.com")
     sched_id = uuid4()
