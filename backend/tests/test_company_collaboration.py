@@ -389,7 +389,6 @@ async def test_live_company_stream_stops_before_delivering_revoked_answer(compan
         thread.id,
         chat.ChatTurnRequest(message="question"),
         current_user=company.users["editor"],
-        session=None,
         last_event_id=None,
     )
     while "event: thinking" not in await asyncio.wait_for(anext(response.body_iterator), 3):

@@ -325,6 +325,14 @@ def _build_compiled_graph(runtime: GraphRuntime, *, enable_token_streaming: bool
         if enable_token_streaming:
             try:
                 writer = get_stream_writer()
+                if state.generation_attempts > 0:
+                    writer(
+                        {
+                            "type": "draft_reset",
+                            "attempt": state.generation_attempts + 1,
+                            "reason": "hallucination_retry",
+                        }
+                    )
                 on_token = lambda delta: writer({"type": "token", "text": delta})
             except Exception:
                 on_token = None

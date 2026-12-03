@@ -237,7 +237,6 @@ async def test_stream_endpoint_emits_token_citations_done(monkeypatch) -> None:
     response = await chat_routes.create_chat_turn(
         session_id=chat_session_record.id,
         payload=payload,
-        session=cast(Any, fake_session),
         current_user=user,
         last_event_id=None,
     )
@@ -364,7 +363,6 @@ async def test_stream_emits_heartbeat_on_long_responses(monkeypatch) -> None:
     response = await chat_routes.create_chat_turn(
         session_id=chat_session_record.id,
         payload=payload,
-        session=cast(Any, fake_session),
         current_user=user,
         last_event_id=None,
     )
@@ -436,7 +434,6 @@ async def test_stream_resume_replays_from_cursor(monkeypatch) -> None:
     response = await chat_routes.create_chat_turn(
         session_id=session_id,
         payload=payload,
-        session=cast(Any, fake_session),
         current_user=user,
         last_event_id=None,
     )
@@ -472,7 +469,6 @@ async def test_stream_invalid_cursor_emits_error_event(monkeypatch) -> None:
     response = await chat_routes.create_chat_turn(
         session_id=chat_session_record.id,
         payload=payload,
-        session=cast(Any, fake_session),
         current_user=user,
         last_event_id=None,
     )

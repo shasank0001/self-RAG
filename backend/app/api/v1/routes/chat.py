@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
@@ -32,6 +33,7 @@ from app.services.retrieval.filters import RetrievalFilters
 router = APIRouter(prefix="/chat", tags=["chat"])
 logger = logging.getLogger(__name__)
 _background_stream_tasks: set[asyncio.Task[None]] = set()
+_ACCESS_CHECK_INTERVAL_SECONDS = 1.0
 
 
 async def shutdown_chat_streams() -> None:
@@ -478,12 +480,11 @@ async def _persist_stream_error(message_id: UUID, event: StreamEvent) -> StreamE
     "/sessions/{session_id}/message",
     status_code=status.HTTP_200_OK,
     summary="Run and stream a chat turn",
-    description="Runs Self-RAG graph for a user message and streams SSE events (`thinking`, `token`, `citations`, `done`, `heartbeat`, `error`).",
+    description="Runs Self-RAG graph for a user message and streams SSE events (`thinking`, `token`, `draft_reset`, `citations`, `done`, `heartbeat`, `error`).",
 )
 async def create_chat_turn(
     session_id: UUID,
     payload: ChatTurnRequest,
-    session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
 ):
@@ -493,6 +494,7 @@ async def create_chat_turn(
 
     assistant_message_id = uuid4()
     company_stream = False
+    last_access_check_at = 0.0
 
     async def produce() -> AsyncIterator[str]:
         nonlocal company_stream
@@ -573,13 +575,35 @@ async def create_chat_turn(
 
                     async for mode, data in stream_self_rag_graph(**stream_kwargs):
                         if getattr(prepared_turn.chat_session, "workspace_id", None) is not None:
-                            await check_delivery_access()
+                            await check_delivery_access(force=(mode in {"tasks", "values"}))
                         if mode == "values" and isinstance(data, dict):
                             last_graph_state_payload = data
                             continue
                         if mode == "custom" and isinstance(data, dict):
                             event_type = str(data.get("type") or "")
-                            if event_type == "token" and data.get("text"):
+                            if event_type == "draft_reset":
+                                streamed_events = [item for item in streamed_events if item.event != "token"]
+                                live_tokens_emitted = False
+                                reset_event = StreamEvent(
+                                    id=f"{assistant_message_id}:{next_sequence}",
+                                    event="draft_reset",
+                                    data={
+                                        "attempt": int(data.get("attempt") or 2),
+                                        "reason": str(data.get("reason") or "hallucination_retry"),
+                                    },
+                                    ts=_now_iso(),
+                                )
+                                next_sequence += 1
+                                streamed_events.append(reset_event)
+                                assistant_record.provider_metadata = {
+                                    "stream": {
+                                        "events": [item.model_dump(mode="json") for item in streamed_events],
+                                        "status": "running",
+                                    }
+                                }
+                                await stream_session.commit()
+                                yield _encode_sse(reset_event)
+                            elif event_type == "token" and data.get("text"):
                                 live_tokens_emitted = True
                                 token_event = StreamEvent(
                                     id=f"{assistant_message_id}:{next_sequence}",
@@ -687,8 +711,12 @@ async def create_chat_turn(
                 event = await _persist_stream_error(assistant_message_id, event)
             yield _encode_sse(event)
 
-    async def check_delivery_access() -> None:
+    async def check_delivery_access(*, force: bool = False) -> None:
+        nonlocal last_access_check_at
         if not company_stream:
+            return
+        now = time.monotonic()
+        if not force and last_access_check_at > 0.0 and (now - last_access_check_at) < _ACCESS_CHECK_INTERVAL_SECONDS:
             return
         async with SessionLocal() as access_session:
             chat_session = await require_session_owner(access_session, session_id=session_id, owner_user_id=current_user_id)
@@ -704,6 +732,7 @@ async def create_chat_turn(
                 if record is not None:
                     await validate_session_bins(access_session, user_id=current_user_id,
                         bin_ids=record.bin_ids_used, workspace_id=chat_session.workspace_id)
+        last_access_check_at = time.monotonic()
 
     async def generate() -> AsyncIterator[str]:
         queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -725,7 +754,7 @@ async def create_chat_turn(
                     frame = await asyncio.wait_for(queue.get(), heartbeat_interval_ms / 1000)
                 except asyncio.TimeoutError:
                     try:
-                        await check_delivery_access()
+                        await check_delivery_access(force=True)
                     except AppError:
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
@@ -738,8 +767,9 @@ async def create_chat_turn(
                     await task
                     return
                 cursor = frame.split("\nid: ", 1)[1].split("\n", 1)[0]
+                is_token_frame = frame.startswith("event: token\n")
                 try:
-                    await check_delivery_access()
+                    await check_delivery_access(force=not is_token_frame)
                 except AppError:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)

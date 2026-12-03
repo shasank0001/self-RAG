@@ -202,3 +202,89 @@ async def test_a2a_peer_url_swap_clears_stored_auth_header(
     assert peer.encrypted_auth_header is None
     assert peer.key_hint is None
 
+
+@pytest.mark.asyncio
+async def test_sse_draft_reset_prunes_stale_tokens_and_throttles_access_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+    from app.api.v1.routes import chat as chat_routes
+    from app.pipeline.state import GraphState
+
+    # Ensure create_chat_turn no longer holds an idle FastAPI DB session open.
+    sig = inspect.signature(chat_routes.create_chat_turn)
+    assert "session" not in sig.parameters
+
+    workspace_id = uuid4()
+    session_id = uuid4()
+    user_id = uuid4()
+    captured_events: list[dict] = []
+    access_check_count = 0
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def add(self, _obj):
+            return None
+
+        async def commit(self):
+            return None
+
+        async def get(self, _model, _pk):
+            return SimpleNamespace(bin_ids_used=[])
+
+    async def fake_require_owner(_session, *, session_id, owner_user_id):
+        nonlocal access_check_count
+        access_check_count += 1
+        return SimpleNamespace(id=session_id, workspace_id=workspace_id, last_active_bin_ids=[])
+
+    async def fake_validate_bins(_session, *, user_id, bin_ids, workspace_id):
+        return []
+
+    async def fake_prepare(_session, **_kwargs):
+        return SimpleNamespace(
+            chat_session=SimpleNamespace(id=session_id, workspace_id=workspace_id),
+            graph_runtime=SimpleNamespace(checkpointer=None),
+            selected_bin_ids=[],
+            selected_bins=[],
+            conversation_history=[],
+            memory_context=[],
+        )
+
+    async def fake_persist(_session, **kwargs):
+        captured_events.extend(kwargs["stream_events"])
+        return SimpleNamespace()
+
+    async def fake_graph(**_kwargs):
+        yield "custom", {"type": "token", "text": "HALLUCINATED DRAFT"}
+        yield "custom", {"type": "draft_reset", "attempt": 2, "reason": "hallucination_retry"}
+        for i in range(50):
+            yield "custom", {"type": "token", "text": f"t{i} "}
+        yield "values", GraphState(user_query="q", final_answer="clean final").model_dump(mode="json")
+
+    monkeypatch.setattr(chat_routes, "SessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(chat_routes, "require_session_owner", fake_require_owner)
+    monkeypatch.setattr(chat_routes, "validate_session_bins", fake_validate_bins)
+    monkeypatch.setattr(chat_routes, "prepare_chat_turn", fake_prepare)
+    monkeypatch.setattr(chat_routes, "persist_chat_turn_result", fake_persist)
+    monkeypatch.setattr(chat_routes, "stream_self_rag_graph", fake_graph)
+
+    response = await chat_routes.create_chat_turn(
+        session_id=session_id,
+        payload=chat_routes.ChatTurnRequest(message="q"),
+        current_user=SimpleNamespace(id=user_id, clerk_user_id="u1", email="u1@example.com"),  # type: ignore[arg-type]
+        last_event_id=None,
+    )
+    raw = "".join([part.decode() if isinstance(part, bytes) else part async for part in response.body_iterator])
+    assert "event: draft_reset" in raw
+    persisted_tokens = [e["data"]["text"] for e in captured_events if e["event"] == "token"]
+    assert "HALLUCINATED DRAFT" not in persisted_tokens
+    assert "t0 " in persisted_tokens
+    # 50 tokens + draft_reset + done must NOT trigger 100+ DB checks.
+    assert access_check_count < 15
+
+

@@ -200,7 +200,7 @@ async def test_live_stream_persists_before_exposing_cursor_and_survives_disconne
     monkeypatch.setattr(chat, "SessionLocal", factory)
     monkeypatch.setattr(chat, "stream_self_rag_graph", graph)
     monkeypatch.setattr(chat, "get_settings", lambda: SimpleNamespace(chat_stream_heartbeat_interval_ms=10))
-    response = await chat.create_chat_turn(thread.id, chat.ChatTurnRequest(message="hello"), current_user=user, session=None, last_event_id=None)
+    response = await chat.create_chat_turn(thread.id, chat.ChatTurnRequest(message="hello"), current_user=user, last_event_id=None)
     while True:
         first = await anext(response.body_iterator)
         if "event: thinking" in first:
@@ -210,7 +210,7 @@ async def test_live_stream_persists_before_exposing_cursor_and_survives_disconne
         stored = await session.get(ChatMessage, UUID(cursor.split(":")[0]))
         assert stored.provider_metadata["stream"]["events"][0]["id"] == cursor
     await response.body_iterator.aclose()
-    resumed = await chat.create_chat_turn(thread.id, chat.ChatTurnRequest(cursor=cursor), current_user=user, session=None, last_event_id=None)
+    resumed = await chat.create_chat_turn(thread.id, chat.ChatTurnRequest(cursor=cursor), current_user=user, last_event_id=None)
     assert "event: heartbeat" in await asyncio.wait_for(anext(resumed.body_iterator), 1)
     release.set()
     frames = "".join([part async for part in resumed.body_iterator])
