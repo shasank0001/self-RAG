@@ -28,6 +28,17 @@ export type DigestScheduleRecord = {
   created_at: string | null;
 };
 
+export type DigestCitation = {
+  index?: number;
+  item_id?: string | null;
+  bin_id?: string | null;
+  bin_title?: string | null;
+  item_name?: string | null;
+  version?: number | null;
+  source_type?: string | null;
+  updated_at?: string | null;
+};
+
 export type DigestRunRecord = {
   id: string;
   schedule_id: string;
@@ -38,7 +49,7 @@ export type DigestRunRecord = {
   window_end: string | null;
   items_covered: number;
   summary_markdown: string;
-  citations: Array<Record<string, unknown>>;
+  citations: DigestCitation[];
   error_message: string | null;
   started_at: string | null;
   completed_at: string | null;

@@ -1,14 +1,46 @@
+import { lazy, Suspense, type ReactNode } from "react";
 import { createBrowserRouter, Link, useRouteError } from "react-router-dom";
 
 import App from "./App";
 import { RequireAuth } from "./lib/auth/RequireAuth";
-import { BinListPage } from "./pages/BinListPage";
-import { ChatPage } from "./pages/ChatPage";
-import { HistoryPage } from "./pages/HistoryPage";
-import { InvitePage } from "./pages/InvitePage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { SignInPage } from "./pages/SignInPage";
-import { SignUpPage } from "./pages/SignUpPage";
+
+const BinListPage = lazy(() =>
+  import("./pages/BinListPage").then((m) => ({ default: m.BinListPage })),
+);
+const ChatPage = lazy(() =>
+  import("./pages/ChatPage").then((m) => ({ default: m.ChatPage })),
+);
+const HistoryPage = lazy(() =>
+  import("./pages/HistoryPage").then((m) => ({ default: m.HistoryPage })),
+);
+const InvitePage = lazy(() =>
+  import("./pages/InvitePage").then((m) => ({ default: m.InvitePage })),
+);
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+const SignInPage = lazy(() =>
+  import("./pages/SignInPage").then((m) => ({ default: m.SignInPage })),
+);
+const SignUpPage = lazy(() =>
+  import("./pages/SignUpPage").then((m) => ({ default: m.SignUpPage })),
+);
+
+function RouteSuspense({ children }: { children: ReactNode }) {
+  return (
+    <Suspense
+      fallback={
+        <section className="page-card route-loading-skeleton" aria-busy="true">
+          <div className="skeleton-bar skeleton-title" />
+          <div className="skeleton-bar skeleton-line" />
+          <div className="skeleton-bar skeleton-line short" />
+        </section>
+      }
+    >
+      {children}
+    </Suspense>
+  );
+}
 
 function NotFoundPage() {
   return (
@@ -48,12 +80,20 @@ function RouteErrorPage() {
 export const router = createBrowserRouter([
   {
     path: "/sign-in/*",
-    element: <SignInPage />,
+    element: (
+      <RouteSuspense>
+        <SignInPage />
+      </RouteSuspense>
+    ),
     errorElement: <RouteErrorPage />,
   },
   {
     path: "/sign-up/*",
-    element: <SignUpPage />,
+    element: (
+      <RouteSuspense>
+        <SignUpPage />
+      </RouteSuspense>
+    ),
     errorElement: <RouteErrorPage />,
   },
   {
@@ -65,13 +105,62 @@ export const router = createBrowserRouter([
     ),
     errorElement: <RouteErrorPage />,
     children: [
-      { index: true, element: <BinListPage /> },
-      { path: "chat", element: <ChatPage /> },
-      { path: "chat/:sessionId", element: <ChatPage /> },
-      { path: "history", element: <HistoryPage /> },
-      { path: "history/:sessionId", element: <HistoryPage /> },
-      { path: "settings", element: <SettingsPage /> },
-      { path: "invite", element: <InvitePage /> },
+      {
+        index: true,
+        element: (
+          <RouteSuspense>
+            <BinListPage />
+          </RouteSuspense>
+        ),
+      },
+      {
+        path: "chat",
+        element: (
+          <RouteSuspense>
+            <ChatPage />
+          </RouteSuspense>
+        ),
+      },
+      {
+        path: "chat/:sessionId",
+        element: (
+          <RouteSuspense>
+            <ChatPage />
+          </RouteSuspense>
+        ),
+      },
+      {
+        path: "history",
+        element: (
+          <RouteSuspense>
+            <HistoryPage />
+          </RouteSuspense>
+        ),
+      },
+      {
+        path: "history/:sessionId",
+        element: (
+          <RouteSuspense>
+            <HistoryPage />
+          </RouteSuspense>
+        ),
+      },
+      {
+        path: "settings",
+        element: (
+          <RouteSuspense>
+            <SettingsPage />
+          </RouteSuspense>
+        ),
+      },
+      {
+        path: "invite",
+        element: (
+          <RouteSuspense>
+            <InvitePage />
+          </RouteSuspense>
+        ),
+      },
       { path: "*", element: <NotFoundPage /> },
     ],
   },

@@ -1,14 +1,25 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
-import { A2APeersPanel } from "@/components/A2APeersPanel";
-import { ApiKeysMcpPanel } from "@/components/ApiKeysMcpPanel";
+import { lazy, Suspense, useState, type FormEvent } from "react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { ConnectorSourcesPanel } from "@/components/ConnectorSourcesPanel";
-import { DigestsPanel } from "@/components/DigestsPanel";
-import { MemoriesPanel } from "@/components/MemoriesPanel";
 import { apiFetch } from "@/lib/api/client";
 import { useWorkspace, type Workspace } from "@/lib/workspace/context";
 import type { Activity, Group, Invitation, Member } from "@/types/workspace";
+
+const A2APeersPanel = lazy(() =>
+  import("@/components/A2APeersPanel").then((m) => ({ default: m.A2APeersPanel })),
+);
+const ApiKeysMcpPanel = lazy(() =>
+  import("@/components/ApiKeysMcpPanel").then((m) => ({ default: m.ApiKeysMcpPanel })),
+);
+const ConnectorSourcesPanel = lazy(() =>
+  import("@/components/ConnectorSourcesPanel").then((m) => ({ default: m.ConnectorSourcesPanel })),
+);
+const DigestsPanel = lazy(() =>
+  import("@/components/DigestsPanel").then((m) => ({ default: m.DigestsPanel })),
+);
+const MemoriesPanel = lazy(() =>
+  import("@/components/MemoriesPanel").then((m) => ({ default: m.MemoriesPanel })),
+);
 
 export type { Group, Member };
 
@@ -145,52 +156,79 @@ export function SettingsPage() {
           </p>
         </div>
       </header>
-      <div className="company-tabs" aria-label="Settings sections">
-        {(workspace
-          ? [
-              "Workspace",
-              "Sources",
-              "API & MCP",
-              "Agents (A2A)",
-              "Memories",
-              "Digests",
-              "People",
-              "Departments & projects",
-              ...(admin ? ["Activity"] : []),
-            ]
-          : ["Workspace", "Sources", "API & MCP", "Agents (A2A)", "Memories", "Digests"]
-        ).map((label) => (
-          <button
-            key={label}
-            type="button"
-            className={tab === label ? "active" : ""}
-            aria-pressed={tab === label}
-            onClick={() => {
-              setTab(label);
-              syncSettingsTabUrl(label);
-              mutation.reset();
-              setNotice("");
-            }}
+      <div className="settings-shell">
+        <aside className="settings-rail" aria-label="Settings sections">
+          {(
+            [
+              {
+                heading: "Workspace",
+                items: workspace
+                  ? [
+                      "Workspace",
+                      "People",
+                      "Departments & projects",
+                      ...(admin ? ["Activity"] : []),
+                    ]
+                  : ["Workspace"],
+              },
+              {
+                heading: "Knowledge & AI",
+                items: ["Sources", "Memories", "Digests"],
+              },
+              {
+                heading: "Developer & Integrations",
+                items: ["API & MCP", "Agents (A2A)"],
+              },
+            ] as const
+          ).map((group) => (
+            <div key={group.heading} className="settings-rail-group">
+              <p className="settings-rail-heading">{group.heading}</p>
+              <div className="company-tabs settings-rail-items">
+                {group.items.map((label) => (
+                  <button
+                    key={label}
+                    type="button"
+                    className={tab === label ? "active" : ""}
+                    aria-pressed={tab === label}
+                    onClick={() => {
+                      setTab(label);
+                      syncSettingsTabUrl(label);
+                      mutation.reset();
+                      setNotice("");
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+        </aside>
+        <div className="settings-main">
+          {mutation.error ? (
+            <p className="bins-inline-error" role="alert">
+              {mutation.error.message}
+            </p>
+          ) : null}
+          {notice ? (
+            <p role="status" className="company-notice">
+              {notice}
+            </p>
+          ) : null}
+          <Suspense
+            fallback={
+              <div className="route-loading-skeleton" aria-busy="true">
+                <div className="skeleton-bar skeleton-title" />
+                <div className="skeleton-bar skeleton-line" />
+              </div>
+            }
           >
-            {label}
-          </button>
-        ))}
-      </div>
-      {mutation.error ? (
-        <p className="bins-inline-error" role="alert">
-          {mutation.error.message}
-        </p>
-      ) : null}
-      {notice ? (
-        <p role="status" className="company-notice">
-          {notice}
-        </p>
-      ) : null}
-      {tab === "Sources" ? <ConnectorSourcesPanel /> : null}
-      {tab === "API & MCP" ? <ApiKeysMcpPanel /> : null}
-      {tab === "Agents (A2A)" ? <A2APeersPanel /> : null}
-      {tab === "Memories" ? <MemoriesPanel /> : null}
-      {tab === "Digests" ? <DigestsPanel /> : null}
+            {tab === "Sources" ? <ConnectorSourcesPanel /> : null}
+            {tab === "API & MCP" ? <ApiKeysMcpPanel /> : null}
+            {tab === "Agents (A2A)" ? <A2APeersPanel /> : null}
+            {tab === "Memories" ? <MemoriesPanel /> : null}
+            {tab === "Digests" ? <DigestsPanel /> : null}
+          </Suspense>
       {tab === "Workspace" ? (
         <div className="company-two-column">
           <article className="bin-workbench-card">
@@ -663,6 +701,8 @@ export function SettingsPage() {
           </div>
         </>
       ) : null}
+        </div>
+      </div>
       <ConfirmDialog
         open={confirmAction !== null}
         title={confirmAction?.title ?? ""}

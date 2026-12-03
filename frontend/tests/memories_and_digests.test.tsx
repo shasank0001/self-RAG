@@ -102,7 +102,7 @@ test("Settings Memories and Digests tabs create, toggle, run, read, and delete",
   // Memories tab
   fireEvent.click(screen.getByRole("button", { name: "Memories" }));
   fireEvent.change(
-    screen.getByPlaceholderText(
+    await screen.findByPlaceholderText(
       "Example: Always include Postgres SQL examples when explaining schema changes.",
     ),
     { target: { value: "Always include SQL examples." } },
@@ -115,7 +115,7 @@ test("Settings Memories and Digests tabs create, toggle, run, read, and delete",
 
   // Digests tab
   fireEvent.click(screen.getByRole("button", { name: "Digests" }));
-  fireEvent.change(screen.getByPlaceholderText("Example: Daily Engineering Updates"), {
+  fireEvent.change(await screen.findByPlaceholderText("Example: Daily Engineering Updates"), {
     target: { value: "Daily Engineering Updates" },
   });
   fireEvent.click(screen.getByRole("button", { name: "Create schedule" }));
