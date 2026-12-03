@@ -15,7 +15,7 @@ from app.db.session import get_db_session
 from app.models.memory_and_digest import MemoryKind, UserMemory
 from app.models.user import User
 from app.services.authorization import require_workspace_member
-from app.services.memory_service import contains_secret_like_content
+from app.services.memory_service import compute_memory_embedding, contains_secret_like_content
 
 router = APIRouter(prefix="/memories", tags=["memories"])
 
@@ -82,12 +82,14 @@ async def create_memory(
             message="Memories cannot store API keys, tokens, or passwords.",
         )
 
+    vector = await compute_memory_embedding(payload.content)
     record = UserMemory(
         user_id=current_user.id,
         workspace_id=workspace_id,
         kind=payload.kind,
         content=payload.content,
         enabled=payload.enabled,
+        embedding=vector,
     )
     session.add(record)
     await session.commit()
@@ -116,6 +118,7 @@ async def update_memory(
                 message="Memories cannot store API keys, tokens, or passwords.",
             )
         record.content = payload.content
+        record.embedding = await compute_memory_embedding(payload.content)
     if payload.enabled is not None:
         record.enabled = payload.enabled
 

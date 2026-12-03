@@ -314,6 +314,51 @@ async def test_run_digest_uses_document_chunks_and_llm_synthesis() -> None:
     assert "q4_architecture.pdf" in run.summary_markdown
 
 
+@pytest.mark.asyncio
+async def test_memory_semantic_embedding_recall_ranks_by_cosine_similarity() -> None:
+    from app.services.memory_service import recall_relevant_memories
+
+    user_id = uuid4()
+    # Two memories with zero lexical overlap with query "container orchestration":
+    # mem_k8s has embedding aligned with query; mem_cooking is orthogonal.
+    mem_cooking = UserMemory(
+        id=uuid4(),
+        user_id=user_id,
+        workspace_id=None,
+        kind=MemoryKind.EPISODIC,
+        content="Prefer dark roast espresso in the morning",
+        enabled=True,
+        embedding=[0.0, 1.0, 0.0],
+    )
+    mem_k8s = UserMemory(
+        id=uuid4(),
+        user_id=user_id,
+        workspace_id=None,
+        kind=MemoryKind.EPISODIC,
+        content="We run production workloads on EKS clusters",
+        enabled=True,
+        embedding=[1.0, 0.0, 0.0],
+    )
+
+    class _FakeMemSession:
+        async def scalars(self, _stmt):
+            return [mem_cooking, mem_k8s]
+
+    class _FakeEmbedder:
+        async def embed(self, _texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0, 0.0]]
+
+    recalled = await recall_relevant_memories(
+        _FakeMemSession(),  # type: ignore[arg-type]
+        user_id=user_id,
+        workspace_id=None,
+        query="container orchestration",
+        top_k=1,
+        embedding_provider=_FakeEmbedder(),
+    )
+    assert recalled == ["[Session Note] We run production workloads on EKS clusters"]
+
+
 def test_digests_api_trigger_conflict_and_markdown_export(monkeypatch) -> None:
     user = User(id=uuid4(), clerk_user_id="usr_digest_api", email="digest@example.com")
     sched_id = uuid4()

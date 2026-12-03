@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 
@@ -7,7 +8,9 @@ import { MessageContent } from "@/components/MessageContent";
 import { RetrievalModeBadge } from "@/components/RetrievalModeBadge";
 import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
 import { ThinkingPanel } from "@/components/ThinkingPanel";
+import { apiFetch } from "@/lib/api/client";
 import type { Citation, RetrievalFilters, RetrievalSourceType } from "@/types/chat";
+import type { MemoryRecord } from "@/types/memoriesAndDigests";
 import {
   toStreamError,
   useBins,
@@ -38,6 +41,18 @@ export function ChatPage() {
   const shouldStickToBottomRef = useRef(true);
 
   const binsQuery = useBins();
+  const memoriesQuery = useQuery({
+    queryKey: ["memories-summary"],
+    queryFn: () => apiFetch<MemoryRecord[]>("/api/v1/memories"),
+    retry: false,
+  });
+  const activeMemoryCount = useMemo(
+    () =>
+      Array.isArray(memoriesQuery.data)
+        ? memoriesQuery.data.filter((item) => item?.enabled).length
+        : 0,
+    [memoriesQuery.data],
+  );
   const sessionQuery = useSession(sessionId);
   const messagesQuery = useSessionMessages(sessionId);
   const createSession = useCreateSession();
@@ -235,6 +250,12 @@ export function ChatPage() {
         <section className="chat-sidebar-section">
           <p className="chat-sidebar-label">Session status</p>
           <p className="connection-banner" aria-live="polite">{connectionLabel}</p>
+          <div className="chat-memory-pill">
+            <span>
+              Memory: {activeMemoryCount} active
+            </span>
+            <Link to="/settings?tab=memories">Manage</Link>
+          </div>
         </section>
         {lastError ? (
           <div className="stream-error" role="alert">

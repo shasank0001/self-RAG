@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from math import sqrt
 import re
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import cast as sa_cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -35,6 +38,56 @@ _PREFERENCE_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 def contains_secret_like_content(text: str) -> bool:
     return bool(_SECRET_PATTERNS.search(text or ""))
+
+
+def _cosine_similarity(left: list[float], right: list[float]) -> float:
+    if not left or not right or len(left) != len(right):
+        return 0.0
+    numerator = sum(a * b for a, b in zip(left, right))
+    left_norm = sqrt(sum(a * a for a in left))
+    right_norm = sqrt(sum(b * b for b in right))
+    if left_norm == 0.0 or right_norm == 0.0:
+        return 0.0
+    return max(0.0, numerator / (left_norm * right_norm))
+
+
+async def compute_memory_embedding(
+    text: str,
+    *,
+    settings: Settings | None = None,
+    embedding_provider: Any | None = None,
+) -> list[float] | None:
+    """Compute a pgvector embedding for a memory string, returning None cleanly when offline."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    try:
+        provider = embedding_provider
+        if provider is None:
+            resolved = settings or get_settings()
+            from app.core.pipeline_config import get_pipeline_config
+            from app.services.ingestion.embeddings import build_embedding_provider_from_values
+
+            emb_cfg = get_pipeline_config().embedding
+            provider_name = (emb_cfg.provider or "").lower()
+            if provider_name == "openai" and not resolved.openai_api_key:
+                return None
+            if provider_name == "openrouter" and not resolved.openrouter_api_key:
+                return None
+            if provider_name == "ollama":
+                return None
+            provider = build_embedding_provider_from_values(
+                provider_name=provider_name,
+                model_name=emb_cfg.model,
+                dimensions=emb_cfg.dimensions,
+                settings=resolved,
+            )
+        vectors = await provider.embed([cleaned])
+        if vectors and isinstance(vectors[0], list) and vectors[0]:
+            return [float(v) for v in vectors[0]]
+    except Exception:  # noqa: BLE001
+        logger.debug("Memory embedding unavailable; continuing without vector", exc_info=True)
+    return None
 
 
 def extract_candidate_memories(
@@ -80,6 +133,7 @@ async def store_extracted_memories(
     workspace_id: UUID | None,
     source_session_id: UUID | None,
     candidates: list[tuple[MemoryKind, str]],
+    embedding_provider: Any | None = None,
 ) -> list[UserMemory]:
     if not candidates:
         return []
@@ -114,6 +168,7 @@ async def store_extracted_memories(
     for kind, trimmed in cleaned_candidates:
         if trimmed.lower() in existing_lower:
             continue
+        vector = await compute_memory_embedding(trimmed, embedding_provider=embedding_provider)
         record = UserMemory(
             user_id=user_id,
             workspace_id=workspace_id,
@@ -121,6 +176,7 @@ async def store_extracted_memories(
             content=trimmed,
             source_session_id=source_session_id,
             enabled=True,
+            embedding=vector,
         )
         session.add(record)
         existing_lower.add(trimmed.lower())
@@ -138,13 +194,46 @@ async def recall_relevant_memories(
     workspace_id: UUID | None,
     query: str,
     top_k: int = 5,
+    embedding_provider: Any | None = None,
 ) -> list[str]:
     ws_clause = (
         UserMemory.workspace_id == workspace_id
         if workspace_id is not None
         else UserMemory.workspace_id.is_(None)
     )
-    memories = list(
+    query_vec = await compute_memory_embedding(query, embedding_provider=embedding_provider)
+    memories_by_id: dict[UUID, UserMemory] = {}
+    ordered_memories: list[UserMemory] = []
+
+    # Leverage pgvector cosine-distance ANN index when query embedding is available on a live AsyncSession.
+    if query_vec is not None and isinstance(session, AsyncSession):
+        try:
+            emb_expr = (
+                sa_cast(UserMemory.embedding, Vector(1536))
+                if len(query_vec) == 1536
+                else UserMemory.embedding
+            )
+            vec_rows = list(
+                await session.scalars(
+                    select(UserMemory)
+                    .where(
+                        UserMemory.user_id == user_id,
+                        ws_clause,
+                        UserMemory.enabled.is_(True),
+                        UserMemory.embedding.is_not(None),
+                        func.vector_dims(UserMemory.embedding) == len(query_vec),
+                    )
+                    .order_by(emb_expr.cosine_distance(query_vec).asc())
+                    .limit(25)
+                )
+            )
+            for mem in vec_rows:
+                memories_by_id[mem.id] = mem
+                ordered_memories.append(mem)
+        except Exception:  # noqa: BLE001
+            logger.debug("pgvector memory recall fallback to recency scan", exc_info=True)
+
+    recent_rows = list(
         await session.scalars(
             select(UserMemory)
             .where(
@@ -156,18 +245,26 @@ async def recall_relevant_memories(
             .limit(50)
         )
     )
-    if not memories:
+    for mem in recent_rows:
+        if mem.id not in memories_by_id:
+            memories_by_id[mem.id] = mem
+            ordered_memories.append(mem)
+
+    if not ordered_memories:
         return []
 
     query_tokens = set(_TOKEN_RE.findall((query or "").lower()))
     scored: list[tuple[float, int, UserMemory]] = []
-    for idx, mem in enumerate(memories):
+    for idx, mem in enumerate(ordered_memories):
         mem_tokens = set(_TOKEN_RE.findall(mem.content.lower()))
-        overlap = len(query_tokens.intersection(mem_tokens)) / max(len(query_tokens), 1) if query_tokens else 0.0
+        lexical = len(query_tokens.intersection(mem_tokens)) / max(len(query_tokens), 1) if query_tokens else 0.0
+        mem_vec = list(mem.embedding) if mem.embedding is not None else None
+        semantic_sim = _cosine_similarity(query_vec, mem_vec) if (query_vec and mem_vec) else 0.0
         # Semantic preferences always get a slight base relevance so formatting/stack preferences apply reliably.
         base = 0.25 if mem.kind == MemoryKind.SEMANTIC else 0.0
         recency_bonus = max(0.0, 0.1 - idx * 0.005)
-        score = base + overlap + recency_bonus
+        relevance = (0.65 * semantic_sim + 0.35 * lexical) if (query_vec and mem_vec) else lexical
+        score = base + relevance + recency_bonus
         scored.append((score, -idx, mem))
 
     scored.sort(key=lambda entry: (-entry[0], -entry[1]))

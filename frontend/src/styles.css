@@ -1899,3 +1899,27 @@ button.bin-card:hover {
   border: 1px solid var(--border);
   color: var(--accent);
 }
+
+.chat-memory-pill {
+  margin-top: 0.55rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+  padding: 0.4rem 0.6rem;
+  border-radius: 10px;
+  background: var(--surface-strong);
+  border: 1px solid var(--border);
+}
+
+.chat-memory-pill a {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.chat-memory-pill a:hover {
+  text-decoration: underline;
+}
