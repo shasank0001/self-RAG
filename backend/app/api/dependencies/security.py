@@ -54,7 +54,11 @@ def guard_text_payload(*, text: str, field_name: str, max_chars: int = 12000) ->
 
 
 def _body_limit(scope: Scope, settings: Settings) -> int:
-    if scope.get("method") == "POST" and re.fullmatch(r"/api/v1/bins/[^/]+/items/upload", scope.get("path", "")):
+    path = scope.get("path", "")
+    if scope.get("method") == "POST" and (
+        re.fullmatch(r"/api/v1/bins/[^/]+/items/upload", path)
+        or re.fullmatch(r"/api/v1/bins/[^/]+/documents/[^/]+/replace", path)
+    ):
         return max(settings.upload_max_mb, 1) * 1024 * 1024 + 64 * 1024
     return max(settings.request_body_limit_bytes, 1)
 

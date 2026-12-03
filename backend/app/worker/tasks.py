@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
+from app.core.http_client import close_http_client
 from app.models.connector import Connector, SyncRun, SyncRunStatus, SyncTrigger
 from app.models.ingestion_job import IngestionJob, IngestionStatus
 from app.services.connectors.base import ConnectorError
@@ -78,6 +79,7 @@ async def _run_job_async(job_id: UUID) -> dict[str, object]:
                 return {"job_id": str(job_id), "status": "requeued", "retry_delay_seconds": action.retry_delay_seconds}
             return {"job_id": str(job_id), "status": "failed"}
     finally:
+        await close_http_client()
         await engine.dispose()
 
 
@@ -103,6 +105,7 @@ async def _recover_abandoned_async() -> dict[str, int]:
             process_ingestion_job.delay(str(job_id))
         return {"recovered": recovered, "dispatched": len(queued_ids)}
     finally:
+        await close_http_client()
         await engine.dispose()
 
 
@@ -149,6 +152,7 @@ async def _run_connector_sync_async(
                 "items_skipped": run.items_skipped,
             }
     finally:
+        await close_http_client()
         await engine.dispose()
 
 
@@ -183,6 +187,7 @@ async def _schedule_due_connectors_async() -> dict[str, int]:
             sync_connector_task.delay(str(connector_id), SyncTrigger.SCHEDULED.value, str(run_id))
         return {"dispatched": len(dispatched_runs)}
     finally:
+        await close_http_client()
         await engine.dispose()
 
 
@@ -241,6 +246,7 @@ async def _extract_turn_memories_async(
             )
             return {"stored": len(created)}
     finally:
+        await close_http_client()
         await engine.dispose()
 
 
@@ -260,6 +266,7 @@ async def _run_digest_async(schedule_id: UUID, trigger: str, run_id: UUID | None
                 "items_covered": run.items_covered,
             }
     finally:
+        await close_http_client()
         await engine.dispose()
 
 
@@ -298,6 +305,7 @@ async def _schedule_due_digests_async() -> dict[str, int]:
             run_digest_task.delay(str(sched_id), "scheduled", str(run_id))
         return {"dispatched": len(dispatched)}
     finally:
+        await close_http_client()
         await engine.dispose()
 
 

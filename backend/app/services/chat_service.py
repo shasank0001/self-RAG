@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.middleware.request_context import bind_request_context
-from app.core.errors import BadRequestError, NotFoundError, UpstreamError
+from app.core.errors import AppError, BadRequestError, NotFoundError, UpstreamError
 from app.core.tracing import start_span
 from app.models.chat_message import ChatMessage, MessageRole
 from app.models.chat_session import ChatSession
@@ -189,6 +189,7 @@ async def prepare_chat_turn(
     if isinstance(session, AsyncSession):
         from app.services.memory_service import recall_relevant_memories
 
+        chat_workspace_id = getattr(chat_session, "workspace_id", None)
         prior_rows = list(
             await session.scalars(
                 select(ChatMessage)
@@ -198,10 +199,21 @@ async def prepare_chat_turn(
             )
         )
         for row in reversed(prior_rows):
-            if row.content and row.content.strip() and row.role in {MessageRole.USER, MessageRole.ASSISTANT}:
-                conversation_history.append(
-                    ProviderMessage(role=row.role.value, content=row.content.strip())
-                )
+            if not (row.content and row.content.strip() and row.role in {MessageRole.USER, MessageRole.ASSISTANT}):
+                continue
+            if chat_workspace_id is not None and row.role == MessageRole.ASSISTANT:
+                try:
+                    await validate_session_bins(
+                        session,
+                        user_id=current_user.id,
+                        bin_ids=row.bin_ids_used,
+                        workspace_id=chat_workspace_id,
+                    )
+                except AppError:
+                    continue
+            conversation_history.append(
+                ProviderMessage(role=row.role.value, content=row.content.strip())
+            )
         try:
             async with session.begin_nested():
                 memory_context = await recall_relevant_memories(

@@ -261,11 +261,14 @@ async def update_a2a_peer(
         new_url = await validate_a2a_url(payload.agent_card_url, settings=settings, resolve_dns=False)
         if new_url != peer.agent_card_url:
             peer.agent_card_url = new_url
-            # Clear cached endpoint/card metadata so credentials are never sent to a stale endpoint.
+            # Clear cached endpoint/card metadata and prior credentials so secrets are never sent to a swapped URL.
             peer.endpoint_url = None
             peer.capabilities_json = {}
             peer.skills_json = []
             peer.last_discovered_at = None
+            if payload.auth_header is None:
+                peer.encrypted_auth_header = None
+                peer.key_hint = None
     if payload.enabled is not None:
         peer.enabled = payload.enabled
     if payload.require_approval is not None:

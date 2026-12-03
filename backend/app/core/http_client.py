@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -8,6 +9,7 @@ import httpx
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 _shared_client: httpx.AsyncClient | None = None
+_shared_client_loop: asyncio.AbstractEventLoop | None = None
 
 
 class _TimeoutBoundClient:
@@ -34,21 +36,41 @@ class _TimeoutBoundClient:
         return self._client.stream(method, url, **kwargs)
 
 
+def _current_running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
 def get_http_client() -> httpx.AsyncClient:
-    global _shared_client
-    if _shared_client is None or _shared_client.is_closed:
+    global _shared_client, _shared_client_loop
+    current_loop = _current_running_loop()
+    loop_mismatch = (
+        _shared_client_loop is not None
+        and (_shared_client_loop.is_closed() or (current_loop is not None and _shared_client_loop is not current_loop))
+    )
+    if _shared_client is None or _shared_client.is_closed or loop_mismatch:
         _shared_client = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
             timeout=httpx.Timeout(30.0),
         )
+        _shared_client_loop = current_loop
     return _shared_client
 
 
 async def close_http_client() -> None:
-    global _shared_client
-    if _shared_client is not None and not _shared_client.is_closed:
-        await _shared_client.aclose()
+    global _shared_client, _shared_client_loop
+    client = _shared_client
+    client_loop = _shared_client_loop
     _shared_client = None
+    _shared_client_loop = None
+    if client is None or client.is_closed:
+        return
+    current_loop = _current_running_loop()
+    if client_loop is not None and (client_loop.is_closed() or (current_loop is not None and client_loop is not current_loop)):
+        return
+    await client.aclose()
 
 
 @asynccontextmanager
