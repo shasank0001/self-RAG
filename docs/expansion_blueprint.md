@@ -130,11 +130,11 @@ We are evolving `self-RAG` from a workspace RAG chat app into an **Agent Knowled
 
 ---
 
-### Phase 6 — Long-Term Memory Layer & Scheduled Digests ⏳ PLANNED
-- **Long-Term Memory (LangGraph `AsyncPostgresStore` + Celery):**
-  - Post-turn Celery task extracts semantic facts/preferences and episodic session summaries into `(workspace_id, user_id, kind)` namespaces with `pgvector` embeddings.
-  - `recall_memory` node injects top relevant memories into chat prompts (respecting workspace isolation).
-  - User-facing **Memories** UI to inspect, filter, toggle, and delete stored memories.
-- **Scheduled Digests (`digest_schedules`, `digest_runs`):**
-  - Celery Beat runs daily/weekly digests per Bin/Workspace summarizing newly added/updated documents since the last run, with citations to each changed doc.
-  - In-app **Digests** inbox view + Markdown export.
+### Phase 6 — Long-Term Memory Layer & Scheduled Digests ✅ COMPLETED
+- [x] **Long-Term Memory (`user_memories` + Chat Recall + Celery Extraction):**
+  - Added `UserMemory` model ([memory_and_digest.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/models/memory_and_digest.py)) + reversible migration [20261201_0012_memories_and_digests.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/alembic/versions/20261201_0012_memories_and_digests.py).
+  - Implemented workspace-isolated memory recall (`recall_relevant_memories`) wired into chat turns, secret-safe post-turn extraction (`extract_candidate_memories` + `extract_turn_memories_task`), and CRUD API in [memory_service.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/memory_service.py), [memories.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/api/v1/routes/memories.py), and [chat_service.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/chat_service.py).
+  - Added **Memories** UI panel ([MemoriesPanel.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/components/MemoriesPanel.tsx)) to inspect, filter, add, toggle, and delete memories.
+- [x] **Scheduled Digests (`digest_schedules`, `digest_runs` + Celery Beat):**
+  - Implemented daily/weekly digest generation with per-document version citations, Celery Beat `schedule_due_digests` + `run_digest_task` on the `digests` queue, and REST API + Markdown export endpoint in [digests.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/services/digests.py), [routes/digests.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/api/v1/routes/digests.py), and [tasks.py](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/backend/app/worker/tasks.py).
+  - Added **Digests** schedule manager, in-app inbox, Markdown renderer, and export in [DigestsPanel.tsx](file:///home/shasank/shasank/Deep_learing/projects/self-RAG/frontend/src/components/DigestsPanel.tsx).
