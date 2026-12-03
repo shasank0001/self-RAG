@@ -14,7 +14,11 @@ from app.core.http_client import close_http_client
 from app.models.connector import Connector, SyncRun, SyncRunStatus, SyncTrigger
 from app.models.ingestion_job import IngestionJob, IngestionStatus
 from app.services.connectors.base import ConnectorError
-from app.services.connectors.sync_engine import find_due_connector_ids, run_connector_sync
+from app.services.connectors.sync_engine import (
+    find_due_connector_ids,
+    is_connector_sync_in_flight,
+    run_connector_sync,
+)
 from app.services.ingestion.service import (
     _apply_transition,
     handle_job_failure,
@@ -168,10 +172,7 @@ async def _schedule_due_connectors_async() -> dict[str, int]:
                 connector = await session.scalar(
                     select(Connector).where(Connector.id == connector_id).with_for_update(skip_locked=True)
                 )
-                if connector is None or connector.last_sync_status in {
-                    SyncRunStatus.QUEUED.value,
-                    SyncRunStatus.RUNNING.value,
-                }:
+                if connector is None or is_connector_sync_in_flight(connector):
                     continue
                 sync_run = SyncRun(
                     connector_id=connector.id,

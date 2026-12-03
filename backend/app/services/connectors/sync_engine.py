@@ -31,6 +31,27 @@ from app.services.storage import ObjectStore, build_object_store
 
 logger = logging.getLogger(__name__)
 _BACKGROUND_SYNC_TASKS: set[asyncio.Task[object]] = set()
+STALE_SYNC_TIMEOUT = timedelta(minutes=30)
+
+
+def is_connector_sync_in_flight(connector: Connector, *, now: datetime | None = None) -> bool:
+    if connector.last_sync_status not in {SyncRunStatus.QUEUED.value, SyncRunStatus.RUNNING.value}:
+        return False
+    reference = now or datetime.now(UTC)
+    updated_at = getattr(connector, "updated_at", None)
+    if updated_at is None:
+        return True
+    if updated_at.tzinfo is None:
+        updated_at = updated_at.replace(tzinfo=UTC)
+    return (reference - updated_at) < STALE_SYNC_TIMEOUT
+
+
+async def shutdown_connector_syncs() -> None:
+    tasks = list(_BACKGROUND_SYNC_TASKS)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _store_binary_doc(
@@ -70,8 +91,8 @@ async def find_due_connector_ids(
         interval = _schedule_interval(connector.sync_schedule)
         if interval is None:
             continue
-        if connector.last_sync_status in {SyncRunStatus.QUEUED.value, SyncRunStatus.RUNNING.value}:
-            # Skip connectors that already have an active sync in flight.
+        if is_connector_sync_in_flight(connector, now=reference):
+            # Skip connectors that already have a non-stale active sync in flight.
             continue
         if connector.last_synced_at is None or connector.last_synced_at <= (reference - interval):
             due_ids.append(connector.id)
@@ -130,9 +151,12 @@ async def run_connector_sync(
 
     connector.last_sync_status = SyncRunStatus.RUNNING.value
     connector.last_error = None
-    await session.flush()
+    # Commit RUNNING state before external network I/O so row locks aren't held across crawls
+    # and the SyncRun audit row survives rollback on scheduled failure.
+    await session.commit()
 
     queued_job_ids: list[UUID] = []
+    pending_deletions: list[tuple[UUID, set[str]]] = []
     try:
         if connector_override is not None:
             client = connector_override
@@ -299,10 +323,6 @@ async def run_connector_sync(
             target_item = by_external_id.get(deleted_ext_id)
             if target_item is None or target_item.deleted_at is not None:
                 continue
-            await resolved_index.delete_by_item_id(
-                namespace=target_bin.vector_namespace,
-                item_id=target_item.id,
-            )
             paths_to_delete: set[str] = set()
             if target_item.storage_path:
                 paths_to_delete.add(target_item.storage_path)
@@ -316,11 +336,7 @@ async def run_connector_sync(
                     )
                 )
                 paths_to_delete.update(path for path in version_paths if path)
-            for path in paths_to_delete:
-                try:
-                    resolved_store.delete(path)
-                except OSError:
-                    logger.warning("Failed deleting stored file for tombstoned item %s", target_item.id)
+            pending_deletions.append((target_item.id, paths_to_delete))
             target_item.deleted_at = now
             target_item.raw_text = None
             target_item.storage_path = None
@@ -342,6 +358,21 @@ async def run_connector_sync(
         sync_run.completed_at = completed_at
 
         await session.commit()
+
+        # Perform vector/storage deletions only after DB tombstones commit so rollbacks never orphan active rows.
+        for deleted_item_id, paths_to_delete in pending_deletions:
+            try:
+                await resolved_index.delete_by_item_id(
+                    namespace=target_bin.vector_namespace,
+                    item_id=deleted_item_id,
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed deleting vectors for tombstoned item %s", deleted_item_id, exc_info=True)
+            for path in paths_to_delete:
+                try:
+                    resolved_store.delete(path)
+                except OSError:
+                    logger.warning("Failed deleting stored file for tombstoned item %s", deleted_item_id)
     except Exception as exc:  # noqa: BLE001
         failed_at = datetime.now(UTC)
         is_domain_error = isinstance(exc, ConnectorError)
@@ -425,7 +456,8 @@ async def dispatch_connector_sync(
         try:
             from app.worker.tasks import sync_connector_task
 
-            sync_connector_task.delay(
+            await asyncio.to_thread(
+                sync_connector_task.delay,
                 str(connector_id),
                 trigger.value,
                 str(sync_run_id) if sync_run_id is not None else None,

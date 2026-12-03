@@ -73,6 +73,53 @@ async def close_http_client() -> None:
     await client.aclose()
 
 
+class ResponseSizeLimitExceeded(Exception):
+    """Raised when an outbound HTTP response exceeds the configured byte limit."""
+
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__(f"Response exceeded maximum allowed size ({max_bytes} bytes).")
+        self.max_bytes = max_bytes
+
+
+async def read_bounded_response(
+    client: Any,
+    method: str,
+    url: str,
+    *,
+    max_bytes: int,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Send an HTTP request and enforce a streaming byte cap before buffering the full body in RAM."""
+    stream_fn = getattr(client, "stream", None)
+    if callable(stream_fn):
+        async with stream_fn(method, url, **kwargs) as response:
+            content_length = response.headers.get("content-length")
+            if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                raise ResponseSizeLimitExceeded(max_bytes)
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in response.aiter_bytes():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ResponseSizeLimitExceeded(max_bytes)
+                chunks.append(chunk)
+            body = b"".join(chunks)
+            return httpx.Response(
+                status_code=response.status_code,
+                headers=response.headers,
+                content=body,
+                request=response.request,
+            )
+
+    if method.upper() == "GET" and callable(getattr(client, "get", None)):
+        response = await client.get(url, **kwargs)
+    else:
+        response = await client.request(method, url, **kwargs)
+    if len(response.content) > max_bytes:
+        raise ResponseSizeLimitExceeded(max_bytes)
+    return response
+
+
 @asynccontextmanager
 async def managed_http_client(
     client_cls: Any,

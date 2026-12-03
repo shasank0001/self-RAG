@@ -271,7 +271,12 @@ async def dispatch_digest_run(
         try:
             from app.worker.tasks import run_digest_task
 
-            run_digest_task.delay(str(schedule_id), trigger, str(run_id) if run_id is not None else None)
+            await asyncio.to_thread(
+                run_digest_task.delay,
+                str(schedule_id),
+                trigger,
+                str(run_id) if run_id is not None else None,
+            )
             return
         except Exception:  # noqa: BLE001
             logger.warning("Celery dispatch failed for digest %s; falling back to in-process", schedule_id, exc_info=True)
@@ -279,3 +284,11 @@ async def dispatch_digest_run(
     task = asyncio.create_task(_run_digest_in_process(schedule_id, trigger, run_id))
     _BACKGROUND_DIGEST_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_DIGEST_TASKS.discard)
+
+
+async def shutdown_digest_tasks() -> None:
+    tasks = list(_BACKGROUND_DIGEST_TASKS)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)

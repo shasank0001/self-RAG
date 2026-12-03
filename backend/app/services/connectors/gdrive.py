@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from app.core.config import get_settings
-from app.core.http_client import managed_http_client
+from app.core.http_client import ResponseSizeLimitExceeded, managed_http_client, read_bounded_response
 from app.models.item import ItemSourceType
 from app.services.connectors.base import ConnectorError, ExternalDocument, FetchResult
 
@@ -81,18 +81,29 @@ class GoogleDriveConnector:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        max_bytes: int | None = None,
     ) -> httpx.Response:
         if not self._access_token:
             await self._refresh_access_token(client)
         url = f"{GDRIVE_API_BASE}{path}"
         for attempt in range(2):
             try:
-                response = await client.request(
-                    method,
-                    url,
-                    headers={"Authorization": f"Bearer {self._access_token}"},
-                    params=params,
-                )
+                if max_bytes is not None:
+                    response = await read_bounded_response(
+                        client,
+                        method,
+                        url,
+                        max_bytes=max_bytes,
+                        headers={"Authorization": f"Bearer {self._access_token}"},
+                        params=params,
+                    )
+                else:
+                    response = await client.request(
+                        method,
+                        url,
+                        headers={"Authorization": f"Bearer {self._access_token}"},
+                        params=params,
+                    )
             except httpx.HTTPError as exc:
                 raise ConnectorError(f"Google Drive API network error: {exc}", retriable=True) from exc
 
@@ -167,7 +178,18 @@ class GoogleDriveConnector:
 
         if mime_type in _SUPPORTED_DOWNLOAD_MIMES:
             suffix = _SUPPORTED_DOWNLOAD_MIMES[mime_type]
-            response = await self._request(client, "GET", f"/files/{file_id}", params={"alt": "media"})
+            try:
+                response = await self._request(
+                    client,
+                    "GET",
+                    f"/files/{file_id}",
+                    params={"alt": "media"},
+                    max_bytes=_MAX_DOWNLOAD_BYTES,
+                )
+            except ResponseSizeLimitExceeded as exc:
+                raise ConnectorError(
+                    f"Google Drive file '{name}' exceeds maximum allowed size ({_MAX_DOWNLOAD_BYTES} bytes)."
+                ) from exc
             raw_bytes = response.content
             if not raw_bytes:
                 return None

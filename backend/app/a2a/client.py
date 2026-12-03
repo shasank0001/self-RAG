@@ -9,7 +9,7 @@ import httpx
 
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError, BadRequestError, UpstreamError
-from app.core.http_client import managed_http_client
+from app.core.http_client import ResponseSizeLimitExceeded, managed_http_client, read_bounded_response
 from app.services.connectors.base import ConnectorError
 from app.services.connectors.web_crawler import validate_public_http_url_async
 
@@ -91,13 +91,17 @@ async def _fetch_json_safe(
 
     for _ in range(_MAX_REDIRECTS + 1):
         try:
-            response = await client.request(
+            response = await read_bounded_response(
+                client,
                 method,
                 current,
+                max_bytes=_MAX_A2A_RESPONSE_BYTES,
                 headers=active_headers,
                 json=json_body,
                 follow_redirects=False,
             )
+        except ResponseSizeLimitExceeded as exc:
+            raise UpstreamError(message="A2A peer response exceeded size limit.") from exc
         except httpx.HTTPError as exc:
             raise UpstreamError(message=f"Failed contacting A2A peer at {current}: {exc}") from exc
 

@@ -211,6 +211,7 @@ async def _execute_a2a_message(
         workspace_id=principal.workspace_id,
         state="working",
         input_text=prompt,
+        result_json={"bin_ids_used": [str(b.id) for b in bins]},
     )
     session.add(task)
     await session.flush()
@@ -372,15 +373,27 @@ async def a2a_endpoint(
         if task is None:
             return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
 
-        # Ensure bin-restricted API keys cannot read or cancel tasks touching bins outside their scope.
-        if principal.allowed_bin_ids is not None:
-            bins_used = (task.result_json or {}).get("bin_ids_used") or []
-            for used_id in bins_used:
-                try:
-                    if UUID(str(used_id)) not in principal.allowed_bin_ids:
+        # Enforce both API-key bin scope and live workspace/bin ACLs (including in-flight tasks).
+        if principal.allowed_bin_ids is not None and task.result_json is None:
+            return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
+
+        raw_bins_used = (task.result_json or {}).get("bin_ids_used") or []
+        parsed_bin_ids: list[UUID] = []
+        for used_id in raw_bins_used:
+            try:
+                parsed_bin_ids.append(UUID(str(used_id)))
+            except ValueError:
+                return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
+
+        if parsed_bin_ids:
+            if principal.allowed_bin_ids is not None:
+                for bid in parsed_bin_ids:
+                    if bid not in principal.allowed_bin_ids:
                         return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
-                except ValueError:
-                    return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
+            try:
+                await resolve_principal_bins(session, principal, requested_bin_ids=parsed_bin_ids)
+            except AppError:
+                return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
 
         if method == "tasks/cancel" and task.state not in {"completed", "failed", "canceled"}:
             task.state = "canceled"

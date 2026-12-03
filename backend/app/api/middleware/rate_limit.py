@@ -13,6 +13,20 @@ from starlette.responses import JSONResponse, Response
 from app.core.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
+_ACTIVE_RATE_LIMITERS: set["RateLimitMiddleware"] = set()
+
+
+async def close_rate_limit_redis() -> None:
+    for middleware in list(_ACTIVE_RATE_LIMITERS):
+        client = middleware._redis_client
+        middleware._redis_client = None
+        middleware._redis_script = None
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                logger.debug("Ignoring Redis close error during shutdown", exc_info=True)
+    _ACTIVE_RATE_LIMITERS.clear()
 
 _REDIS_TOKEN_BUCKET_LUA = """
 local key = KEYS[1]
@@ -64,6 +78,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._redis_client = None
         self._redis_script = None
         self._redis_disabled_until = 0.0
+        _ACTIVE_RATE_LIMITERS.add(self)
 
     @staticmethod
     def _client_key(request: Request) -> str:

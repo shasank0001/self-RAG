@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.middleware.rate_limit import RateLimitMiddleware
+from app.api.middleware.rate_limit import RateLimitMiddleware, close_rate_limit_redis
 from app.api.middleware.request_context import RequestContextMiddleware
 from app.a2a.server import router as a2a_router
 from app.api.dependencies.security import BodySizeLimitMiddleware
@@ -28,9 +28,13 @@ from app.core.errors import register_error_handlers
 from app.core.http_client import close_http_client
 from app.core.logging import setup_logging
 from app.core.tracing import setup_tracing
+from app.db.session import engine
 from app.mcp.server import router as mcp_router
 from app.observability.metrics import get_metrics_router
+from app.services.connectors.sync_engine import shutdown_connector_syncs
+from app.services.digests import shutdown_digest_tasks
 from app.services.ingestion.worker import recover_ingestion_worker, schedule_ingestion_worker, shutdown_ingestion_worker
+from app.services.memory_service import shutdown_memory_tasks
 
 
 @asynccontextmanager
@@ -41,8 +45,13 @@ async def lifespan(_: FastAPI):
         yield
     finally:
         await shutdown_chat_streams()
+        await shutdown_connector_syncs()
+        await shutdown_digest_tasks()
+        await shutdown_memory_tasks()
         await shutdown_ingestion_worker()
+        await close_rate_limit_redis()
         await close_http_client()
+        await engine.dispose()
 
 
 def _resolve_cors_origins(settings: Settings) -> list[str]:

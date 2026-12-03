@@ -15,7 +15,7 @@ from urllib.parse import urldefrag, urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup, Tag
 
-from app.core.http_client import managed_http_client
+from app.core.http_client import ResponseSizeLimitExceeded, managed_http_client, read_bounded_response
 from app.models.item import ItemSourceType
 from app.services.connectors.base import ConnectorError, ExternalDocument, FetchResult
 
@@ -284,11 +284,18 @@ class WebCrawlerConnector:
 
         for _hop in range(_MAX_REDIRECTS + 1):
             try:
-                response = await client.get(
+                response = await read_bounded_response(
+                    client,
+                    "GET",
                     current,
+                    max_bytes=_MAX_RESPONSE_BYTES,
                     headers=headers,
                     follow_redirects=False,
                 )
+            except ResponseSizeLimitExceeded as exc:
+                raise ConnectorError(
+                    f"Page at {current} exceeded maximum allowed size ({_MAX_RESPONSE_BYTES} bytes)."
+                ) from exc
             except httpx.HTTPError as exc:
                 raise ConnectorError(f"Network error fetching {current}: {exc}", retriable=True) from exc
 

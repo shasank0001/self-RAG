@@ -226,7 +226,8 @@ async def dispatch_memory_extraction(
             from app.worker.tasks import extract_turn_memories_task
 
             serialized_candidates = [[kind.value, content] for kind, content in candidates]
-            extract_turn_memories_task.delay(
+            await asyncio.to_thread(
+                extract_turn_memories_task.delay,
                 str(user_id),
                 str(workspace_id) if workspace_id is not None else None,
                 str(session_id) if session_id is not None else None,
@@ -246,3 +247,11 @@ async def dispatch_memory_extraction(
     )
     _BACKGROUND_MEMORY_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_MEMORY_TASKS.discard)
+
+
+async def shutdown_memory_tasks() -> None:
+    tasks = list(_BACKGROUND_MEMORY_TASKS)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)

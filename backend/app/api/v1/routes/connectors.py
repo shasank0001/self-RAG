@@ -28,7 +28,7 @@ from app.models.connector import (
 from app.models.user import User
 from app.services.authorization import bin_access_clause, bin_capabilities, require_bin_access, require_workspace_member
 from app.services.connectors.base import ConnectorError
-from app.services.connectors.sync_engine import dispatch_connector_sync
+from app.services.connectors.sync_engine import dispatch_connector_sync, is_connector_sync_in_flight
 from app.services.connectors.web_crawler import validate_public_http_url
 from app.services.workspaces import audit
 
@@ -181,13 +181,17 @@ async def _load_connector_for_user(
     user_id: UUID,
     workspace_id: UUID | None,
     write: bool = False,
+    for_update: bool = False,
 ) -> tuple[Connector, Bin]:
-    connector = await session.scalar(
+    stmt = (
         select(Connector)
         .where(Connector.id == connector_id)
         .options(selectinload(Connector.credential), selectinload(Connector.bin))
     )
-    if connector is None:
+    if for_update and isinstance(session, AsyncSession):
+        stmt = stmt.with_for_update(of=Connector)
+    connector = await session.scalar(stmt)
+    if connector is None or connector.workspace_id != workspace_id:
         raise NotFoundError(message="Connector not found")
     target_bin = await require_bin_access(
         session,
@@ -413,8 +417,9 @@ async def trigger_connector_sync(
         user_id=current_user.id,
         workspace_id=workspace_id,
         write=True,
+        for_update=True,
     )
-    if connector.last_sync_status in {SyncRunStatus.QUEUED.value, SyncRunStatus.RUNNING.value}:
+    if is_connector_sync_in_flight(connector):
         raise AppError(
             status_code=409,
             code="sync_in_progress",

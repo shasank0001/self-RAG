@@ -288,3 +288,47 @@ async def test_sse_draft_reset_prunes_stale_tokens_and_throttles_access_checks(
     assert access_check_count < 15
 
 
+def test_connector_sync_stale_timeout_recovery() -> None:
+    from datetime import timedelta
+    from app.services.connectors.sync_engine import STALE_SYNC_TIMEOUT, is_connector_sync_in_flight
+
+    now = datetime.now(UTC)
+    fresh = SimpleNamespace(last_sync_status="running", updated_at=now - timedelta(minutes=5))
+    stale = SimpleNamespace(last_sync_status="running", updated_at=now - STALE_SYNC_TIMEOUT - timedelta(minutes=1))
+    idle = SimpleNamespace(last_sync_status="succeeded", updated_at=now)
+
+    assert is_connector_sync_in_flight(fresh, now=now) is True
+    assert is_connector_sync_in_flight(stale, now=now) is False
+    assert is_connector_sync_in_flight(idle, now=now) is False
+
+
+@pytest.mark.asyncio
+async def test_read_bounded_response_aborts_oversized_stream() -> None:
+    from contextlib import asynccontextmanager
+    from app.core.http_client import ResponseSizeLimitExceeded, read_bounded_response
+
+    chunks_yielded = 0
+
+    class _FakeStreamResponse:
+        status_code = 200
+        headers: dict[str, str] = {}
+        request = None
+
+        async def aiter_bytes(self):
+            nonlocal chunks_yielded
+            for _ in range(100):
+                chunks_yielded += 1
+                yield b"x" * 1024
+
+    class _FakeClient:
+        @asynccontextmanager
+        async def stream(self, _method, _url, **_kwargs):
+            yield _FakeStreamResponse()
+
+    with pytest.raises(ResponseSizeLimitExceeded):
+        await read_bounded_response(_FakeClient(), "GET", "https://example.com", max_bytes=2048)
+
+    assert chunks_yielded == 3
+
+
+

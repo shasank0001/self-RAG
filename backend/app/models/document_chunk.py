@@ -5,7 +5,7 @@ from typing import Any
 from uuid import UUID
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Computed, DateTime, Index, Integer, String, Text, func
+from sqlalchemy import Computed, DateTime, Index, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -25,10 +25,15 @@ class DocumentChunk(Base):
     namespace: Mapped[str] = mapped_column(String(128), nullable=False)
     bin_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
     item_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
-    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    chunk_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    chunk_text: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
     embedding: Mapped[list[float]] = mapped_column(Vector(), nullable=False)
-    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
     content_tsv: Mapped[Any] = mapped_column(
         TSVECTOR,
         Computed("to_tsvector('english', coalesce(chunk_text, ''))", persisted=True),
