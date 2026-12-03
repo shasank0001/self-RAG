@@ -33,7 +33,7 @@ export default function App() {
               {item.label}
             </NavLink>
           ))}
-          <NavLink to={chatPath} className={({ isActive }) => (isActive ? "active" : "")}>
+          <NavLink to={chatPath} className={({ isActive }) => (isActive || isChatRoute ? "active" : "")}>
             Chat
           </NavLink>
           {navItems.slice(1).map((item) => (
@@ -58,7 +58,7 @@ export default function App() {
         </div>
       </header>
       <main className={isChatRoute ? "content is-chat-route" : "content"}>
-        <ErrorBoundary>
+        <ErrorBoundary key={pathname}>
           <Outlet />
         </ErrorBoundary>
       </main>

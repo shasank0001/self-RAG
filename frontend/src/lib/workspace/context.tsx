@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useLayoutEffect,
+  useRef,
   useState,
   type PropsWithChildren,
   type Context,
@@ -86,13 +87,14 @@ function AccountScope({
   const [preferredWorkspaceId, setPreferredWorkspaceId] = useState<string | null>(() =>
     readPersistedWorkspaceId(userId),
   );
+  const activeScopeIdRef = useRef<string | null>(preferredWorkspaceId);
   const reset = () => {
     useChatStore.getState().resetStreamState();
     useChatStore.getState().setActiveSession(null);
   };
   useLayoutEffect(() => {
-    setApiWorkspace(null);
-    reset();
+    setApiWorkspace(preferredWorkspaceId);
+    activeScopeIdRef.current = preferredWorkspaceId;
     return () => {
       setApiWorkspace(null);
       reset();
@@ -100,11 +102,16 @@ function AccountScope({
   }, []);
   const selectWorkspace = useCallback(
     (value: Workspace | null) => {
-      setApiWorkspace(value?.id ?? null);
-      reset();
+      const nextId = value?.id ?? null;
+      const scopeChanged = activeScopeIdRef.current !== nextId;
+      if (scopeChanged) {
+        setApiWorkspace(nextId);
+        activeScopeIdRef.current = nextId;
+        reset();
+      }
       setWorkspace(value);
-      setPreferredWorkspaceId(value?.id ?? null);
-      writePersistedWorkspaceId(userId, value?.id ?? null);
+      setPreferredWorkspaceId(nextId);
+      writePersistedWorkspaceId(userId, nextId);
     },
     [userId],
   );
@@ -112,16 +119,29 @@ function AccountScope({
     <WorkspaceContext.Provider
       value={{ workspace, preferredWorkspaceId, selectWorkspace }}
     >
-      <QueryScope key={workspace?.id ?? "personal"}>{children}</QueryScope>
+      <QueryScope key={workspace?.id ?? preferredWorkspaceId ?? "personal"}>{children}</QueryScope>
     </WorkspaceContext.Provider>
   );
 }
 
-export function WorkspaceProvider({ children }: PropsWithChildren) {
+const bypassAuth = import.meta.env.VITE_BYPASS_AUTH === "true";
+
+function ClerkWorkspaceProvider({ children }: PropsWithChildren) {
   const { userId } = useAuth();
   return (
     <AccountScope key={userId ?? "signed-out"} userId={userId}>
       {children}
     </AccountScope>
   );
+}
+
+export function WorkspaceProvider({ children }: PropsWithChildren) {
+  if (bypassAuth) {
+    return (
+      <AccountScope key="bypass-auth" userId="bypass-auth">
+        {children}
+      </AccountScope>
+    );
+  }
+  return <ClerkWorkspaceProvider>{children}</ClerkWorkspaceProvider>;
 }

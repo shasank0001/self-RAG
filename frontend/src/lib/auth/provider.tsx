@@ -2,6 +2,8 @@ import { useAuth } from "@clerk/react";
 import { type PropsWithChildren, useLayoutEffect } from "react";
 import { setTokenGetter } from "@/lib/auth/token";
 
+const bypassAuth = import.meta.env.VITE_BYPASS_AUTH === "true";
+
 function ClerkTokenBridge() {
   const { getToken } = useAuth();
 
@@ -18,7 +20,7 @@ function ClerkTokenBridge() {
 export function AuthProvider({ children }: PropsWithChildren) {
   return (
     <>
-      <ClerkTokenBridge />
+      {bypassAuth ? null : <ClerkTokenBridge />}
       {children}
     </>
   );

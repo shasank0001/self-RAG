@@ -29,13 +29,12 @@ export function WorkspaceSwitcher() {
 
     if (!workspace) return;
     const current = query.data.find((item) => item.id === workspace.id);
-    if (
-      !current ||
-      current.role !== workspace.role ||
-      current.name !== workspace.name
-    ) {
+    if (!current || current.role !== workspace.role) {
       selectWorkspace(current ?? null);
       navigate("/");
+    } else if (current.name !== workspace.name) {
+      // Name-only updates refresh header metadata without kicking the user off their current page.
+      selectWorkspace(current);
     }
   }, [query.data, workspace, preferredWorkspaceId, selectWorkspace, navigate]);
 

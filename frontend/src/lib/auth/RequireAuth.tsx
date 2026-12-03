@@ -8,11 +8,7 @@ type RequireAuthProps = {
   children: ReactNode;
 };
 
-export function RequireAuth({ children }: RequireAuthProps) {
-  if (bypassAuth) {
-    return <>{children}</>;
-  }
-
+function ClerkRequireAuth({ children }: RequireAuthProps) {
   const { isLoaded, isSignedIn } = useAuth();
   const location = useLocation();
 
@@ -26,4 +22,12 @@ export function RequireAuth({ children }: RequireAuthProps) {
   }
 
   return <>{children}</>;
+}
+
+export function RequireAuth({ children }: RequireAuthProps) {
+  if (bypassAuth) {
+    return <>{children}</>;
+  }
+
+  return <ClerkRequireAuth>{children}</ClerkRequireAuth>;
 }
