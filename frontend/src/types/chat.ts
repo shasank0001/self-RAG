@@ -176,6 +176,7 @@ export type StreamEnvelope<T = Record<string, unknown>> = {
 export type StreamEventName =
   | "thinking"
   | "token"
+  | "draft_reset"
   | "citations"
   | "tool_call"
   | "tool_result"

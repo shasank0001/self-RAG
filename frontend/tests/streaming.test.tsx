@@ -143,3 +143,55 @@ test("access revocation clears partial source content and does not resume the re
   expect(client.getQueryData(["messages", "session"])).toEqual([]);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+
+test("draft_reset clears prior attempt tokens and cancelStream clears per-session bucket", async () => {
+  useChatStore.getState().setActiveSession("session-a");
+  useChatStore.getState().appendDraft("hallucinated draft", "c1", "session-a");
+  useChatStore.getState().appendTimelineEvent(
+    { kind: "tool_call", id: "tc-1", name: "search_bins" },
+    "c2",
+    "session-a",
+  );
+  useChatStore.getState().resetDraft("c3", "session-a");
+  expect(useChatStore.getState().draftAssistantText).toBe("");
+
+  const { result } = setupHook();
+  await act(async () => {
+    result.current.cancelStream();
+  });
+  expect(useChatStore.getState().timelineEvents).toEqual([]);
+  useChatStore.getState().setActiveSession("session-b");
+  useChatStore.getState().setActiveSession("session-a");
+  expect(useChatStore.getState().draftAssistantText).toBe("");
+  expect(useChatStore.getState().timelineEvents).toEqual([]);
+  expect(useChatStore.getState().status).toBe("offline");
+});
+
+test("useMessageViewModel rehydrates persisted tool_call and agent_handoff events from stream.events", async () => {
+  const { useMessageViewModel } = await import("@/hooks/useChatStream");
+  const { result } = renderHook(() =>
+    useMessageViewModel([
+      {
+        id: "m1",
+        session_id: "s1",
+        user_id: "u1",
+        role: "assistant",
+        content: "Done",
+        bin_ids_used: [],
+        retrieval_mode: "grounded",
+        citations: [],
+        prompt_versions: {},
+        provider_metadata: {
+          thinking_steps: [],
+          stream: {
+            events: [
+              { event: "tool_call", data: { id: "t1", name: "search_bins" }, ts: "2026-12-03T00:00:00Z" },
+              { event: "agent_handoff", data: { id: "h1", agent_name: "Companion", status: "completed", detail: "Summarized" }, ts: "2026-12-03T00:00:01Z" },
+            ],
+          },
+        },
+      },
+    ]),
+  );
+  expect(result.current[0].timelineEvents.map((e) => e.kind)).toEqual(["tool_call", "agent_handoff"]);
+});

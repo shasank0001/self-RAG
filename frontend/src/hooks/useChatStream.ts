@@ -73,10 +73,12 @@ export function useChatStream() {
   const { connect, cancel } = useSSE();
   const operationRef = useRef(0);
   const operationControllerRef = useRef<AbortController | null>(null);
+  const operationSessionIdRef = useRef<string | null>(null);
   const setStatus = useChatStore((state) => state.setStatus);
   const upsertThinkingStep = useChatStore((state) => state.upsertThinkingStep);
   const appendTimelineEvent = useChatStore((state) => state.appendTimelineEvent);
   const appendDraft = useChatStore((state) => state.appendDraft);
+  const resetDraft = useChatStore((state) => state.resetDraft);
   const setCitations = useChatStore((state) => state.setCitations);
   const markDone = useChatStore((state) => state.markDone);
   const markError = useChatStore((state) => state.markError);
@@ -115,6 +117,7 @@ export function useChatStream() {
       operationControllerRef.current?.abort();
       const controller = new AbortController();
       operationControllerRef.current = controller;
+      operationSessionIdRef.current = sessionId;
       const operation = ++operationRef.current;
       const isCurrent = () =>
         operationRef.current === operation && !controller.signal.aborted;
@@ -191,12 +194,14 @@ export function useChatStream() {
       }
 
       const key = ["messages", sessionId];
+      let optimisticId: string | null = null;
       if (!cursor) {
         resetSessionStream(sessionId);
+        optimisticId = `optimistic-user-${Date.now()}`;
         queryClient.setQueryData<MessageRecord[]>(key, (prev = []) => [
           ...prev,
           {
-            id: `optimistic-user-${Date.now()}`,
+            id: optimisticId!,
             session_id: sessionId,
             user_id: "",
             role: "user",
@@ -235,6 +240,10 @@ export function useChatStream() {
               onToken: (payload, eventCursor) => {
                 if (!isCurrent()) return;
                 appendDraft(payload.text, eventCursor, sessionId);
+              },
+              onDraftReset: (_payload, eventCursor) => {
+                if (!isCurrent()) return;
+                resetDraft(eventCursor, sessionId);
               },
               onCitations: (payload, eventCursor) => {
                 if (!isCurrent()) return;
@@ -315,6 +324,11 @@ export function useChatStream() {
         const sessionState = useChatStore.getState().sessionStreams[sessionId];
         const resumeCursor = sessionState?.cursor ?? useChatStore.getState().cursor;
         if (!resumeCursor) {
+          if (optimisticId) {
+            queryClient.setQueryData<MessageRecord[]>(key, (prev = []) =>
+              prev.filter((item) => item.id !== optimisticId),
+            );
+          }
           return;
         }
 
@@ -343,6 +357,7 @@ export function useChatStream() {
       markDone,
       markError,
       queryClient,
+      resetDraft,
       resetSessionStream,
       setCitations,
       setStatus,
@@ -369,24 +384,120 @@ export function useChatStream() {
   const cancelStream = useCallback(() => {
     operationRef.current += 1;
     operationControllerRef.current?.abort();
+    const targetSessionId = operationSessionIdRef.current;
+    operationSessionIdRef.current = null;
     cancel();
-    useChatStore.setState((state) => ({
-      ...state,
-      status: "offline",
-      cursor: null,
-      draftAssistantText: "",
-      citations: [],
-      thinkingSteps: [],
-      retryCount: 0,
-      lastError: null,
-    }));
-  }, [cancel]);
+    const activeId = useChatStore.getState().activeSessionId;
+    if (targetSessionId && targetSessionId !== activeId) {
+      resetSessionStream(targetSessionId);
+    }
+    resetSessionStream(activeId);
+    setStatus("offline", activeId);
+  }, [cancel, resetSessionStream, setStatus]);
 
   return {
     sendMessage,
     retryFromCursor,
     cancelStream,
   };
+}
+
+function normalizePersistedTimelineEvents(
+  providerMetadata: Record<string, unknown> | null | undefined,
+  thinkingSteps: ThinkingStep[],
+): ExecutionEvent[] {
+  const rawEvents = (
+    providerMetadata as { stream?: { events?: unknown } } | null | undefined
+  )?.stream?.events;
+  if (!Array.isArray(rawEvents)) {
+    return thinkingSteps.map((step) => ({ kind: "thinking", step }));
+  }
+
+  const timeline: ExecutionEvent[] = [];
+  for (const item of rawEvents) {
+    if (typeof item !== "object" || item === null) continue;
+    const record = item as { event?: unknown; data?: unknown; ts?: unknown };
+    const eventName = record.event;
+    const data =
+      typeof record.data === "object" && record.data !== null
+        ? (record.data as Record<string, unknown>)
+        : null;
+    if (!data) continue;
+
+    if (
+      eventName === "thinking" &&
+      typeof data.step_id === "string" &&
+      typeof data.label === "string" &&
+      typeof data.status === "string" &&
+      typeof data.detail === "string"
+    ) {
+      const step: ThinkingStep = {
+        step_id: data.step_id,
+        node_name: String(data.node_name ?? ""),
+        label: data.label,
+        status: data.status as ThinkingStep["status"],
+        detail: data.detail,
+        attempt: Number(data.attempt ?? 1),
+        provider: typeof data.provider === "string" ? data.provider : null,
+        model: typeof data.model === "string" ? data.model : null,
+        ts: typeof record.ts === "string" ? record.ts : undefined,
+      };
+      const existingIdx = timeline.findIndex(
+        (ev) => ev.kind === "thinking" && ev.step.step_id === step.step_id,
+      );
+      if (existingIdx >= 0) {
+        timeline[existingIdx] = { kind: "thinking", step };
+      } else {
+        timeline.push({ kind: "thinking", step });
+      }
+    } else if (
+      eventName === "tool_call" &&
+      typeof data.id === "string" &&
+      typeof data.name === "string"
+    ) {
+      timeline.push({
+        kind: "tool_call",
+        id: data.id,
+        name: data.name,
+        arguments:
+          typeof data.arguments === "string" ||
+          (typeof data.arguments === "object" && data.arguments !== null)
+            ? (data.arguments as Record<string, unknown> | string)
+            : undefined,
+        ts: typeof record.ts === "string" ? record.ts : undefined,
+      });
+    } else if (
+      eventName === "tool_result" &&
+      typeof data.id === "string" &&
+      typeof data.name === "string"
+    ) {
+      timeline.push({
+        kind: "tool_result",
+        id: data.id,
+        name: data.name,
+        status: data.status === "error" ? "error" : "ok",
+        summary: String(data.summary ?? ""),
+        ts: typeof record.ts === "string" ? record.ts : undefined,
+      });
+    } else if (
+      eventName === "agent_handoff" &&
+      typeof data.id === "string" &&
+      typeof data.agent_name === "string"
+    ) {
+      timeline.push({
+        kind: "agent_handoff",
+        id: data.id,
+        agent_name: data.agent_name,
+        status: String(data.status ?? "running"),
+        detail: String(data.detail ?? ""),
+        ts: typeof record.ts === "string" ? record.ts : undefined,
+      });
+    }
+  }
+
+  return timeline.length > 0
+    ? timeline
+    : thinkingSteps.map((step) => ({ kind: "thinking", step }));
 }
 
 export function useMessageViewModel(messages: MessageRecord[] | undefined) {
@@ -396,10 +507,10 @@ export function useMessageViewModel(messages: MessageRecord[] | undefined) {
         (message.provider_metadata as { thinking_steps?: unknown } | null)
           ?.thinking_steps,
       );
-      const timelineEvents: ExecutionEvent[] = thinkingSteps.map((step) => ({
-        kind: "thinking",
-        step,
-      }));
+      const timelineEvents = normalizePersistedTimelineEvents(
+        message.provider_metadata,
+        thinkingSteps,
+      );
       return {
         ...message,
         citationsNormalized: normalizeCitations(message.citations),

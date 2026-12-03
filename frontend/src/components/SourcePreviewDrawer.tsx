@@ -21,6 +21,8 @@ export function SourcePreviewDrawer({
   const [showVersions, setShowVersions] = useState(false);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const highlightedRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const previewQuery = useQuery({
     queryKey: ["document-preview", binId, itemId, chunkId ?? null],
@@ -49,14 +51,18 @@ export function SourcePreviewDrawer({
 
   useEffect(() => {
     if (!open) return;
+    const previouslyFocused = document.activeElement as HTMLElement | null;
     setShowVersions(false);
     closeButtonRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      previouslyFocused?.focus?.();
+    };
+  }, [open, binId, itemId]);
 
   useEffect(() => {
     if (previewQuery.data?.highlighted_chunk_id && highlightedRef.current?.scrollIntoView) {

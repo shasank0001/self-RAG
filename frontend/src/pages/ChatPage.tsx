@@ -107,9 +107,16 @@ export function ChatPage() {
     }
 
     messageList.scrollTo({ top: messageList.scrollHeight, behavior: "smooth" });
-  }, [draftAssistantText, messages.length, streamThinkingSteps.length]);
+  }, [
+    draftAssistantText,
+    messages.length,
+    streamThinkingSteps.length,
+    streamTimelineEvents.length,
+    streamCitations.length,
+  ]);
 
   const onSelectBins = async (next: string[]) => {
+    const previous = selectedBinIds;
     setSelectedBinIds(next);
     if (!sessionId) {
       return;
@@ -117,6 +124,7 @@ export function ChatPage() {
     try {
       await updateSessionBins.mutateAsync({ sessionId, binIds: next });
     } catch (error) {
+      setSelectedBinIds(previous);
       useChatStore.getState().markError(toStreamError(error));
     }
   };
@@ -226,10 +234,10 @@ export function ChatPage() {
         </div>
         <section className="chat-sidebar-section">
           <p className="chat-sidebar-label">Session status</p>
-          <p className="connection-banner">{connectionLabel}</p>
+          <p className="connection-banner" aria-live="polite">{connectionLabel}</p>
         </section>
         {lastError ? (
-          <div className="stream-error">
+          <div className="stream-error" role="alert">
             <strong>{lastError.code}</strong>
             <p>{lastError.message}</p>
             {errorReason ? <p className="stream-error-reason">{errorReason}</p> : null}
@@ -324,15 +332,31 @@ export function ChatPage() {
         </section>
       </aside>
 
-      <main className="chat-main">
-        {sessionQuery.data?.title ? (
-          <header className="chat-thread-header">
-            <p className="chat-thread-kicker">Conversation</p>
-            <h3>{sessionQuery.data.title}</h3>
-          </header>
-        ) : null}
+      <section className="chat-main" aria-label="Chat conversation">
+        <header className="chat-thread-header">
+          <p className="chat-thread-kicker">Conversation</p>
+          <h3>{sessionQuery.data?.title ?? (sessionId ? "Loading conversation…" : "New conversation")}</h3>
+        </header>
         <div ref={messageListRef} className="message-list" onScroll={onTranscriptScroll}>
-          {messages.length === 0 && !draftAssistantText && streamThinkingSteps.length === 0 ? (
+          {sessionQuery.error || messagesQuery.error ? (
+            <div className="stream-error" role="alert">
+              <strong>Could not load conversation</strong>
+              <p>{(sessionQuery.error ?? messagesQuery.error)?.message}</p>
+            </div>
+          ) : null}
+          {sessionId && messagesQuery.isLoading && messages.length === 0 ? (
+            <section className="chat-empty-state">
+              <p className="chat-empty-kicker">Loading</p>
+              <h4>Fetching conversation history…</h4>
+            </section>
+          ) : null}
+          {!messagesQuery.isLoading &&
+          !sessionQuery.error &&
+          !messagesQuery.error &&
+          messages.length === 0 &&
+          !draftAssistantText &&
+          streamThinkingSteps.length === 0 &&
+          streamTimelineEvents.length === 0 ? (
             <section className="chat-empty-state">
               <p className="chat-empty-kicker">Ready when you are</p>
               <h4>Start with a direct question.</h4>
@@ -376,7 +400,10 @@ export function ChatPage() {
             <article className="message-row is-assistant is-draft">
               <header className="message-meta">
                 <strong>Assistant</strong>
-                <RetrievalModeBadge mode={streamCitations.length ? "grounded" : "parametric"} />
+                <RetrievalModeBadge
+                  mode={streamCitations.length ? "grounded" : null}
+                  pending={selectedBinIds.length > 0}
+                />
               </header>
               <ThinkingPanel
                 steps={streamThinkingSteps}
@@ -402,8 +429,22 @@ export function ChatPage() {
 
         <footer className="composer">
           <textarea
+            aria-label="Ask a question about your bins"
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                const busy =
+                  createSession.isPending ||
+                  status === "connecting" ||
+                  status === "streaming" ||
+                  status === "reconnecting";
+                if (draft.trim() && !busy) {
+                  void onSend();
+                }
+              }
+            }}
             placeholder="Ask a question about your bins..."
             rows={4}
             disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
@@ -417,11 +458,16 @@ export function ChatPage() {
             </button>
           </div>
           <div className="composer-meta">
-            <small>{selectedBinIds.length > 0 ? `${selectedBinIds.length} bins selected` : "No bins selected"}</small>
+            <small>
+              {selectedBinIds.length > 0
+                ? `${selectedBinIds.length} ${selectedBinIds.length === 1 ? "bin" : "bins"} selected`
+                : "No bins selected"}
+            </small>
+            <small>Enter to send · Shift+Enter for newline</small>
             {activeSessionId ? <small>Saved to history</small> : <small>Starts a new session on send</small>}
           </div>
         </footer>
-      </main>
+      </section>
       <SourcePreviewDrawer
         binId={previewTarget?.binId ?? null}
         itemId={previewTarget?.itemId ?? null}

@@ -49,6 +49,7 @@ type ChatStore = SessionStreamState & {
   upsertThinkingStep: (step: ThinkingStep, cursor: string | null, sessionId?: string | null) => void;
   appendTimelineEvent: (event: ExecutionEvent, cursor: string | null, sessionId?: string | null) => void;
   appendDraft: (chunk: string, cursor: string | null, sessionId?: string | null) => void;
+  resetDraft: (cursor: string | null, sessionId?: string | null) => void;
   setCitations: (citations: Citation[], cursor: string | null, sessionId?: string | null) => void;
   markDone: (payload: StreamDonePayload, cursor: string | null, sessionId?: string | null) => void;
   markError: (payload: StreamErrorPayload, sessionId?: string | null) => void;
@@ -136,6 +137,16 @@ export const useChatStore = create<ChatStore>()(
           updateBucket(state, sessionId, (cur) => ({
             ...cur,
             draftAssistantText: `${cur.draftAssistantText}${chunk}`,
+            cursor: cursor ?? cur.cursor,
+            status: "streaming",
+            lastError: null,
+          })),
+        ),
+      resetDraft: (cursor, sessionId) =>
+        set((state) =>
+          updateBucket(state, sessionId, (cur) => ({
+            ...cur,
+            draftAssistantText: "",
             cursor: cursor ?? cur.cursor,
             status: "streaming",
             lastError: null,

@@ -2,12 +2,13 @@ import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { CitationPanel } from "@/components/CitationPanel";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { MessageContent } from "@/components/MessageContent";
 import { RetrievalModeBadge } from "@/components/RetrievalModeBadge";
 import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
 import { ThinkingPanel } from "@/components/ThinkingPanel";
 import { useDeleteSession, useHistoryList, useMessageViewModel, useSessionMessages } from "@/hooks/useChat";
-import type { Citation } from "@/types/chat";
+import type { Citation, SessionListItem } from "@/types/chat";
 
 export function HistoryPage() {
   const navigate = useNavigate();
@@ -17,6 +18,8 @@ export function HistoryPage() {
     itemId: string;
     chunkId?: string | null;
   } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<SessionListItem | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const history = useHistoryList();
   const detail = useSessionMessages(sessionId);
   const messages = useMessageViewModel(detail.data);
@@ -24,10 +27,19 @@ export function HistoryPage() {
 
   const selected = useMemo(() => history.items.find((item) => item.id === sessionId), [history.items, sessionId]);
 
-  const onDelete = async (id: string) => {
-    await deleteSession.mutateAsync(id);
-    if (sessionId === id) {
-      navigate("/history", { replace: true });
+  const confirmDelete = async () => {
+    if (!pendingDelete) return;
+    const targetId = pendingDelete.id;
+    setDeleteError(null);
+    try {
+      await deleteSession.mutateAsync(targetId);
+      if (sessionId === targetId) {
+        navigate("/history", { replace: true });
+      }
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : "Could not delete session.");
+    } finally {
+      setPendingDelete(null);
     }
   };
 
@@ -36,6 +48,20 @@ export function HistoryPage() {
       <aside className="history-sidebar">
         <h2>History</h2>
         <p className="history-note">Read-only transcript view.</p>
+        {history.error ? (
+          <p role="alert" className="bins-inline-error">
+            {history.error.message}
+          </p>
+        ) : null}
+        {deleteError ? (
+          <p role="alert" className="bins-inline-error">
+            {deleteError}
+          </p>
+        ) : null}
+        {history.isLoading ? <p className="bins-subtitle">Loading conversations…</p> : null}
+        {!history.isLoading && !history.error && history.items.length === 0 ? (
+          <p className="bins-subtitle">No saved conversations yet.</p>
+        ) : null}
         <div className="history-list">
           {history.items.map((item) => (
             <article key={item.id} className={sessionId === item.id ? "history-item is-active" : "history-item"}>
@@ -43,7 +69,14 @@ export function HistoryPage() {
                 <strong>{item.title}</strong>
                 <small>{item.lastMessageAt ? new Date(item.lastMessageAt).toLocaleString() : "No messages yet"}</small>
               </Link>
-              <button type="button" onClick={() => void onDelete(item.id)} disabled={deleteSession.isPending}>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteError(null);
+                  setPendingDelete(item);
+                }}
+                disabled={deleteSession.isPending}
+              >
                 Delete
               </button>
             </article>
@@ -51,7 +84,7 @@ export function HistoryPage() {
         </div>
       </aside>
 
-      <main className="history-detail">
+      <section className="history-detail" aria-label="Session transcript">
         {sessionId ? (
           <>
             <header className="history-detail-header">
@@ -60,6 +93,12 @@ export function HistoryPage() {
                 Continue session
               </Link>
             </header>
+            {detail.error ? (
+              <p role="alert" className="bins-inline-error">
+                {detail.error.message}
+              </p>
+            ) : null}
+            {detail.isLoading ? <p className="bins-subtitle">Loading transcript…</p> : null}
             <div className="message-list is-readonly">
               {messages.map((message) => (
                 <article
@@ -95,18 +134,37 @@ export function HistoryPage() {
               ))}
             </div>
             <div className="readonly-composer">
-              <textarea disabled value="History is read-only. Use Continue session to keep chatting." />
+              <textarea
+                disabled
+                readOnly
+                aria-label="Read-only transcript notice"
+                value="History is read-only. Use Continue session to keep chatting."
+              />
             </div>
           </>
         ) : (
           <div className="history-empty">Select a session from the left to view its read-only transcript.</div>
         )}
-      </main>
+      </section>
       <SourcePreviewDrawer
         binId={previewTarget?.binId ?? null}
         itemId={previewTarget?.itemId ?? null}
         chunkId={previewTarget?.chunkId ?? null}
         onClose={() => setPreviewTarget(null)}
+      />
+      <ConfirmDialog
+        open={Boolean(pendingDelete)}
+        title="Delete conversation"
+        description={
+          pendingDelete
+            ? `Permanently delete "${pendingDelete.title}" and all of its messages? This cannot be undone.`
+            : ""
+        }
+        confirmLabel="Delete session"
+        destructive
+        pending={deleteSession.isPending}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={() => void confirmDelete()}
       />
     </section>
   );

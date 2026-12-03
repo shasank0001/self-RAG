@@ -16,6 +16,7 @@ import type {
 type SSEHandlerMap = {
   onThinking?: (payload: StreamThinkingPayload, cursor: string) => void;
   onToken?: (payload: { text: string }, cursor: string) => void;
+  onDraftReset?: (payload: { attempt?: number; reason?: string }, cursor: string) => void;
   onCitations?: (payload: { citations: Citation[]; retrieval_mode: string }, cursor: string) => void;
   onToolCall?: (payload: ToolCallEventPayload, cursor: string) => void;
   onToolResult?: (payload: ToolResultEventPayload, cursor: string) => void;
@@ -78,6 +79,11 @@ export function useSSE() {
               if (knownEvent === "token") {
                 const envelope = parseEnvelope<{ text: string }>(event.data);
                 handlers.onToken?.(envelope.data, envelope.id);
+                return;
+              }
+              if (knownEvent === "draft_reset") {
+                const envelope = decodeStreamEnvelope<{ attempt?: number; reason?: string }>(event);
+                handlers.onDraftReset?.(envelope.data, envelope.id);
                 return;
               }
               if (knownEvent === "citations") {
