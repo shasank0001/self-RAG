@@ -1838,3 +1838,12 @@ button.bin-card:hover {
   font-size: 0.85rem;
   color: var(--ink);
 }
+
+.digest-markdown-body {
+  padding: 0.85rem 1rem;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #f8fafc;
+  font-size: 0.9rem;
+  line-height: 1.55;
+}

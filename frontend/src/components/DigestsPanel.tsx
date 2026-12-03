@@ -28,6 +28,10 @@ export function DigestsPanel() {
   const runsQuery = useQuery({
     queryKey: ["digest-runs", workspaceKey],
     queryFn: () => apiFetch<DigestRunRecord[]>("/api/v1/digests/runs"),
+    refetchInterval: (query) =>
+      query.state.data?.some((r) => r.status === "queued" || r.status === "running")
+        ? 3000
+        : false,
   });
 
   const [name, setName] = useState("");
@@ -62,10 +66,12 @@ export function DigestsPanel() {
     mutationFn: (id: string) =>
       apiFetch<void>(`/api/v1/digests/schedules/${id}`, { method: "DELETE" }),
     onSuccess: () => {
-      setConfirmDelete(null);
       setNotice("Digest schedule deleted.");
       void client.invalidateQueries({ queryKey: ["digest-schedules", workspaceKey] });
       void client.invalidateQueries({ queryKey: ["digest-runs", workspaceKey] });
+    },
+    onSettled: () => {
+      setConfirmDelete(null);
     },
   });
 
@@ -132,7 +138,7 @@ export function DigestsPanel() {
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -263,7 +269,7 @@ export function DigestsPanel() {
                   ) : null}
                 </div>
                 {expanded && run.summary_markdown ? (
-                  <div className="mcp-config-snippet">
+                  <div className="digest-markdown-body">
                     <MessageContent content={run.summary_markdown} />
                   </div>
                 ) : null}

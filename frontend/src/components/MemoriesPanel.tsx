@@ -48,9 +48,11 @@ export function MemoriesPanel() {
     mutationFn: (id: string) =>
       apiFetch<void>(`/api/v1/memories/${id}`, { method: "DELETE" }),
     onSuccess: () => {
-      setConfirmDelete(null);
       setNotice("Memory deleted.");
       void client.invalidateQueries({ queryKey: ["memories", workspaceKey] });
+    },
+    onSettled: () => {
+      setConfirmDelete(null);
     },
   });
 
