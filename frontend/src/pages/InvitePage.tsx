@@ -53,7 +53,8 @@ export function InvitePage() {
       {invitation.data ? (
         <>
           <p>
-            You’ve been invited to <strong>{invitation.data.name}</strong> as an{" "}
+            You’ve been invited to <strong>{invitation.data.name}</strong> as{" "}
+            {/^[aeiou]/i.test(invitation.data.role) ? "an" : "a"}{" "}
             <strong>{invitation.data.role}</strong>.
           </p>
           <p>

@@ -60,7 +60,20 @@ export function BinListPage() {
   const [binTitle, setBinTitle] = useState("");
   const [binDescription, setBinDescription] = useState("");
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [uploadErrors, setUploadErrors] = useState<string[]>([]);
   const [recentUploads, setRecentUploads] = useState<LocalUploadEntry[]>([]);
+
+  const filteredBins = useMemo(
+    () =>
+      (binsQuery.error ? [] : (binsQuery.data ?? [])).filter(
+        (bin) =>
+          (filter === "all" || (bin.visibility ?? "private") === filter) &&
+          `${bin.title} ${bin.description ?? ""}`
+            .toLowerCase()
+            .includes(search.trim().toLowerCase()),
+      ),
+    [binsQuery.data, binsQuery.error, filter, search],
+  );
 
   useEffect(() => {
     const bins = binsQuery.data ?? [];
@@ -132,6 +145,7 @@ export function BinListPage() {
   };
 
   const onPickFiles = (event: ChangeEvent<HTMLInputElement>) => {
+    setUploadErrors([]);
     setPendingFiles(Array.from(event.target.files ?? []));
   };
 
@@ -140,8 +154,10 @@ export function BinListPage() {
       return;
     }
 
+    setUploadErrors([]);
     const createdEntries: LocalUploadEntry[] = [];
     const failedFiles: File[] = [];
+    const failedMessages: string[] = [];
     for (const file of pendingFiles) {
       try {
         const result = await uploadBinFile.mutateAsync({
@@ -154,8 +170,10 @@ export function BinListPage() {
           binId: result.bin_id,
           fileName: file.name,
         });
-      } catch {
+      } catch (error) {
         failedFiles.push(file);
+        const detail = error instanceof Error ? error.message : "Upload failed";
+        failedMessages.push(`${file.name}: ${detail}`);
       }
     }
 
@@ -163,6 +181,7 @@ export function BinListPage() {
       [...createdEntries.reverse(), ...current].slice(0, 12),
     );
     setPendingFiles(failedFiles);
+    setUploadErrors(failedMessages);
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
@@ -273,7 +292,7 @@ export function BinListPage() {
       <section className="bins-section">
         <div className="bins-section-heading">
           <h3>{workspace ? "Available bins" : "Your bins"}</h3>
-          <span>{binsQuery.data?.length ?? 0} shown</span>
+          <span>{filteredBins.length} shown</span>
         </div>
         <div className="company-inline-form bin-filters">
           <label>
@@ -307,16 +326,7 @@ export function BinListPage() {
           </p>
         ) : null}
         <div className="bins-grid">
-          {(binsQuery.error ? [] : (binsQuery.data ?? []))
-            .filter(
-              (bin) =>
-                (filter === "all" ||
-                  (bin.visibility ?? "private") === filter) &&
-                `${bin.title} ${bin.description ?? ""}`
-                  .toLowerCase()
-                  .includes(search.trim().toLowerCase()),
-            )
-            .map((bin) => (
+          {filteredBins.map((bin) => (
               <button
                 key={bin.id}
                 type="button"
@@ -343,6 +353,7 @@ export function BinListPage() {
         </div>
         <div className="company-row-actions">
           <button
+            type="button"
             className="company-page-button"
             disabled={!offset}
             onClick={() => setOffset((value) => Math.max(0, value - 50))}
@@ -350,6 +361,7 @@ export function BinListPage() {
             Previous bins
           </button>
           <button
+            type="button"
             className="company-page-button"
             disabled={(binsQuery.data?.length ?? 0) < 50}
             onClick={() => setOffset((value) => value + 50)}
@@ -357,7 +369,7 @@ export function BinListPage() {
             More bins
           </button>
         </div>
-        {!binsQuery.isLoading && (binsQuery.data?.length ?? 0) === 0 ? (
+        {!binsQuery.isLoading && !binsQuery.error && filteredBins.length === 0 ? (
           <div className="bins-empty-state">
             <strong>
               {search || filter !== "all" ? "No matching bins" : "No bins yet"}
@@ -390,13 +402,13 @@ export function BinListPage() {
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".pdf,.docx,.txt"
+                  accept=".pdf,.docx,.txt,.md"
                   multiple
                   onChange={onPickFiles}
                 />
               </label>
               <p className="bin-upload-hint">
-                PDF, DOCX, and TXT files · up to 15 MB each with the default
+                PDF, DOCX, TXT, and MD files · up to 15 MB each with the default
                 server configuration.
               </p>
               {pendingFiles.length ? (
@@ -429,8 +441,14 @@ export function BinListPage() {
                 : "Create or select a bin to add documents."}
             </p>
           )}
-          {uploadBinFile.error ? (
-            <p className="bins-inline-error">{uploadBinFile.error.message}</p>
+          {uploadErrors.length > 0 ? (
+            <div role="alert" className="bins-inline-error">
+              {uploadErrors.map((msg) => (
+                <p key={msg}>{msg}</p>
+              ))}
+            </div>
+          ) : uploadBinFile.error ? (
+            <p role="alert" className="bins-inline-error">{uploadBinFile.error.message}</p>
           ) : null}
         </article>
       </section>

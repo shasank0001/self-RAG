@@ -63,13 +63,15 @@ export function A2APeersPanel() {
     mutationFn: (id: string) =>
       apiFetch<void>(`/api/v1/a2a/peers/${id}`, { method: "DELETE" }),
     onSuccess: (_data, deletedId) => {
-      setConfirmDelete(null);
       if (delegatePeerId === deletedId) {
         setDelegatePeerId(null);
         setDelegateOutput(null);
       }
       setNotice("A2A peer removed.");
       void client.invalidateQueries({ queryKey: ["a2a-peers", workspaceKey] });
+    },
+    onSettled: () => {
+      setConfirmDelete(null);
     },
   });
 

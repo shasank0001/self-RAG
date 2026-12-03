@@ -50,10 +50,12 @@ export function ApiKeysMcpPanel() {
     mutationFn: (id: string) =>
       apiFetch<void>(`/api/v1/api-keys/${id}`, { method: "DELETE" }),
     onSuccess: (_data, revokedId) => {
-      setConfirmRevoke(null);
       setRevealedKey((prev) => (prev?.id === revokedId ? null : prev));
       setNotice("API key revoked.");
       void client.invalidateQueries({ queryKey: ["api-keys", workspaceKey] });
+    },
+    onSettled: () => {
+      setConfirmRevoke(null);
     },
   });
 

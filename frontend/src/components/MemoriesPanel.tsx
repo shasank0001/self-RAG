@@ -132,7 +132,7 @@ export function MemoriesPanel() {
                   {mem.enabled ? "Enabled" : "Paused"}
                 </span>
               </div>
-              <p className="connector-meta" style={{ color: "var(--ink)" }}>
+              <p className="connector-meta" style={{ color: "var(--text)" }}>
                 {mem.content}
               </p>
               <div className="connector-actions">

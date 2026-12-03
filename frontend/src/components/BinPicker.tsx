@@ -75,7 +75,7 @@ export function BinPicker({
       ) : null}
       <p className="bin-picker-summary">
         {selectedBinIds.length > 0
-          ? `${selectedBinIds.length} bins selected`
+          ? `${selectedBinIds.length} ${selectedBinIds.length === 1 ? "bin" : "bins"} selected`
           : "No bins selected (parametric mode)"}
       </p>
     </section>

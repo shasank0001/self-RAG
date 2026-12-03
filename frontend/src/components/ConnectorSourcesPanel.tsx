@@ -28,6 +28,11 @@ function ConnectorRunHistory({ connectorId }: { connectorId: string }) {
   const runsQuery = useQuery({
     queryKey: ["connector-runs", connectorId],
     queryFn: () => apiFetch<SyncRunRecord[]>(`/api/v1/connectors/${connectorId}/runs`),
+    refetchInterval: (query) => {
+      const runs = query.state.data;
+      const hasActive = runs?.some((r) => r.status === "queued" || r.status === "running");
+      return hasActive ? 3000 : false;
+    },
   });
 
   if (runsQuery.isLoading) {
@@ -83,6 +88,13 @@ export function ConnectorSourcesPanel() {
   const connectorsQuery = useQuery({
     queryKey: ["connectors", workspaceKey],
     queryFn: () => apiFetch<ConnectorRecord[]>("/api/v1/connectors"),
+    refetchInterval: (query) => {
+      const list = query.state.data;
+      const hasActive = list?.some(
+        (c) => c.last_sync_status === "queued" || c.last_sync_status === "running",
+      );
+      return hasActive ? 3000 : false;
+    },
   });
 
   const [provider, setProvider] = useState<ConnectorProvider>("web");
@@ -145,6 +157,9 @@ export function ConnectorSourcesPanel() {
     onSuccess: () => {
       setNotice("Source removed.");
       void client.invalidateQueries({ queryKey: ["connectors", workspaceKey] });
+    },
+    onSettled: () => {
+      setConfirmDelete(null);
     },
   });
 
@@ -494,6 +509,7 @@ export function ConnectorSourcesPanel() {
                   Notion integration token
                   <input
                     type="password"
+                    autoComplete="new-password"
                     required
                     value={notionToken}
                     onChange={(event) => setNotionToken(event.target.value)}
@@ -517,6 +533,7 @@ export function ConnectorSourcesPanel() {
                   Google Drive access token
                   <input
                     type="password"
+                    autoComplete="new-password"
                     required={!gdriveRefreshToken.trim()}
                     value={gdriveToken}
                     onChange={(event) => setGdriveToken(event.target.value)}
@@ -527,6 +544,7 @@ export function ConnectorSourcesPanel() {
                   Refresh token (optional)
                   <input
                     type="password"
+                    autoComplete="new-password"
                     value={gdriveRefreshToken}
                     onChange={(event) => setGdriveRefreshToken(event.target.value)}
                     placeholder="1//0..."

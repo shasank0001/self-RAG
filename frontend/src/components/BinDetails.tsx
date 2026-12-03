@@ -83,12 +83,14 @@ function BinAccess({ bin }: { bin: BinRecord }) {
       }),
     onSuccess: async () => {
       setNewOwner("");
-      setPendingConfirm(null);
       await Promise.all([
         client.invalidateQueries({ queryKey: ["bin-access", bin.id] }),
         client.invalidateQueries({ queryKey: ["bins"] }),
       ]);
       setNotice("Ownership transferred.");
+    },
+    onSettled: () => {
+      setPendingConfirm(null);
     },
   });
   const error =
@@ -354,10 +356,12 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
         method: "DELETE",
       }),
     onSuccess: async (_data, item) => {
-      setDeletingDoc(null);
       if (previewItemId === item.id) setPreviewItemId(null);
       setDocNotice(`Deleted ${item.name}.`);
       await client.invalidateQueries({ queryKey: ["documents", bin.id] });
+    },
+    onSettled: () => {
+      setDeletingDoc(null);
     },
   });
   const replaceDocument = useMutation({
@@ -476,6 +480,7 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
               <label>
                 Replacement file
                 <input
+                  key={replacingDoc.id}
                   type="file"
                   accept=".pdf,.txt,.docx,.md"
                   required

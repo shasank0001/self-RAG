@@ -12,10 +12,45 @@ import type { Activity, Group, Invitation, Member } from "@/types/workspace";
 
 export type { Group, Member };
 
+const SETTINGS_TAB_SLUGS: Record<string, string> = {
+  workspace: "Workspace",
+  sources: "Sources",
+  "api-mcp": "API & MCP",
+  a2a: "Agents (A2A)",
+  memories: "Memories",
+  digests: "Digests",
+  people: "People",
+  groups: "Departments & projects",
+  activity: "Activity",
+};
+
+const LABEL_TO_TAB_SLUG: Record<string, string> = Object.fromEntries(
+  Object.entries(SETTINGS_TAB_SLUGS).map(([slug, label]) => [label, slug]),
+);
+
+function readInitialSettingsTab(): string {
+  if (typeof window === "undefined") return "Workspace";
+  const slug = new URLSearchParams(window.location.search).get("tab")?.toLowerCase();
+  return (slug && SETTINGS_TAB_SLUGS[slug]) || "Workspace";
+}
+
+function syncSettingsTabUrl(label: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const slug = LABEL_TO_TAB_SLUG[label];
+    if (!slug) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set("tab", slug);
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+  } catch {
+    // Ignore history restrictions in non-browser test runners.
+  }
+}
+
 export function SettingsPage() {
   const { workspace, selectWorkspace } = useWorkspace();
   const client = useQueryClient();
-  const [tab, setTab] = useState("Workspace");
+  const [tab, setTab] = useState(readInitialSettingsTab);
   const [name, setName] = useState(workspace?.name ?? "");
   const [email, setEmail] = useState("");
   const [role, setRole] = useState("editor");
@@ -38,20 +73,21 @@ export function SettingsPage() {
   } | null>(null);
   const admin = workspace?.role === "owner" || workspace?.role === "admin";
   const base = `/api/v1/workspaces/${workspace?.id}`;
+  const needsOrgPeople = tab === "People" || tab === "Departments & projects";
   const members = useQuery({
     queryKey: ["members", memberOffset],
-    enabled: !!workspace,
+    enabled: !!workspace && needsOrgPeople,
     queryFn: () =>
       apiFetch<Member[]>(`${base}/members?offset=${memberOffset}&limit=100`),
   });
   const groups = useQuery({
     queryKey: ["groups"],
-    enabled: !!workspace,
+    enabled: !!workspace && tab === "Departments & projects",
     queryFn: () => apiFetch<Group[]>(`${base}/groups`),
   });
   const invitations = useQuery({
     queryKey: ["invitations"],
-    enabled: !!admin,
+    enabled: !!admin && tab === "People",
     queryFn: () => apiFetch<Invitation[]>(`${base}/invitations`),
   });
   const activity = useQuery({
@@ -126,10 +162,12 @@ export function SettingsPage() {
         ).map((label) => (
           <button
             key={label}
+            type="button"
             className={tab === label ? "active" : ""}
             aria-pressed={tab === label}
             onClick={() => {
               setTab(label);
+              syncSettingsTabUrl(label);
               mutation.reset();
               setNotice("");
             }}
