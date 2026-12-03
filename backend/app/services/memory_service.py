@@ -5,7 +5,7 @@ import logging
 import re
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -16,7 +16,12 @@ _BACKGROUND_MEMORY_TASKS: set[asyncio.Task[object]] = set()
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 _SECRET_PATTERNS = re.compile(
-    r"(sk-[a-zA-Z0-9]{16,}|srk_[a-zA-Z0-9_-]{12,}|ntn_[a-zA-Z0-9]{12,}|ya29\.[a-zA-Z0-9._-]+|bearer\s+[a-zA-Z0-9._-]{16,}|password\s*[:=]|api[_-]?key\s*[:=])",
+    r"(sk-[a-zA-Z0-9_-]{16,}|srk_[a-zA-Z0-9_-]{12,}|ntn_[a-zA-Z0-9_-]{12,}|"
+    r"ya29\.[a-zA-Z0-9._-]+|AKIA[0-9A-Z]{16}|gh[pousr]_[a-zA-Z0-9]{20,}|"
+    r"github_pat_[a-zA-Z0-9_]{20,}|xox[baprs]-[a-zA-Z0-9-]+|"
+    r"eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    r"bearer\s+[a-zA-Z0-9._-]{16,}|(?:password|api[_-]?key|secret|token|client_secret)\s*[:=])",
     re.IGNORECASE,
 )
 _PREFERENCE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -79,30 +84,41 @@ async def store_extracted_memories(
     if not candidates:
         return []
 
+    cleaned_candidates: list[tuple[MemoryKind, str]] = []
+    for kind, content in candidates:
+        trimmed = " ".join(content.split())
+        if not trimmed or contains_secret_like_content(trimmed):
+            continue
+        cleaned_candidates.append((kind, trimmed[:500]))
+    if not cleaned_candidates:
+        return []
+
+    candidate_lowers = {content.lower() for _, content in cleaned_candidates}
     ws_clause = (
         UserMemory.workspace_id == workspace_id
         if workspace_id is not None
         else UserMemory.workspace_id.is_(None)
     )
-    existing = list(
+    existing_contents = list(
         await session.scalars(
-            select(UserMemory).where(UserMemory.user_id == user_id, ws_clause)
+            select(func.lower(UserMemory.content)).where(
+                UserMemory.user_id == user_id,
+                ws_clause,
+                func.lower(UserMemory.content).in_(candidate_lowers),
+            )
         )
     )
-    existing_lower = {m.content.strip().lower() for m in existing}
+    existing_lower = {str(val).strip().lower() for val in existing_contents if val}
 
     created: list[UserMemory] = []
-    for kind, content in candidates:
-        trimmed = content.strip()
-        if not trimmed or contains_secret_like_content(trimmed):
-            continue
+    for kind, trimmed in cleaned_candidates:
         if trimmed.lower() in existing_lower:
             continue
         record = UserMemory(
             user_id=user_id,
             workspace_id=workspace_id,
             kind=kind,
-            content=trimmed[:500],
+            content=trimmed,
             source_session_id=source_session_id,
             enabled=True,
         )
@@ -162,20 +178,15 @@ async def recall_relevant_memories(
     return results
 
 
-async def _extract_memories_in_process(
+async def _store_candidates_in_process(
     *,
     user_id: UUID,
     workspace_id: UUID | None,
     session_id: UUID | None,
-    user_message: str,
-    assistant_answer: str,
+    candidates: list[tuple[MemoryKind, str]],
 ) -> None:
     from app.db.session import SessionLocal
 
-    candidates = extract_candidate_memories(
-        user_message=user_message,
-        assistant_answer=assistant_answer,
-    )
     if not candidates:
         return
     try:
@@ -214,24 +225,23 @@ async def dispatch_memory_extraction(
         try:
             from app.worker.tasks import extract_turn_memories_task
 
+            serialized_candidates = [[kind.value, content] for kind, content in candidates]
             extract_turn_memories_task.delay(
                 str(user_id),
                 str(workspace_id) if workspace_id is not None else None,
                 str(session_id) if session_id is not None else None,
-                user_message,
-                assistant_answer,
+                serialized_candidates,
             )
             return
         except Exception:  # noqa: BLE001
             logger.warning("Celery memory extraction dispatch failed; falling back to in-process", exc_info=True)
 
     task = asyncio.create_task(
-        _extract_memories_in_process(
+        _store_candidates_in_process(
             user_id=user_id,
             workspace_id=workspace_id,
             session_id=session_id,
-            user_message=user_message,
-            assistant_answer=assistant_answer,
+            candidates=candidates,
         )
     )
     _BACKGROUND_MEMORY_TASKS.add(task)

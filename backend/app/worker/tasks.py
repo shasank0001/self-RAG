@@ -213,12 +213,18 @@ async def _extract_turn_memories_async(
     user_id: UUID,
     workspace_id: UUID | None,
     session_id: UUID | None,
-    user_message: str,
-    assistant_answer: str,
+    raw_candidates: list[list[str]],
 ) -> dict[str, int]:
-    from app.services.memory_service import extract_candidate_memories, store_extracted_memories
+    from app.models.memory_and_digest import MemoryKind
+    from app.services.memory_service import store_extracted_memories
 
-    candidates = extract_candidate_memories(user_message=user_message, assistant_answer=assistant_answer)
+    candidates: list[tuple[MemoryKind, str]] = []
+    for item in raw_candidates:
+        if isinstance(item, list) and len(item) == 2:
+            try:
+                candidates.append((MemoryKind(item[0]), str(item[1])))
+            except ValueError:
+                continue
     if not candidates:
         return {"stored": 0}
     settings = get_settings()
@@ -259,23 +265,24 @@ async def _run_digest_async(schedule_id: UUID, trigger: str, run_id: UUID | None
 
 async def _schedule_due_digests_async() -> dict[str, int]:
     from app.models.memory_and_digest import DigestRun, DigestRunStatus, DigestSchedule
-    from app.services.digests import find_due_digest_schedule_ids
+    from app.services.digests import _cadence_interval, find_due_digest_schedule_ids, is_schedule_in_flight
 
     settings = get_settings()
     engine = create_async_engine(settings.database_url, poolclass=NullPool)
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     try:
         dispatched: list[tuple[UUID, UUID]] = []
+        now = datetime.now(UTC)
         async with session_factory() as session:
-            due_ids = await find_due_digest_schedule_ids(session)
+            due_ids = await find_due_digest_schedule_ids(session, now=now)
             for sched_id in due_ids:
                 sched = await session.scalar(
                     select(DigestSchedule).where(DigestSchedule.id == sched_id).with_for_update(skip_locked=True)
                 )
-                if sched is None or sched.last_run_status in {
-                    DigestRunStatus.QUEUED.value,
-                    DigestRunStatus.RUNNING.value,
-                }:
+                if sched is None or not sched.enabled or is_schedule_in_flight(sched, now=now):
+                    continue
+                interval = _cadence_interval(sched.cadence)
+                if sched.last_run_at is not None and sched.last_run_at > (now - interval):
                     continue
                 run = DigestRun(
                     schedule_id=sched.id,
@@ -299,16 +306,14 @@ def extract_turn_memories_task(
     user_id: str,
     workspace_id: str | None,
     session_id: str | None,
-    user_message: str,
-    assistant_answer: str,
+    candidates: list[list[str]],
 ) -> dict[str, int]:
     return asyncio.run(
         _extract_turn_memories_async(
             UUID(user_id),
             UUID(workspace_id) if workspace_id else None,
             UUID(session_id) if session_id else None,
-            user_message,
-            assistant_answer,
+            candidates,
         )
     )
 

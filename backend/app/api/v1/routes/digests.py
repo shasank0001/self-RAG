@@ -6,13 +6,14 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Response, status
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.auth.dependencies import get_current_user
 from app.core.errors import AppError, ForbiddenError, NotFoundError
 from app.db.session import get_db_session
+from app.models.bin import Bin
 from app.models.memory_and_digest import (
     DigestCadence,
     DigestRun,
@@ -20,8 +21,8 @@ from app.models.memory_and_digest import (
     DigestSchedule,
 )
 from app.models.user import User
-from app.services.authorization import require_bin_access, require_workspace_member
-from app.services.digests import dispatch_digest_run
+from app.services.authorization import bin_access_clause, require_bin_access, require_workspace_member
+from app.services.digests import dispatch_digest_run, is_schedule_in_flight
 from app.services.workspaces import audit
 
 router = APIRouter(prefix="/digests", tags=["digests"])
@@ -112,6 +113,33 @@ def _serialize_run(run: DigestRun, *, schedule_name: str | None = None) -> Diges
     )
 
 
+def _schedule_visibility_clause(user_id: UUID, workspace_id: UUID | None):
+    """Enforce bin-level RBAC on digest schedules & runs so private/restricted bin digests never leak.
+
+    - Personal schedules: visible only to their creator.
+    - Workspace schedules with bin_id=None ("all accessible bins"): visible only to their creator,
+      because they summarize bins under the creator's personal access scope.
+    - Workspace schedules pinned to a specific bin_id: visible only to workspace members who
+      have read access to that specific bin via bin_access_clause(user_id).
+    """
+    if workspace_id is None:
+        return and_(DigestSchedule.workspace_id.is_(None), DigestSchedule.created_by == user_id)
+
+    accessible_bin_exists = (
+        select(Bin.id)
+        .where(Bin.id == DigestSchedule.bin_id, bin_access_clause(user_id))
+        .correlate(DigestSchedule)
+        .exists()
+    )
+    return and_(
+        DigestSchedule.workspace_id == workspace_id,
+        or_(
+            and_(DigestSchedule.bin_id.is_(None), DigestSchedule.created_by == user_id),
+            and_(DigestSchedule.bin_id.is_not(None), accessible_bin_exists),
+        ),
+    )
+
+
 async def _load_schedule_for_user(
     session: AsyncSession,
     *,
@@ -119,6 +147,7 @@ async def _load_schedule_for_user(
     user: User,
     workspace_id: UUID | None,
     write: bool = False,
+    for_update: bool = False,
 ) -> DigestSchedule:
     is_admin = False
     if workspace_id is not None:
@@ -127,14 +156,24 @@ async def _load_schedule_for_user(
         if write and member.role == "viewer":
             raise ForbiddenError(message="Workspace viewers cannot manage digest schedules.")
 
-    schedule = await session.scalar(
+    stmt = (
         select(DigestSchedule)
-        .where(DigestSchedule.id == schedule_id)
+        .where(
+            DigestSchedule.id == schedule_id,
+            _schedule_visibility_clause(user.id, workspace_id),
+        )
         .options(selectinload(DigestSchedule.bin))
     )
+    if for_update and isinstance(session, AsyncSession):
+        stmt = stmt.with_for_update(of=DigestSchedule)
+
+    schedule = await session.scalar(stmt)
     if schedule is None or schedule.workspace_id != workspace_id:
         raise NotFoundError(message="Digest schedule not found")
     if workspace_id is None and schedule.created_by != user.id:
+        raise NotFoundError(message="Digest schedule not found")
+    # For bin_id=None schedules in a workspace, only the creator can modify/trigger (never another admin).
+    if schedule.bin_id is None and schedule.created_by != user.id:
         raise NotFoundError(message="Digest schedule not found")
     if write and workspace_id is not None and schedule.created_by != user.id and not is_admin:
         raise ForbiddenError(message="Only the creator or a workspace admin can modify this digest schedule.")
@@ -153,13 +192,8 @@ async def list_digest_schedules(
         member = await require_workspace_member(session, workspace_id, current_user.id)
         is_admin = member.role in {"owner", "admin"}
         is_viewer = member.role == "viewer"
-        stmt = select(DigestSchedule).where(DigestSchedule.workspace_id == workspace_id)
-    else:
-        stmt = select(DigestSchedule).where(
-            DigestSchedule.workspace_id.is_(None),
-            DigestSchedule.created_by == current_user.id,
-        )
 
+    stmt = select(DigestSchedule).where(_schedule_visibility_clause(current_user.id, workspace_id))
     schedules = list(
         await session.scalars(
             stmt.options(selectinload(DigestSchedule.bin)).order_by(DigestSchedule.created_at.desc())
@@ -168,7 +202,11 @@ async def list_digest_schedules(
     return [
         _serialize_schedule(
             s,
-            can_manage=(not is_viewer) and (workspace_id is None or is_admin or s.created_by == current_user.id),
+            can_manage=(not is_viewer)
+            and (
+                s.created_by == current_user.id
+                or (workspace_id is not None and is_admin and s.bin_id is not None)
+            ),
         )
         for s in schedules
     ]
@@ -303,8 +341,9 @@ async def trigger_digest_run(
         user=current_user,
         workspace_id=workspace_id,
         write=True,
+        for_update=True,
     )
-    if schedule.last_run_status in {DigestRunStatus.QUEUED.value, DigestRunStatus.RUNNING.value}:
+    if is_schedule_in_flight(schedule):
         raise AppError(
             status_code=409,
             code="digest_in_progress",
@@ -343,15 +382,12 @@ async def list_digest_runs(
 ) -> list[DigestRunResponse]:
     if workspace_id is not None:
         await require_workspace_member(session, workspace_id, current_user.id)
-        sched_filter = DigestSchedule.workspace_id == workspace_id
-    else:
-        sched_filter = (DigestSchedule.workspace_id.is_(None)) & (DigestSchedule.created_by == current_user.id)
 
     runs = list(
         await session.scalars(
             select(DigestRun)
             .join(DigestSchedule, DigestSchedule.id == DigestRun.schedule_id)
-            .where(sched_filter)
+            .where(_schedule_visibility_clause(current_user.id, workspace_id))
             .options(selectinload(DigestRun.schedule))
             .order_by(DigestRun.created_at.desc())
             .limit(30)
@@ -372,12 +408,18 @@ async def export_digest_run_markdown(
 
     run = await session.scalar(
         select(DigestRun)
-        .where(DigestRun.id == run_id)
+        .join(DigestSchedule, DigestSchedule.id == DigestRun.schedule_id)
+        .where(
+            DigestRun.id == run_id,
+            _schedule_visibility_clause(current_user.id, workspace_id),
+        )
         .options(selectinload(DigestRun.schedule))
     )
     if run is None or run.schedule is None or run.schedule.workspace_id != workspace_id:
         raise NotFoundError(message="Digest run not found")
     if workspace_id is None and run.schedule.created_by != current_user.id:
+        raise NotFoundError(message="Digest run not found")
+    if run.schedule.bin_id is None and run.schedule.created_by != current_user.id:
         raise NotFoundError(message="Digest run not found")
 
     filename = f"digest-{run.id.hex[:10]}.md"

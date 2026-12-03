@@ -25,8 +25,21 @@ logger = logging.getLogger(__name__)
 _BACKGROUND_DIGEST_TASKS: set[asyncio.Task[object]] = set()
 
 
+_STALE_RUN_TIMEOUT = timedelta(minutes=30)
+
+
 def _cadence_interval(cadence: DigestCadence) -> timedelta:
     return timedelta(days=7) if cadence == DigestCadence.WEEKLY else timedelta(hours=24)
+
+
+def is_schedule_in_flight(schedule: DigestSchedule, *, now: datetime | None = None) -> bool:
+    if schedule.last_run_status not in {DigestRunStatus.QUEUED.value, DigestRunStatus.RUNNING.value}:
+        return False
+    reference = now or datetime.now(UTC)
+    updated = getattr(schedule, "updated_at", None)
+    if updated is not None and updated <= (reference - _STALE_RUN_TIMEOUT):
+        return False
+    return True
 
 
 async def find_due_digest_schedule_ids(
@@ -42,7 +55,7 @@ async def find_due_digest_schedule_ids(
     )
     due: list[UUID] = []
     for schedule in schedules:
-        if schedule.last_run_status in {DigestRunStatus.QUEUED.value, DigestRunStatus.RUNNING.value}:
+        if is_schedule_in_flight(schedule, now=reference):
             continue
         interval = _cadence_interval(schedule.cadence)
         if schedule.last_run_at is None or schedule.last_run_at <= (reference - interval):
@@ -135,9 +148,12 @@ async def run_digest(
 
     schedule.last_run_status = DigestRunStatus.RUNNING.value
     await session.flush()
+    persisted_run_id = digest_run.id
+    run_was_precreated = run_id is not None
 
     try:
         window_end = reference
+        is_first_run = schedule.last_run_at is None
         window_start = schedule.last_run_at or (reference - _cadence_interval(schedule.cadence))
 
         ws_clause = (
@@ -153,13 +169,15 @@ async def run_digest(
 
         items_with_bins: list[tuple[Item, str]] = []
         if bin_titles:
+            lower_bound = Item.updated_at >= window_start if is_first_run else Item.updated_at > window_start
             items = list(
                 await session.scalars(
                     select(Item)
                     .where(
                         Item.bin_id.in_(list(bin_titles.keys())),
                         Item.deleted_at.is_(None),
-                        Item.updated_at >= window_start,
+                        lower_bound,
+                        Item.updated_at <= window_end,
                     )
                     .order_by(Item.updated_at.desc())
                     .limit(50)
@@ -185,7 +203,7 @@ async def run_digest(
         digest_run.error_message = None
         digest_run.completed_at = completed_at
 
-        schedule.last_run_at = completed_at
+        schedule.last_run_at = window_end
         schedule.last_run_status = DigestRunStatus.SUCCEEDED.value
         await session.commit()
         return digest_run
@@ -197,8 +215,8 @@ async def run_digest(
             await session.rollback()
             refreshed_sched = await session.scalar(select(DigestSchedule).where(DigestSchedule.id == schedule_id))
             refreshed_run = (
-                await session.scalar(select(DigestRun).where(DigestRun.id == digest_run.id))
-                if digest_run.id is not None
+                await session.scalar(select(DigestRun).where(DigestRun.id == persisted_run_id))
+                if run_was_precreated and persisted_run_id is not None
                 else None
             )
             if refreshed_sched is not None:
@@ -208,6 +226,17 @@ async def run_digest(
                 refreshed_run.error_message = safe_msg
                 refreshed_run.completed_at = failed_at
                 digest_run = refreshed_run
+            else:
+                failed_run = DigestRun(
+                    schedule_id=schedule_id,
+                    status=DigestRunStatus.FAILED,
+                    trigger=trigger,
+                    error_message=safe_msg,
+                    started_at=reference,
+                    completed_at=failed_at,
+                )
+                session.add(failed_run)
+                digest_run = failed_run
             await session.commit()
         else:
             schedule.last_run_status = DigestRunStatus.FAILED.value

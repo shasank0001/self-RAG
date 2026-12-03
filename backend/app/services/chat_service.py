@@ -203,14 +203,16 @@ async def prepare_chat_turn(
                     ProviderMessage(role=row.role.value, content=row.content.strip())
                 )
         try:
-            memory_context = await recall_relevant_memories(
-                session,
-                user_id=current_user.id,
-                workspace_id=getattr(chat_session, "workspace_id", None),
-                query=user_message,
-                top_k=5,
-            )
+            async with session.begin_nested():
+                memory_context = await recall_relevant_memories(
+                    session,
+                    user_id=current_user.id,
+                    workspace_id=getattr(chat_session, "workspace_id", None),
+                    query=user_message,
+                    top_k=5,
+                )
         except Exception:  # noqa: BLE001
+            logger.warning("Memory recall failed during prepare_chat_turn", exc_info=True)
             memory_context = []
 
     session.add(

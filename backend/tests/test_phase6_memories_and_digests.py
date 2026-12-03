@@ -46,6 +46,10 @@ def test_memory_extraction_captures_preferences_and_blocks_secrets() -> None:
     )
     assert secret_candidates == []
     assert contains_secret_like_content("Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9") is True
+    assert contains_secret_like_content("sk-proj-abc1234567890_XYZ987654321") is True
+    assert contains_secret_like_content("sk-ant-api03-abcdef1234567890xyz") is True
+    assert contains_secret_like_content("AKIAIOSFODNN7EXAMPLE") is True
+    assert contains_secret_like_content("ghp_1234567890abcdef1234567890abcdef1234") is True
 
 
 @pytest.mark.asyncio
@@ -301,3 +305,14 @@ def test_celery_phase6_routes_and_beat_schedule() -> None:
     assert routes["app.worker.tasks.schedule_due_digests"] == {"queue": "digests"}
     assert routes["app.worker.tasks.extract_turn_memories_task"] == {"queue": "default"}
     assert "schedule-due-digests" in celery_app.conf.beat_schedule
+
+
+def test_stale_digest_schedule_recovers_after_timeout() -> None:
+    from app.services.digests import is_schedule_in_flight
+
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    fresh = SimpleNamespace(last_run_status="running", updated_at=now - timedelta(minutes=5))
+    stale = SimpleNamespace(last_run_status="running", updated_at=now - timedelta(minutes=45))
+    assert is_schedule_in_flight(fresh, now=now) is True  # type: ignore[arg-type]
+    assert is_schedule_in_flight(stale, now=now) is False  # type: ignore[arg-type]
+
