@@ -20,6 +20,8 @@ export type SendMessageArgs = {
   binIds: string[];
   retrievalFilters?: RetrievalFilters;
   cursor?: string | null;
+  delegatePeerId?: string | null;
+  approveDelegation?: boolean;
 };
 
 function compactRetrievalFilters(
@@ -112,7 +114,15 @@ export function useChatStream() {
   );
 
   const sendMessage = useCallback(
-    async ({ sessionId, message, binIds, retrievalFilters, cursor }: SendMessageArgs) => {
+    async ({
+      sessionId,
+      message,
+      binIds,
+      retrievalFilters,
+      cursor,
+      delegatePeerId,
+      approveDelegation,
+    }: SendMessageArgs) => {
       const normalizedFilters = compactRetrievalFilters(retrievalFilters);
       operationControllerRef.current?.abort();
       const controller = new AbortController();
@@ -231,6 +241,8 @@ export function useChatStream() {
               bin_ids: activeCursor ? undefined : binIds,
               retrieval_filters: activeCursor ? undefined : normalizedFilters,
               cursor: activeCursor ?? undefined,
+              delegate_peer_id: activeCursor ? undefined : (delegatePeerId ?? undefined),
+              approve_delegation: activeCursor ? undefined : (approveDelegation || undefined),
             },
             {
               onThinking: (payload, eventCursor) => {

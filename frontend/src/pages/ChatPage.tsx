@@ -9,6 +9,7 @@ import { RetrievalModeBadge } from "@/components/RetrievalModeBadge";
 import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
 import { ThinkingPanel } from "@/components/ThinkingPanel";
 import { apiFetch } from "@/lib/api/client";
+import type { A2APeerRecord } from "@/types/a2a";
 import type { Citation, RetrievalFilters, RetrievalSourceType } from "@/types/chat";
 import type { MemoryRecord } from "@/types/memoriesAndDigests";
 import {
@@ -32,6 +33,7 @@ export function ChatPage() {
   const [sourceTypeFilter, setSourceTypeFilter] = useState<"" | RetrievalSourceType>("");
   const [fileExtFilter, setFileExtFilter] = useState("");
   const [sourceNameFilter, setSourceNameFilter] = useState("");
+  const [selectedPeerId, setSelectedPeerId] = useState<string>("");
   const [previewTarget, setPreviewTarget] = useState<{
     binId: string;
     itemId: string;
@@ -52,6 +54,18 @@ export function ChatPage() {
         ? memoriesQuery.data.filter((item) => item?.enabled).length
         : 0,
     [memoriesQuery.data],
+  );
+  const peersQuery = useQuery({
+    queryKey: ["a2a-peers-chat"],
+    queryFn: () => apiFetch<A2APeerRecord[]>("/api/v1/a2a/peers"),
+    retry: false,
+  });
+  const enabledPeers = useMemo(
+    () =>
+      Array.isArray(peersQuery.data)
+        ? peersQuery.data.filter((peer) => peer?.enabled)
+        : [],
+    [peersQuery.data],
   );
   const sessionQuery = useSession(sessionId);
   const messagesQuery = useSessionMessages(sessionId);
@@ -190,10 +204,28 @@ export function ChatPage() {
         message: trimmed,
         binIds: selectedBinIds,
         retrievalFilters: activeRetrievalFilters,
+        delegatePeerId: selectedPeerId || null,
       });
     } catch (error) {
       const payload = toStreamError(error);
       useChatStore.getState().markError(payload);
+    }
+  };
+
+  const onApproveDelegation = async (peerId: string, originalMessage: string) => {
+    const targetSessionId = sessionId ?? activeSessionId;
+    if (!targetSessionId || !originalMessage.trim()) return;
+    try {
+      await sendMessage({
+        sessionId: targetSessionId,
+        message: originalMessage,
+        binIds: selectedBinIds,
+        retrievalFilters: activeRetrievalFilters,
+        delegatePeerId: peerId,
+        approveDelegation: true,
+      });
+    } catch (error) {
+      useChatStore.getState().markError(toStreamError(error));
     }
   };
 
@@ -295,6 +327,25 @@ export function ChatPage() {
               ) : null}
             </summary>
             <div className="chat-filter-fields">
+              {enabledPeers.length > 0 ? (
+                <label className="chat-filter-field">
+                  <span>Delegate to agent (A2A)</span>
+                  <select
+                    aria-label="Delegate to A2A agent"
+                    value={selectedPeerId}
+                    onChange={(event) => setSelectedPeerId(event.target.value)}
+                    disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
+                  >
+                    <option value="">None (local Self-RAG only)</option>
+                    {enabledPeers.map((peer) => (
+                      <option key={peer.id} value={peer.id}>
+                        {peer.name}
+                        {peer.require_approval ? " (HITL approval)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
               <label className="chat-filter-field">
                 <span>Source type</span>
                 <select
@@ -400,6 +451,40 @@ export function ChatPage() {
                 />
               ) : null}
               {message.role === "assistant" ? <MessageContent content={message.content} /> : <p>{message.content}</p>}
+              {message.role === "assistant" &&
+              typeof (message.provider_metadata as { a2a_approval_required?: unknown } | null)
+                ?.a2a_approval_required === "object" &&
+              (message.provider_metadata as { a2a_approval_required?: { peer_id?: string; peer_name?: string; original_message?: string } })
+                .a2a_approval_required?.peer_id ? (
+                <div className="a2a-hitl-card" role="region" aria-label="Agent delegation approval">
+                  <button
+                    type="button"
+                    className="bins-primary-button"
+                    disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
+                    onClick={() => {
+                      const req = (
+                        message.provider_metadata as {
+                          a2a_approval_required: {
+                            peer_id: string;
+                            peer_name: string;
+                            original_message: string;
+                          };
+                        }
+                      ).a2a_approval_required;
+                      void onApproveDelegation(req.peer_id, req.original_message);
+                    }}
+                  >
+                    Approve &amp; delegate to{" "}
+                    {
+                      (
+                        message.provider_metadata as {
+                          a2a_approval_required: { peer_name: string };
+                        }
+                      ).a2a_approval_required.peer_name
+                    }
+                  </button>
+                </div>
+              ) : null}
               {message.role === "assistant" ? (
                 <CitationPanel
                   citations={message.citationsNormalized}

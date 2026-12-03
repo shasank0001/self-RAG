@@ -298,39 +298,155 @@ async def a2a_endpoint(
             return _jsonrpc_err(req_id, code=code, message=exc.message)
 
     if method == "message/stream":
+        if not principal.has_scope("read"):
+            return _jsonrpc_err(req_id, code=-32000, message="Principal lacks read scope for A2A tasks.")
         try:
-            task = await _execute_a2a_message(session, principal=principal, params=params)
-            formatted = jsonable_encoder(_format_a2a_task(task))
+            prompt = _extract_message_text(params)
+            metadata = params.get("metadata") if isinstance(params.get("metadata"), dict) else {}
+            requested_bin_ids = _extract_optional_bin_ids(metadata)
+            filters = _extract_optional_filters(metadata)
+            context_id = str(params.get("contextId") or metadata.get("context_id") or uuid4().hex)[:128]
+            bins = await resolve_principal_bins(session, principal, requested_bin_ids=requested_bin_ids)
         except AppError as exc:
             code = -32602 if exc.code == "invalid_a2a_params" else -32000
             return _jsonrpc_err(req_id, code=code, message=exc.message)
 
+        selected_bins = _to_selected_bins(bins)
+        task = A2ATask(
+            id=uuid4(),
+            context_id=context_id,
+            user_id=principal.user_id,
+            workspace_id=principal.workspace_id,
+            state="working",
+            input_text=prompt,
+            result_json={"bin_ids_used": [str(b.id) for b in bins]},
+        )
+        session.add(task)
+        await session.flush()
+
         async def event_stream() -> AsyncIterator[str]:
+            task_id_str = str(task.id)
             working_evt = {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "kind": "status-update",
-                    "taskId": formatted["id"],
-                    "contextId": formatted["contextId"],
+                    "taskId": task_id_str,
+                    "contextId": task.context_id,
                     "status": {"state": "working"},
                     "final": False,
                 },
             }
             yield f"data: {json.dumps(working_evt)}\n\n"
 
-            for artifact in formatted.get("artifacts", []):
-                art_evt = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "kind": "artifact-update",
-                        "taskId": formatted["id"],
-                        "contextId": formatted["contextId"],
-                        "artifact": artifact,
-                    },
-                }
-                yield f"data: {json.dumps(art_evt)}\n\n"
+            from app.pipeline.graph import invoke_knowledge_search as _default_invoke_knowledge_search
+            from app.pipeline.graph import stream_self_rag_graph
+
+            use_live_graph = bool(selected_bins) and (invoke_knowledge_search is _default_invoke_knowledge_search)
+            live_streamed_tokens = False
+
+            try:
+                if not selected_bins:
+                    search_result: dict[str, Any] = {
+                        "answer": "No indexed knowledge bins are available in your authorized scope to answer this request.",
+                        "retrieval_mode": "grounded",
+                        "citations": [],
+                        "bin_ids_used": [],
+                        "error": None,
+                    }
+                elif use_live_graph:
+                    runtime = build_graph_runtime()
+                    last_values: dict[str, Any] | None = None
+                    stream_kwargs: dict[str, Any] = {
+                        "runtime": runtime,
+                        "user_query": prompt,
+                        "selected_bins": selected_bins,
+                    }
+                    if filters is not None:
+                        stream_kwargs["retrieval_filters"] = filters
+
+                    async for mode, data in stream_self_rag_graph(**stream_kwargs):
+                        if mode == "values" and isinstance(data, dict):
+                            last_values = data
+                        elif mode == "custom" and isinstance(data, dict) and data.get("type") == "token" and data.get("text"):
+                            live_streamed_tokens = True
+                            delta_evt = {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "kind": "artifact-update",
+                                    "taskId": task_id_str,
+                                    "contextId": task.context_id,
+                                    "append": True,
+                                    "artifact": {
+                                        "artifactId": f"{task_id_str}-answer",
+                                        "name": "knowledge_answer",
+                                        "parts": [{"kind": "text", "text": str(data["text"])}],
+                                    },
+                                },
+                            }
+                            yield f"data: {json.dumps(delta_evt)}\n\n"
+
+                    final_state = last_values or {}
+                    search_result = {
+                        "answer": str(final_state.get("final_answer") or ""),
+                        "retrieval_mode": str(final_state.get("retrieval_mode") or "grounded"),
+                        "citations": final_state.get("citations") or [],
+                        "bin_ids_used": [str(b.bin_id) for b in selected_bins],
+                        "error": final_state.get("error"),
+                    }
+                else:
+                    runtime = build_graph_runtime()
+                    search_result = await invoke_knowledge_search(
+                        runtime=runtime,
+                        query=prompt,
+                        selected_bins=selected_bins,
+                        retrieval_filters=filters,
+                    )
+
+                if search_result.get("error"):
+                    task.state = "failed"
+                    task.error_message = str(search_result["error"].get("message") or "Self-RAG execution failed.")
+                    task.result_json = jsonable_encoder(search_result)
+                else:
+                    task.state = "completed"
+                    task.result_json = jsonable_encoder(search_result)
+            except AppError as exc:
+                task.state = "failed"
+                task.error_message = exc.message
+            except Exception:  # noqa: BLE001
+                logger.exception("Unexpected error during streaming A2A execution")
+                task.state = "failed"
+                task.error_message = "Internal error executing A2A task."
+
+            if principal.workspace_id is not None:
+                audit(
+                    session,
+                    principal.workspace_id,
+                    principal.user_id,
+                    "a2a.task_completed",
+                    "a2a_task",
+                    task.id,
+                    actor=principal.actor_label,
+                    state=task.state,
+                    bin_count=len(selected_bins),
+                )
+            await session.commit()
+
+            formatted = jsonable_encoder(_format_a2a_task(task))
+            if not live_streamed_tokens:
+                for artifact in formatted.get("artifacts", []):
+                    art_evt = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "kind": "artifact-update",
+                            "taskId": formatted["id"],
+                            "contextId": formatted["contextId"],
+                            "artifact": artifact,
+                        },
+                    }
+                    yield f"data: {json.dumps(art_evt)}\n\n"
 
             final_evt = {
                 "jsonrpc": "2.0",

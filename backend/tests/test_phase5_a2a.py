@@ -345,3 +345,113 @@ def test_a2a_peers_crud_and_human_in_the_loop_approval(monkeypatch) -> None:
         assert ok.status_code == 200
         assert "pgvector 0.8" in ok.json()["text"]
         assert [a.action for a in audits] == ["a2a_peer.created", "a2a_peer.delegated"]
+
+
+@pytest.mark.asyncio
+async def test_chat_a2a_delegation_requires_hitl_approval_then_emits_handoff(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.api.v1.routes import chat as chat_routes
+    from app.a2a import chat_delegation
+    from app.pipeline.state import GraphState
+
+    user_id = uuid4()
+    session_id = uuid4()
+    peer_id = uuid4()
+    peer = A2APeer(
+        id=peer_id,
+        workspace_id=None,
+        created_by=user_id,
+        name="Companion Analyst",
+        agent_card_url="http://companion-agent:8010/.well-known/agent.json",
+        endpoint_url="http://companion-agent:8010/a2a",
+        enabled=True,
+        require_approval=True,
+    )
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def add(self, _obj):
+            return None
+
+        async def commit(self):
+            return None
+
+    async def fake_require_owner(_session, *, session_id, owner_user_id):
+        return SimpleNamespace(id=session_id, workspace_id=None, last_active_bin_ids=[])
+
+    async def fake_prepare(_session, **_kwargs):
+        return SimpleNamespace(
+            chat_session=SimpleNamespace(id=session_id, workspace_id=None),
+            graph_runtime=SimpleNamespace(checkpointer=None),
+            selected_bin_ids=[],
+            selected_bins=[],
+            conversation_history=[],
+            memory_context=[],
+        )
+
+    captured_memories: list[str] = []
+
+    async def fake_graph(**kwargs):
+        captured_memories.extend(kwargs.get("memory_context") or [])
+        yield "values", GraphState(
+            user_query="Analyze Q4",
+            final_answer="Synthesized with Companion Analyst.",
+        ).model_dump(mode="json")
+
+    monkeypatch.setattr(chat_routes, "SessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(chat_routes, "require_session_owner", fake_require_owner)
+    monkeypatch.setattr(chat_routes, "prepare_chat_turn", fake_prepare)
+    monkeypatch.setattr(chat_routes, "persist_chat_turn_result", AsyncMock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(chat_routes, "stream_self_rag_graph", fake_graph)
+    monkeypatch.setattr(chat_delegation, "load_accessible_peer_for_chat", AsyncMock(return_value=peer))
+    monkeypatch.setattr(
+        chat_delegation,
+        "execute_chat_peer_delegation",
+        AsyncMock(
+            return_value=chat_delegation.ChatDelegationOutcome(
+                peer_id=peer_id,
+                peer_name="Companion Analyst",
+                status="ok",
+                text="Action items: ship HNSW index and verify recall.",
+                summary="Action items: ship HNSW index and verify recall.",
+            )
+        ),
+    )
+
+    # 1. Without approve_delegation -> HITL approval prompt returned cleanly
+    unapproved = await chat_routes.create_chat_turn(
+        session_id=session_id,
+        payload=chat_routes.ChatTurnRequest(
+            message="Analyze Q4",
+            delegate_peer_id=peer_id,
+            approve_delegation=False,
+        ),
+        current_user=SimpleNamespace(id=user_id, clerk_user_id="u1", email="u1@example.com"),  # type: ignore[arg-type]
+        last_event_id=None,
+    )
+    unapproved_raw = "".join([p.decode() if isinstance(p, bytes) else p async for p in unapproved.body_iterator])
+    assert "awaiting_approval" in unapproved_raw
+    assert "a2a_approval_required" in unapproved_raw
+
+    # 2. With approve_delegation=True -> emits tool_call, agent_handoff, tool_result and feeds into graph
+    approved = await chat_routes.create_chat_turn(
+        session_id=session_id,
+        payload=chat_routes.ChatTurnRequest(
+            message="Analyze Q4",
+            delegate_peer_id=peer_id,
+            approve_delegation=True,
+        ),
+        current_user=SimpleNamespace(id=user_id, clerk_user_id="u1", email="u1@example.com"),  # type: ignore[arg-type]
+        last_event_id=None,
+    )
+    approved_raw = "".join([p.decode() if isinstance(p, bytes) else p async for p in approved.body_iterator])
+    assert "event: tool_call" in approved_raw
+    assert "event: agent_handoff" in approved_raw
+    assert "event: tool_result" in approved_raw
+    assert any("External A2A Agent 'Companion Analyst'" in m for m in captured_memories)

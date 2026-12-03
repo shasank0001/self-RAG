@@ -65,6 +65,8 @@ class ChatTurnRequest(BaseModel):
     bin_ids: list[UUID] | None = Field(default=None, max_length=500)
     cursor: str | None = Field(default=None, max_length=200)
     retrieval_filters: RetrievalFilters | None = None
+    delegate_peer_id: UUID | None = None
+    approve_delegation: bool = False
 
 
 class ChatTurnResponse(BaseModel):
@@ -565,7 +567,158 @@ async def create_chat_turn(
                     history = getattr(prepared_turn, "conversation_history", [])
                     if history:
                         stream_kwargs["conversation_history"] = history
-                    memories = getattr(prepared_turn, "memory_context", [])
+                    memories = list(getattr(prepared_turn, "memory_context", []))
+                    if payload.delegate_peer_id is not None:
+                        from app.a2a.chat_delegation import (
+                            execute_chat_peer_delegation,
+                            load_accessible_peer_for_chat,
+                        )
+
+                        peer = await load_accessible_peer_for_chat(
+                            stream_session,
+                            peer_id=payload.delegate_peer_id,
+                            user_id=current_user_id,
+                            workspace_id=getattr(prepared_turn.chat_session, "workspace_id", None),
+                        )
+                        if peer.require_approval and not payload.approve_delegation:
+                            handoff_event = StreamEvent(
+                                id=f"{assistant_message_id}:{next_sequence}",
+                                event="agent_handoff",
+                                data={
+                                    "id": f"a2a-approval-{peer.id}",
+                                    "agent_name": peer.name,
+                                    "status": "awaiting_approval",
+                                    "detail": f"Approval required before sending this request to {peer.name}.",
+                                },
+                                ts=_now_iso(),
+                            )
+                            next_sequence += 1
+                            streamed_events.append(handoff_event)
+                            yield _encode_sse(handoff_event)
+
+                            approval_prompt = (
+                                f"Approval required before delegating this request to external A2A agent **{peer.name}**. "
+                                "Click **Approve & delegate** below to confirm."
+                            )
+                            done_event = StreamEvent(
+                                id=f"{assistant_message_id}:{next_sequence}",
+                                event="done",
+                                data={
+                                    "message_id": str(assistant_message_id),
+                                    "session_id": str(session_id),
+                                    "content": approval_prompt,
+                                    "retrieval_mode": "parametric",
+                                    "citations": [],
+                                    "bin_ids_used": [str(bid) for bid in prepared_turn.selected_bin_ids],
+                                    "provider_metadata": {
+                                        "a2a_approval_required": {
+                                            "peer_id": str(peer.id),
+                                            "peer_name": peer.name,
+                                            "original_message": payload.message,
+                                        },
+                                        "stream": {
+                                            "events": [item.model_dump(mode="json") for item in streamed_events],
+                                            "status": "completed",
+                                        },
+                                    },
+                                    "prompt_versions": {},
+                                },
+                                ts=_now_iso(),
+                            )
+                            streamed_events.append(done_event)
+                            assistant_record.content = approval_prompt
+                            assistant_record.retrieval_mode = RetrievalMode.PARAMETRIC
+                            assistant_record.citations = []
+                            assistant_record.provider_metadata = done_event.data["provider_metadata"]
+                            await stream_session.commit()
+                            yield _encode_sse(done_event)
+                            return
+
+                        call_id = f"a2a-{uuid4().hex[:10]}"
+                        tool_call_event = StreamEvent(
+                            id=f"{assistant_message_id}:{next_sequence}",
+                            event="tool_call",
+                            data={
+                                "id": call_id,
+                                "name": f"a2a:{peer.name}",
+                                "arguments": {"peer": peer.name, "prompt": payload.message[:200]},
+                            },
+                            ts=_now_iso(),
+                        )
+                        next_sequence += 1
+                        streamed_events.append(tool_call_event)
+                        handoff_start = StreamEvent(
+                            id=f"{assistant_message_id}:{next_sequence}",
+                            event="agent_handoff",
+                            data={
+                                "id": call_id,
+                                "agent_name": peer.name,
+                                "status": "running",
+                                "detail": f"Delegating query to {peer.name}…",
+                            },
+                            ts=_now_iso(),
+                        )
+                        next_sequence += 1
+                        streamed_events.append(handoff_start)
+                        assistant_record.provider_metadata = {
+                            "stream": {
+                                "events": [item.model_dump(mode="json") for item in streamed_events],
+                                "status": "running",
+                            }
+                        }
+                        await stream_session.commit()
+                        yield _encode_sse(tool_call_event)
+                        yield _encode_sse(handoff_start)
+
+                        outcome = await execute_chat_peer_delegation(
+                            stream_session,
+                            peer=peer,
+                            user_id=current_user_id,
+                            workspace_id=getattr(prepared_turn.chat_session, "workspace_id", None),
+                            prompt=payload.message,
+                            settings=settings,
+                        )
+                        tool_res_event = StreamEvent(
+                            id=f"{assistant_message_id}:{next_sequence}",
+                            event="tool_result",
+                            data={
+                                "id": call_id,
+                                "name": f"a2a:{peer.name}",
+                                "status": outcome.status,
+                                "summary": outcome.summary,
+                            },
+                            ts=_now_iso(),
+                        )
+                        next_sequence += 1
+                        streamed_events.append(tool_res_event)
+                        handoff_end = StreamEvent(
+                            id=f"{assistant_message_id}:{next_sequence}",
+                            event="agent_handoff",
+                            data={
+                                "id": f"{call_id}-done",
+                                "agent_name": peer.name,
+                                "status": "completed" if outcome.status == "ok" else "failed",
+                                "detail": outcome.summary,
+                            },
+                            ts=_now_iso(),
+                        )
+                        next_sequence += 1
+                        streamed_events.append(handoff_end)
+                        assistant_record.provider_metadata = {
+                            "stream": {
+                                "events": [item.model_dump(mode="json") for item in streamed_events],
+                                "status": "running",
+                            }
+                        }
+                        await stream_session.commit()
+                        yield _encode_sse(tool_res_event)
+                        yield _encode_sse(handoff_end)
+
+                        if outcome.status == "ok" and outcome.text:
+                            memories.append(
+                                f"[External A2A Agent '{peer.name}' Response] {outcome.text[:1500]}"
+                            )
+
                     if memories:
                         stream_kwargs["memory_context"] = memories
                     if payload.retrieval_filters and not payload.retrieval_filters.is_empty():
