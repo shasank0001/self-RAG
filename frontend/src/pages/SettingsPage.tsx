@@ -4,6 +4,8 @@ import { A2APeersPanel } from "@/components/A2APeersPanel";
 import { ApiKeysMcpPanel } from "@/components/ApiKeysMcpPanel";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ConnectorSourcesPanel } from "@/components/ConnectorSourcesPanel";
+import { DigestsPanel } from "@/components/DigestsPanel";
+import { MemoriesPanel } from "@/components/MemoriesPanel";
 import { apiFetch } from "@/lib/api/client";
 import { useWorkspace, type Workspace } from "@/lib/workspace/context";
 import type { Activity, Group, Invitation, Member } from "@/types/workspace";
@@ -114,11 +116,13 @@ export function SettingsPage() {
               "Sources",
               "API & MCP",
               "Agents (A2A)",
+              "Memories",
+              "Digests",
               "People",
               "Departments & projects",
               ...(admin ? ["Activity"] : []),
             ]
-          : ["Workspace", "Sources", "API & MCP", "Agents (A2A)"]
+          : ["Workspace", "Sources", "API & MCP", "Agents (A2A)", "Memories", "Digests"]
         ).map((label) => (
           <button
             key={label}
@@ -147,6 +151,8 @@ export function SettingsPage() {
       {tab === "Sources" ? <ConnectorSourcesPanel /> : null}
       {tab === "API & MCP" ? <ApiKeysMcpPanel /> : null}
       {tab === "Agents (A2A)" ? <A2APeersPanel /> : null}
+      {tab === "Memories" ? <MemoriesPanel /> : null}
+      {tab === "Digests" ? <DigestsPanel /> : null}
       {tab === "Workspace" ? (
         <div className="company-two-column">
           <article className="bin-workbench-card">
