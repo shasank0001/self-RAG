@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { CitationPanel } from "@/components/CitationPanel";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { MessageContent } from "@/components/MessageContent";
+import { CopyTextButton, MessageContent } from "@/components/MessageContent";
 import { RetrievalModeBadge } from "@/components/RetrievalModeBadge";
 import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
 import { ThinkingPanel } from "@/components/ThinkingPanel";
@@ -20,10 +20,17 @@ export function HistoryPage() {
   } | null>(null);
   const [pendingDelete, setPendingDelete] = useState<SessionListItem | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [historyQuery, setHistoryQuery] = useState("");
   const history = useHistoryList();
   const detail = useSessionMessages(sessionId);
   const messages = useMessageViewModel(detail.data);
   const deleteSession = useDeleteSession();
+
+  const filteredHistory = useMemo(() => {
+    const q = historyQuery.trim().toLowerCase();
+    if (!q) return history.items;
+    return history.items.filter((item) => item.title.toLowerCase().includes(q));
+  }, [history.items, historyQuery]);
 
   const selected = useMemo(() => history.items.find((item) => item.id === sessionId), [history.items, sessionId]);
 
@@ -48,6 +55,14 @@ export function HistoryPage() {
       <aside className="history-sidebar">
         <h2>History</h2>
         <p className="history-note">Read-only transcript view.</p>
+        <input
+          type="search"
+          className="history-search-input"
+          aria-label="Search saved conversations"
+          placeholder="Filter conversations..."
+          value={historyQuery}
+          onChange={(event) => setHistoryQuery(event.target.value)}
+        />
         {history.error ? (
           <p role="alert" className="bins-inline-error">
             {history.error.message}
@@ -58,12 +73,19 @@ export function HistoryPage() {
             {deleteError}
           </p>
         ) : null}
-        {history.isLoading ? <p className="bins-subtitle">Loading conversations…</p> : null}
-        {!history.isLoading && !history.error && history.items.length === 0 ? (
-          <p className="bins-subtitle">No saved conversations yet.</p>
+        {history.isLoading ? (
+          <div className="route-loading-skeleton" aria-busy="true">
+            <div className="skeleton-bar skeleton-line" />
+            <div className="skeleton-bar skeleton-line short" />
+          </div>
+        ) : null}
+        {!history.isLoading && !history.error && filteredHistory.length === 0 ? (
+          <p className="bins-subtitle">
+            {historyQuery.trim() ? "No matching conversations." : "No saved conversations yet."}
+          </p>
         ) : null}
         <div className="history-list">
-          {history.items.map((item) => (
+          {filteredHistory.map((item) => (
             <article key={item.id} className={sessionId === item.id ? "history-item is-active" : "history-item"}>
               <Link to={`/history/${item.id}`}>
                 <strong>{item.title}</strong>
@@ -107,7 +129,12 @@ export function HistoryPage() {
                 >
                   <header className="message-meta">
                     <strong>{message.role === "assistant" ? "Assistant" : "You"}</strong>
-                    {message.role === "assistant" ? <RetrievalModeBadge mode={message.retrieval_mode} /> : null}
+                    <div className="message-meta-actions">
+                      {message.role === "assistant" ? <RetrievalModeBadge mode={message.retrieval_mode} /> : null}
+                      {message.role === "assistant" && message.content ? (
+                        <CopyTextButton text={message.content} />
+                      ) : null}
+                    </div>
                   </header>
                   {message.role === "assistant" ? (
                     <ThinkingPanel

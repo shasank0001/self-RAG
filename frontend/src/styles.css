@@ -2045,3 +2045,57 @@ button.bin-card:hover {
 .skeleton-line.short {
   width: 55%;
 }
+
+.message-meta-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.message-copy-button,
+.code-copy-button {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.22rem 0.55rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background: var(--surface-strong);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.message-copy-button:hover,
+.code-copy-button:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.code-block-wrap {
+  position: relative;
+}
+
+.code-block-wrap .code-copy-button {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.5rem;
+  z-index: 1;
+}
+
+.history-search-input {
+  width: 100%;
+  padding: 0.5rem 0.7rem;
+  margin-bottom: 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-strong);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.86rem;
+}
+
+.bin-file-picker.is-dragging {
+  border: 2px dashed var(--accent);
+  border-radius: 12px;
+  padding: 0.75rem;
+  background: color-mix(in srgb, var(--accent-soft) 50%, white 50%);
+}

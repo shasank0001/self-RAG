@@ -4,7 +4,7 @@ import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 
 import { BinPicker } from "@/components/BinPicker";
 import { CitationPanel } from "@/components/CitationPanel";
-import { MessageContent } from "@/components/MessageContent";
+import { CopyTextButton, MessageContent } from "@/components/MessageContent";
 import { RetrievalModeBadge } from "@/components/RetrievalModeBadge";
 import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
 import { ThinkingPanel } from "@/components/ThinkingPanel";
@@ -442,7 +442,12 @@ export function ChatPage() {
             >
               <header className="message-meta">
                 <strong>{message.role === "assistant" ? "Assistant" : "You"}</strong>
-                {message.role === "assistant" ? <RetrievalModeBadge mode={message.retrieval_mode} /> : null}
+                <div className="message-meta-actions">
+                  {message.role === "assistant" ? <RetrievalModeBadge mode={message.retrieval_mode} /> : null}
+                  {message.role === "assistant" && message.content ? (
+                    <CopyTextButton text={message.content} />
+                  ) : null}
+                </div>
               </header>
               {message.role === "assistant" ? (
                 <ThinkingPanel

@@ -60,6 +60,7 @@ export function BinListPage() {
   const [binTitle, setBinTitle] = useState("");
   const [binDescription, setBinDescription] = useState("");
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [uploadErrors, setUploadErrors] = useState<string[]>([]);
   const [recentUploads, setRecentUploads] = useState<LocalUploadEntry[]>([]);
 
@@ -397,8 +398,26 @@ export function BinListPage() {
                 Adding files to <strong>{selectedBin.title}</strong> makes
                 grounded responses available in chat.
               </p>
-              <label className="bin-file-picker">
-                <span>Choose files</span>
+              <label
+                className={isDraggingFiles ? "bin-file-picker is-dragging" : "bin-file-picker"}
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  setIsDraggingFiles(true);
+                }}
+                onDragLeave={() => setIsDraggingFiles(false)}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  setIsDraggingFiles(false);
+                  const dropped = Array.from(event.dataTransfer.files ?? []).filter((file) =>
+                    /\.(pdf|docx|txt|md)$/i.test(file.name),
+                  );
+                  if (dropped.length > 0) {
+                    setUploadErrors([]);
+                    setPendingFiles(dropped);
+                  }
+                }}
+              >
+                <span>{isDraggingFiles ? "Drop files to stage for upload" : "Choose or drag & drop files"}</span>
                 <input
                   ref={fileInputRef}
                   type="file"

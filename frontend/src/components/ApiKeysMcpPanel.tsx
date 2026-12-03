@@ -3,16 +3,12 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useBins } from "@/hooks/useBins";
-import { apiFetch } from "@/lib/api/client";
+import { API_BASE_URL, apiFetch } from "@/lib/api/client";
 import { useWorkspace } from "@/lib/workspace/context";
 import type { ApiKeyCreatedRecord, ApiKeyRecord } from "@/types/apiKeys";
 
 function resolveMcpEndpointUrl(): string {
-  const configured = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
-  if (configured) {
-    return `${configured.replace(/\/$/, "")}/mcp`;
-  }
-  return "http://localhost:8000/mcp";
+  return `${API_BASE_URL.trim().replace(/\/$/, "")}/mcp`;
 }
 
 export function ApiKeysMcpPanel() {

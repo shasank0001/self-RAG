@@ -2,16 +2,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type FormEvent } from "react";
 
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { apiFetch } from "@/lib/api/client";
+import { CopyTextButton, MessageContent } from "@/components/MessageContent";
+import { API_BASE_URL, apiFetch } from "@/lib/api/client";
 import { useWorkspace } from "@/lib/workspace/context";
 import type { A2ADelegateResponse, A2APeerRecord } from "@/types/a2a";
 
 function resolveApiBase(): string {
-  const configured = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
-  if (configured) {
-    return configured.replace(/\/$/, "");
-  }
-  return "http://localhost:8000";
+  return API_BASE_URL.trim().replace(/\/$/, "");
 }
 
 export function A2APeersPanel() {
@@ -313,13 +310,18 @@ export function A2APeersPanel() {
                       {delegateMutation.isPending ? "Sending…" : "Send A2A task"}
                     </button>
                     {delegateOutput && delegateOutput.peer_id === peer.id ? (
-                      <div className="mcp-config-snippet">
-                        <strong>
-                          {delegateOutput.peer_name} ({delegateOutput.state})
-                        </strong>
-                        <p style={{ whiteSpace: "pre-wrap", margin: "0.4rem 0 0" }}>
-                          {delegateOutput.text || "Completed with no text artifact."}
-                        </p>
+                      <div className="digest-markdown-body">
+                        <div className="connector-run-head" style={{ marginBottom: "0.4rem" }}>
+                          <strong>
+                            {delegateOutput.peer_name} ({delegateOutput.state})
+                          </strong>
+                          {delegateOutput.text ? (
+                            <CopyTextButton text={delegateOutput.text} label="Copy response" />
+                          ) : null}
+                        </div>
+                        <MessageContent
+                          content={delegateOutput.text || "Completed with no text artifact."}
+                        />
                       </div>
                     ) : null}
                   </form>
