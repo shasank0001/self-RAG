@@ -7,6 +7,8 @@ from app.models import (
     ChatSession,
     Connector,
     ConnectorCredential,
+    DigestRun,
+    DigestSchedule,
     DocumentChunk,
     IngestionJob,
     Item,
@@ -14,6 +16,7 @@ from app.models import (
     SyncRun,
     TelemetryEvent,
     User,
+    UserMemory,
     WebhookEvent,
 )
 
@@ -30,6 +33,9 @@ from app.models.workspace import (
 
 __all__ = [
     "User",
+    "UserMemory",
+    "DigestSchedule",
+    "DigestRun",
     "A2APeer",
     "A2ATask",
     "ApiKey",
