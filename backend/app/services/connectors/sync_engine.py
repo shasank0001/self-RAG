@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import Settings, get_settings
-from app.core.crypto import decrypt_secret_payload
+from app.core.crypto import build_key_hint, decrypt_secret_payload, encrypt_secret_payload
 from app.models.bin import Bin
 from app.models.connector import (
     Connector,
@@ -348,6 +348,15 @@ async def run_connector_sync(
         connector.last_synced_at = completed_at
         connector.last_sync_status = SyncRunStatus.SUCCEEDED.value
         connector.last_error = None
+        if fetch_result.updated_credentials and connector.credential is not None:
+            try:
+                connector.credential.encrypted_payload = encrypt_secret_payload(
+                    fetch_result.updated_credentials,
+                    settings=resolved_settings,
+                )
+                connector.credential.key_hint = build_key_hint(fetch_result.updated_credentials)
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed persisting refreshed credentials for connector %s", connector.id, exc_info=True)
 
         sync_run.status = SyncRunStatus.SUCCEEDED
         sync_run.items_added = added

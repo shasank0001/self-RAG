@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -120,7 +121,7 @@ async def get_document_preview(
     ]
 
     if not chunks:
-        fallback_text = _extract_fallback_preview_text(item, resolved_settings)
+        fallback_text = await asyncio.to_thread(_extract_fallback_preview_text, item, resolved_settings)
         if fallback_text:
             chunks = [{"chunk_id": f"{item.id}:0:preview", "chunk_index": 0, "text": fallback_text}]
 

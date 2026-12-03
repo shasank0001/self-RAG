@@ -222,6 +222,9 @@ def _extract_same_origin_links(base_url: str, html: str, path_prefix: str | None
 
 
 def _parse_sitemap_urls(xml_text: str, *, allowed_host: str, path_prefix: str | None, max_pages: int) -> list[str]:
+    upper_sample = xml_text[:4096].upper()
+    if "<!DOCTYPE" in upper_sample or "<!ENTITY" in upper_sample:
+        raise ConnectorError("Sitemap XML contains disallowed DOCTYPE or ENTITY declarations.")
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:

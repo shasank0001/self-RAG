@@ -8,7 +8,8 @@ import re
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, select
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import cast as sa_cast, delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -336,7 +337,12 @@ class PgVectorIndex(VectorIndex):
     ) -> list[VectorSearchMatch]:
         if not vector or top_k <= 0:
             return []
-        distance = DocumentChunk.embedding.cosine_distance(vector)
+        embedding_expr = (
+            sa_cast(DocumentChunk.embedding, Vector(1536))
+            if len(vector) == 1536
+            else DocumentChunk.embedding
+        )
+        distance = embedding_expr.cosine_distance(vector)
         stmt = select(DocumentChunk.id, DocumentChunk.metadata_json, (1.0 - distance).label("score")).where(
             DocumentChunk.namespace == namespace,
             func.vector_dims(DocumentChunk.embedding) == len(vector),

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
-from typing import Protocol
+from typing import Any, Protocol
 
 from app.models.item import ItemSourceType
 
@@ -52,6 +52,7 @@ class FetchResult:
     documents: list[ExternalDocument] = field(default_factory=list)
     deleted_external_ids: list[str] = field(default_factory=list)
     next_cursor: str | None = None
+    updated_credentials: dict[str, Any] | None = None
 
 
 class BaseConnector(Protocol):

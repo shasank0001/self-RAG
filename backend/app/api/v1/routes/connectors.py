@@ -216,23 +216,20 @@ async def list_connectors(
     else:
         bin_filter = Bin.workspace_id.is_(None)
 
-    connectors = list(
-        await session.scalars(
-            select(Connector)
+    rows = (
+        await session.execute(
+            select(Connector, bin_access_clause(current_user.id, write=True))
             .join(Bin, Bin.id == Connector.bin_id)
             .where(bin_filter, bin_access_clause(current_user.id))
             .options(selectinload(Connector.credential), selectinload(Connector.bin))
             .order_by(Connector.created_at.desc())
         )
-    )
+    ).all()
 
-    responses: list[ConnectorResponse] = []
-    for connector in connectors:
-        can_edit = False
-        if connector.bin is not None:
-            can_edit, _ = await bin_capabilities(session, connector.bin, current_user.id)
-        responses.append(_serialize_connector(connector, can_edit=can_edit))
-    return responses
+    return [
+        _serialize_connector(connector, can_edit=bool(can_edit))
+        for connector, can_edit in rows
+    ]
 
 
 @router.post("", response_model=ConnectorResponse, status_code=status.HTTP_201_CREATED)

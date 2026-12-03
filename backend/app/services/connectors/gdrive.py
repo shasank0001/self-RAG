@@ -44,6 +44,7 @@ class GoogleDriveConnector:
         self._config = config
         self._credentials = dict(credentials)
         self._access_token = str(credentials.get("access_token") or credentials.get("token") or "").strip()
+        self._credentials_updated = False
 
     async def _refresh_access_token(self, client: httpx.AsyncClient) -> str:
         settings = get_settings()
@@ -72,6 +73,8 @@ class GoogleDriveConnector:
         if not new_token:
             raise ConnectorError("Google OAuth refresh response missing access_token.")
         self._access_token = new_token
+        self._credentials["access_token"] = new_token
+        self._credentials_updated = True
         return new_token
 
     async def _request(
@@ -259,7 +262,12 @@ class GoogleDriveConnector:
                     doc = await self._download_file(client, file_meta)
                     if doc is not None:
                         documents.append(doc)
-                return FetchResult(documents=documents, deleted_external_ids=[], next_cursor=next_cursor)
+                return FetchResult(
+                    documents=documents,
+                    deleted_external_ids=[],
+                    next_cursor=next_cursor,
+                    updated_credentials=dict(self._credentials) if self._credentials_updated else None,
+                )
 
             page_token: str | None = cursor
             new_start_token: str | None = cursor
@@ -293,6 +301,9 @@ class GoogleDriveConnector:
                     if folder_id:
                         parents = file_meta.get("parents") or []
                         if folder_id not in parents:
+                            # Tombstone if the file was previously synced from this watched folder and moved out.
+                            deleted_ids.append(file_id)
+                            processed += 1
                             continue
                     doc = await self._download_file(client, file_meta)
                     if doc is not None:
@@ -310,4 +321,5 @@ class GoogleDriveConnector:
                 documents=documents,
                 deleted_external_ids=deleted_ids,
                 next_cursor=new_start_token,
+                updated_credentials=dict(self._credentials) if self._credentials_updated else None,
             )
