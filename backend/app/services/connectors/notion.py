@@ -144,7 +144,14 @@ class NotionConnector:
         async with managed_http_client(httpx.AsyncClient, timeout=15.0) as client:
             await self._request(client, "GET", "/users/me")
 
-    async def _fetch_page_blocks(self, client: httpx.AsyncClient, page_id: str) -> list[dict[str, Any]]:
+    async def _fetch_page_blocks(
+        self,
+        client: httpx.AsyncClient,
+        page_id: str,
+        *,
+        depth: int = 0,
+        max_depth: int = 4,
+    ) -> list[dict[str, Any]]:
         blocks: list[dict[str, Any]] = []
         next_cursor: str | None = None
         for _ in range(20):
@@ -154,7 +161,25 @@ class NotionConnector:
             data = await self._request(client, "GET", f"/blocks/{page_id}/children", params=params)
             results = data.get("results")
             if isinstance(results, list):
-                blocks.extend(item for item in results if isinstance(item, dict))
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    blocks.append(item)
+                    child_id = str(item.get("id") or "").strip()
+                    block_type = str(item.get("type") or "")
+                    if (
+                        child_id
+                        and item.get("has_children")
+                        and depth < max_depth
+                        and block_type not in {"child_page", "child_database"}
+                    ):
+                        nested = await self._fetch_page_blocks(
+                            client,
+                            child_id,
+                            depth=depth + 1,
+                            max_depth=max_depth,
+                        )
+                        blocks.extend(nested)
             if not data.get("has_more"):
                 break
             next_cursor = data.get("next_cursor")

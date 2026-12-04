@@ -379,7 +379,8 @@ export function useChatStream() {
 
   const retryFromCursor = useCallback(
     async (sessionId: string) => {
-      const cursor = useChatStore.getState().cursor;
+      const store = useChatStore.getState();
+      const cursor = store.sessionStreams[sessionId]?.cursor ?? store.cursor;
       if (!cursor) {
         return;
       }

@@ -155,7 +155,7 @@ Available tools: `list_bins`, `search_bins`, `ask_bins`, and `get_document`.
 - **Chunking:** Structure-aware splitting that preserves Markdown headings, fenced code blocks, and tables alongside metadata (`source_type`, `file_ext`, `source_name`, `section_heading`).
 - **Search:** Hybrid dense (`pgvector` HNSW) + lexical (`tsvector`) retrieval fused with Reciprocal Rank Fusion (RRF), JSONB metadata filtering, and reranking.
 - **Reflection (LangGraph):** `retrieval_decision` → `retrieval` → `relevance_grader` (with `query_rewriter` loop) → `answer_generator` → `hallucination_grader` (triggers `draft_reset` SSE event and regenerates if unsupported).
-- **Providers:** Multi-provider `LLMRouter` supporting OpenRouter, OpenAI, Cerebras, and Ollama with retries, timeouts, and fallback chains (configured in [backend/config/config.yaml](backend/config/config.yaml)).
+- **Providers:** Multi-provider `LLMRouter` supporting OpenRouter, OpenAI, Cerebras, and Ollama with retries, timeouts, and fallback chains (configured in [backend/config.yaml](backend/config.yaml)).
 - **Protocols:** Streamable HTTP MCP (`2025-03-26`) at `/mcp`; A2A JSON-RPC 2.0 (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) at `/a2a`.
 
 ### Key Environment Variables

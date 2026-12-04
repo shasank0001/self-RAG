@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useState, type FormEvent } from "react";
+import { lazy, Suspense, useEffect, useState, type FormEvent } from "react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { apiFetch } from "@/lib/api/client";
 import { useWorkspace, type Workspace } from "@/lib/workspace/context";
@@ -63,6 +63,18 @@ export function SettingsPage() {
   const client = useQueryClient();
   const [tab, setTab] = useState(readInitialSettingsTab);
   const [name, setName] = useState(workspace?.name ?? "");
+
+  useEffect(() => {
+    setName(workspace?.name ?? "");
+  }, [workspace?.id, workspace?.name]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setTab(readInitialSettingsTab());
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
   const [email, setEmail] = useState("");
   const [role, setRole] = useState("editor");
   const [inviteLink, setInviteLink] = useState("");
@@ -118,7 +130,11 @@ export function SettingsPage() {
       body?: unknown;
     }) => apiFetch<unknown>(path, { method, body }),
     onSuccess: () => {
-      void client.invalidateQueries();
+      void client.invalidateQueries({ queryKey: ["workspaces"] });
+      void client.invalidateQueries({ queryKey: ["members"] });
+      void client.invalidateQueries({ queryKey: ["groups"] });
+      void client.invalidateQueries({ queryKey: ["invitations"] });
+      void client.invalidateQueries({ queryKey: ["activity"] });
     },
   });
   const run = async (path: string, method: string, body?: unknown) => {

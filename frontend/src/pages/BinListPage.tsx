@@ -408,12 +408,24 @@ export function BinListPage() {
                 onDrop={(event) => {
                   event.preventDefault();
                   setIsDraggingFiles(false);
-                  const dropped = Array.from(event.dataTransfer.files ?? []).filter((file) =>
-                    /\.(pdf|docx|txt|md)$/i.test(file.name),
+                  const allDropped = Array.from(event.dataTransfer.files ?? []);
+                  const supported = allDropped.filter((file) =>
+                    /\.(pdf|docx|txt|md|markdown)$/i.test(file.name),
                   );
-                  if (dropped.length > 0) {
+                  const rejected = allDropped.filter(
+                    (file) => !/\.(pdf|docx|txt|md|markdown)$/i.test(file.name),
+                  );
+                  if (rejected.length > 0) {
+                    setUploadErrors(
+                      rejected.map(
+                        (file) => `${file.name}: unsupported file type (use PDF, DOCX, TXT, MD, or MARKDOWN).`,
+                      ),
+                    );
+                  } else {
                     setUploadErrors([]);
-                    setPendingFiles(dropped);
+                  }
+                  if (supported.length > 0) {
+                    setPendingFiles(supported);
                   }
                 }}
               >
@@ -421,7 +433,7 @@ export function BinListPage() {
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".pdf,.docx,.txt,.md"
+                  accept=".pdf,.docx,.txt,.md,.markdown"
                   multiple
                   onChange={onPickFiles}
                 />

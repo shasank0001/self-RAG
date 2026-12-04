@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from hashlib import sha256
+import logging
 from typing import Any
 
 import httpx
@@ -10,6 +11,8 @@ from app.core.config import get_settings
 from app.core.http_client import ResponseSizeLimitExceeded, managed_http_client, read_bounded_response
 from app.models.item import ItemSourceType
 from app.services.connectors.base import ConnectorError, ExternalDocument, FetchResult
+
+logger = logging.getLogger(__name__)
 
 GDRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -245,21 +248,36 @@ class GoogleDriveConnector:
                     safe_folder = folder_id.replace("'", "\\'")
                     query_parts.append(f"'{safe_folder}' in parents")
 
-                list_resp = await self._request(
-                    client,
-                    "GET",
-                    "/files",
-                    params={
+                files: list[dict[str, Any]] = []
+                list_page_token: str | None = None
+                while len(files) < max_files:
+                    params: dict[str, Any] = {
                         "q": " and ".join(query_parts),
-                        "pageSize": max_files,
-                        "fields": "files(id,name,mimeType,modifiedTime,webViewLink,trashed,parents)",
-                    },
-                )
-                files = list_resp.json().get("files") or []
+                        "pageSize": min(100, max_files - len(files)),
+                        "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink,trashed,parents)",
+                    }
+                    if list_page_token:
+                        params["pageToken"] = list_page_token
+                    list_resp = await self._request(client, "GET", "/files", params=params)
+                    list_payload = list_resp.json()
+                    batch = list_payload.get("files") or []
+                    files.extend(f for f in batch if isinstance(f, dict))
+                    list_page_token = list_payload.get("nextPageToken")
+                    if not list_page_token or not batch:
+                        break
+
                 for file_meta in files[:max_files]:
-                    if not isinstance(file_meta, dict):
+                    try:
+                        doc = await self._download_file(client, file_meta)
+                    except ConnectorError as exc:
+                        if exc.retriable:
+                            raise
+                        logger.warning(
+                            "Skipping Google Drive file %s during initial sync: %s",
+                            file_meta.get("id"),
+                            exc,
+                        )
                         continue
-                    doc = await self._download_file(client, file_meta)
                     if doc is not None:
                         documents.append(doc)
                 return FetchResult(
@@ -291,21 +309,32 @@ class GoogleDriveConnector:
                     file_id = str(change.get("fileId") or "").strip()
                     if not file_id:
                         continue
-                    file_meta = change.get("file") if isinstance(change.get("file"), dict) else None
-                    if change.get("removed") or (file_meta and file_meta.get("trashed")):
+                    change_file = change.get("file")
+                    if change.get("removed") or (isinstance(change_file, dict) and change_file.get("trashed")):
                         deleted_ids.append(file_id)
                         processed += 1
                         continue
-                    if not file_meta:
+                    if not isinstance(change_file, dict):
                         continue
                     if folder_id:
-                        parents = file_meta.get("parents") or []
+                        parents = change_file.get("parents") or []
                         if folder_id not in parents:
                             # Tombstone if the file was previously synced from this watched folder and moved out.
                             deleted_ids.append(file_id)
                             processed += 1
                             continue
-                    doc = await self._download_file(client, file_meta)
+                    try:
+                        doc = await self._download_file(client, change_file)
+                    except ConnectorError as exc:
+                        if exc.retriable:
+                            raise
+                        logger.warning(
+                            "Skipping Google Drive file %s during delta sync: %s",
+                            change_file.get("id"),
+                            exc,
+                        )
+                        processed += 1
+                        continue
                     if doc is not None:
                         documents.append(doc)
                     processed += 1

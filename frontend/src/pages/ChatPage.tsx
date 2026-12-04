@@ -98,12 +98,12 @@ export function ChatPage() {
     if (useChatStore.getState().activeSessionId !== (sessionId ?? null)) {
       cancelStream();
       setActiveSession(sessionId ?? null);
-      resetStreamState();
+      setSelectedPeerId("");
       setSourceTypeFilter("");
       setFileExtFilter("");
       setSourceNameFilter("");
     }
-  }, [cancelStream, resetStreamState, sessionId, setActiveSession]);
+  }, [cancelStream, sessionId, setActiveSession]);
 
   useEffect(() => {
     return () => {
@@ -457,6 +457,7 @@ export function ChatPage() {
               ) : null}
               {message.role === "assistant" ? <MessageContent content={message.content} /> : <p>{message.content}</p>}
               {message.role === "assistant" &&
+              message === messages[messages.length - 1] &&
               typeof (message.provider_metadata as { a2a_approval_required?: unknown } | null)
                 ?.a2a_approval_required === "object" &&
               (message.provider_metadata as { a2a_approval_required?: { peer_id?: string; peer_name?: string; original_message?: string } })

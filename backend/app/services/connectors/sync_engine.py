@@ -132,6 +132,8 @@ async def run_connector_sync(
         raise ConnectorError(f"Target bin {connector.bin_id} for connector {connector_id} not found.")
 
     now = datetime.now(UTC)
+    if sync_run_id is None and is_connector_sync_in_flight(connector, now=now):
+        raise ConnectorError(f"Connector {connector_id} already has an active sync in flight.", retriable=True)
     sync_run: SyncRun | None = None
     if sync_run_id is not None:
         sync_run = await session.scalar(select(SyncRun).where(SyncRun.id == sync_run_id))
