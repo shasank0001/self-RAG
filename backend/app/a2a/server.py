@@ -15,11 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.principal import Principal, get_current_principal, resolve_principal_bins
 from app.core.config import get_settings
-from app.core.errors import AppError, BadRequestError, ForbiddenError, NotFoundError
+from app.core.errors import AppError, BadRequestError, ForbiddenError
 from app.db.session import get_db_session
 from app.mcp.tools import _to_selected_bins
 from app.models.a2a import A2ATask
-from app.pipeline.graph import build_graph_runtime, invoke_knowledge_search
+from app.pipeline.graph import build_graph_runtime, invoke_knowledge_search, stream_self_rag_graph
 from app.services.retrieval.filters import RetrievalFilters
 from app.services.workspaces import audit
 
@@ -196,7 +196,8 @@ async def _execute_a2a_message(
         raise ForbiddenError(message="Principal lacks read scope for A2A tasks.")
 
     prompt = _extract_message_text(params)
-    metadata = params.get("metadata") if isinstance(params.get("metadata"), dict) else {}
+    raw_metadata = params.get("metadata")
+    metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
     requested_bin_ids = _extract_optional_bin_ids(metadata)
     filters = _extract_optional_filters(metadata)
     context_id = str(params.get("contextId") or metadata.get("context_id") or uuid4().hex)[:128]
@@ -273,7 +274,7 @@ async def a2a_endpoint(
 ) -> Response:
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
         return _jsonrpc_err(None, code=-32700, message="Parse error: invalid JSON", http_status=400)
 
     if not isinstance(body, dict) or body.get("jsonrpc") != "2.0":
@@ -302,7 +303,8 @@ async def a2a_endpoint(
             return _jsonrpc_err(req_id, code=-32000, message="Principal lacks read scope for A2A tasks.")
         try:
             prompt = _extract_message_text(params)
-            metadata = params.get("metadata") if isinstance(params.get("metadata"), dict) else {}
+            raw_metadata = params.get("metadata")
+            metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
             requested_bin_ids = _extract_optional_bin_ids(metadata)
             filters = _extract_optional_filters(metadata)
             context_id = str(params.get("contextId") or metadata.get("context_id") or uuid4().hex)[:128]
@@ -339,10 +341,6 @@ async def a2a_endpoint(
             }
             yield f"data: {json.dumps(working_evt)}\n\n"
 
-            from app.pipeline.graph import invoke_knowledge_search as _default_invoke_knowledge_search
-            from app.pipeline.graph import stream_self_rag_graph
-
-            use_live_graph = bool(selected_bins) and (invoke_knowledge_search is _default_invoke_knowledge_search)
             live_streamed_tokens = False
 
             try:
@@ -354,7 +352,7 @@ async def a2a_endpoint(
                         "bin_ids_used": [],
                         "error": None,
                     }
-                elif use_live_graph:
+                else:
                     runtime = build_graph_runtime()
                     last_values: dict[str, Any] | None = None
                     stream_kwargs: dict[str, Any] = {
@@ -368,6 +366,24 @@ async def a2a_endpoint(
                     async for mode, data in stream_self_rag_graph(**stream_kwargs):
                         if mode == "values" and isinstance(data, dict):
                             last_values = data
+                        elif mode == "custom" and isinstance(data, dict) and data.get("type") == "draft_reset":
+                            live_streamed_tokens = False
+                            reset_evt = {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "kind": "artifact-update",
+                                    "taskId": task_id_str,
+                                    "contextId": task.context_id,
+                                    "append": False,
+                                    "artifact": {
+                                        "artifactId": f"{task_id_str}-answer",
+                                        "name": "knowledge_answer",
+                                        "parts": [{"kind": "text", "text": ""}],
+                                    },
+                                },
+                            }
+                            yield f"data: {json.dumps(reset_evt)}\n\n"
                         elif mode == "custom" and isinstance(data, dict) and data.get("type") == "token" and data.get("text"):
                             live_streamed_tokens = True
                             delta_evt = {
@@ -388,21 +404,19 @@ async def a2a_endpoint(
                             yield f"data: {json.dumps(delta_evt)}\n\n"
 
                     final_state = last_values or {}
+                    raw_mode = final_state.get("retrieval_mode")
+                    mode_str = (
+                        raw_mode.value
+                        if raw_mode is not None and hasattr(raw_mode, "value")
+                        else str(raw_mode or "grounded")
+                    )
                     search_result = {
                         "answer": str(final_state.get("final_answer") or ""),
-                        "retrieval_mode": str(final_state.get("retrieval_mode") or "grounded"),
+                        "retrieval_mode": mode_str,
                         "citations": final_state.get("citations") or [],
-                        "bin_ids_used": [str(b.bin_id) for b in selected_bins],
+                        "bin_ids_used": [str(b.id) for b in selected_bins],
                         "error": final_state.get("error"),
                     }
-                else:
-                    runtime = build_graph_runtime()
-                    search_result = await invoke_knowledge_search(
-                        runtime=runtime,
-                        query=prompt,
-                        selected_bins=selected_bins,
-                        retrieval_filters=filters,
-                    )
 
                 if search_result.get("error"):
                     task.state = "failed"
@@ -434,19 +448,24 @@ async def a2a_endpoint(
             await session.commit()
 
             formatted = jsonable_encoder(_format_a2a_task(task))
-            if not live_streamed_tokens:
-                for artifact in formatted.get("artifacts", []):
-                    art_evt = {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "kind": "artifact-update",
-                            "taskId": formatted["id"],
-                            "contextId": formatted["contextId"],
-                            "artifact": artifact,
-                        },
-                    }
-                    yield f"data: {json.dumps(art_evt)}\n\n"
+            for artifact in formatted.get("artifacts", []):
+                if live_streamed_tokens:
+                    # Text answer was already streamed as token deltas; still emit structured data/citations.
+                    data_parts = [p for p in artifact.get("parts", []) if isinstance(p, dict) and p.get("kind") != "text"]
+                    if not data_parts:
+                        continue
+                    artifact = {**artifact, "parts": data_parts}
+                art_evt = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "kind": "artifact-update",
+                        "taskId": formatted["id"],
+                        "contextId": formatted["contextId"],
+                        "artifact": artifact,
+                    },
+                }
+                yield f"data: {json.dumps(art_evt)}\n\n"
 
             final_evt = {
                 "jsonrpc": "2.0",
@@ -477,7 +496,7 @@ async def a2a_endpoint(
         except (TypeError, ValueError):
             return _jsonrpc_err(req_id, code=-32602, message="Invalid params: valid task 'id' UUID is required.")
 
-        task = await session.scalar(
+        existing_task = await session.scalar(
             select(A2ATask).where(
                 A2ATask.id == task_id,
                 A2ATask.user_id == principal.user_id,
@@ -486,8 +505,9 @@ async def a2a_endpoint(
                 else A2ATask.workspace_id.is_(None),
             )
         )
-        if task is None:
+        if existing_task is None:
             return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
+        task = existing_task
 
         # Enforce both API-key bin scope and live workspace/bin ACLs (including in-flight tasks).
         if principal.allowed_bin_ids is not None and task.result_json is None:

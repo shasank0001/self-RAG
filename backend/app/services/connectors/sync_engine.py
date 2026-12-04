@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -411,7 +410,7 @@ async def run_connector_sync(
             sync_run.completed_at = failed_at
             await session.commit()
 
-        if is_domain_error and exc.retriable:
+        if isinstance(exc, ConnectorError) and exc.retriable:
             raise
         if is_domain_error:
             logger.warning("Connector sync failed for connector %s: %s", connector_id, safe_error_text)
@@ -426,7 +425,7 @@ async def run_connector_sync(
             if not dispatched:
                 need_local_worker = True
         if need_local_worker:
-            await schedule_ingestion_worker()
+            await schedule_ingestion_worker(force=True)
 
     return sync_run
 

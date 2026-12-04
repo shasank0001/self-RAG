@@ -1,4 +1,4 @@
-.PHONY: setup setup-backend setup-frontend dev-backend dev-worker dev-beat dev-frontend test db-revision db-upgrade db-downgrade
+.PHONY: setup setup-backend setup-frontend dev-backend dev-worker dev-beat dev-frontend test lint typecheck db-revision db-upgrade db-downgrade
 
 setup: setup-backend setup-frontend
 
@@ -31,3 +31,9 @@ db-downgrade:
 
 test:
 	cd backend && if command -v uv >/dev/null 2>&1; then uv run --extra dev pytest; else python3 -m pytest; fi
+
+lint:
+	cd backend && if command -v uv >/dev/null 2>&1; then uv run --extra dev ruff check app/; else python3 -m ruff check app/; fi
+
+typecheck:
+	cd backend && if command -v uv >/dev/null 2>&1; then uv run --extra dev mypy app/; else python3 -m mypy app/; fi

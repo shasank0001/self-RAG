@@ -163,69 +163,72 @@ async def _synthesize_digest_with_llm(
     if llm_router is None and not (settings.openrouter_api_key or settings.openai_api_key):
         return None
 
+    import httpx
+
+    from app.core.pipeline_config import get_pipeline_config
+    from app.pipeline.state import ProviderMessage
+    from app.router.llm_router import LLMRouter, RouterCallError
+
+    router = llm_router or LLMRouter(settings=settings, pipeline_config=get_pipeline_config())
+    source_blocks: list[str] = []
+    for idx, (item, bin_title) in enumerate(items[:25], start=1):
+        version = getattr(item, "current_version", 1) or 1
+        note = getattr(item, "change_note", None) or "updated"
+        body = excerpts_by_item.get(item.id) or (item.raw_text or "")[:1000]
+        clean_body = " ".join(body.strip().split())[:800] if body else "(no extracted text preview)"
+        source_blocks.append(
+            f"[{idx}] {item.source_name} (v{version}, bin: {bin_title}, note: {note})\n{clean_body}"
+        )
+
+    messages = [
+        ProviderMessage(
+            role="system",
+            content=(
+                "You are an engineering knowledge curator writing a concise, factual Markdown digest.\n"
+                "Use ONLY the provided document excerpts. Do not invent facts.\n"
+                "Structure your response with these exact Markdown headings:\n"
+                "## Executive Summary\n"
+                "## Key Changes by Topic\n"
+                "## Action Items & Highlights\n"
+                "Cite documents inline using bracketed numbers like [1], [2] matching the provided sources."
+            ),
+        ),
+        ProviderMessage(
+            role="user",
+            content=(
+                f"Digest: {schedule_name} ({cadence.value})\n"
+                f"Window: {window_start.strftime('%Y-%m-%d %H:%M UTC')} to {window_end.strftime('%Y-%m-%d %H:%M UTC')}\n\n"
+                "Changed documents:\n\n" + "\n\n".join(source_blocks)
+            ),
+        ),
+    ]
     try:
-        from app.core.pipeline_config import get_pipeline_config
-        from app.pipeline.state import ProviderMessage
-        from app.router.llm_router import LLMRouter
-
-        router = llm_router or LLMRouter(settings=settings, config=get_pipeline_config())
-        source_blocks: list[str] = []
-        for idx, (item, bin_title) in enumerate(items[:25], start=1):
-            version = getattr(item, "current_version", 1) or 1
-            note = getattr(item, "change_note", None) or "updated"
-            body = excerpts_by_item.get(item.id) or (item.raw_text or "")[:1000]
-            clean_body = " ".join(body.strip().split())[:800] if body else "(no extracted text preview)"
-            source_blocks.append(
-                f"[{idx}] {item.source_name} (v{version}, bin: {bin_title}, note: {note})\n{clean_body}"
-            )
-
-        messages = [
-            ProviderMessage(
-                role="system",
-                content=(
-                    "You are an engineering knowledge curator writing a concise, factual Markdown digest.\n"
-                    "Use ONLY the provided document excerpts. Do not invent facts.\n"
-                    "Structure your response with these exact Markdown headings:\n"
-                    "## Executive Summary\n"
-                    "## Key Changes by Topic\n"
-                    "## Action Items & Highlights\n"
-                    "Cite documents inline using bracketed numbers like [1], [2] matching the provided sources."
-                ),
-            ),
-            ProviderMessage(
-                role="user",
-                content=(
-                    f"Digest: {schedule_name} ({cadence.value})\n"
-                    f"Window: {window_start.strftime('%Y-%m-%d %H:%M UTC')} to {window_end.strftime('%Y-%m-%d %H:%M UTC')}\n\n"
-                    "Changed documents:\n\n" + "\n\n".join(source_blocks)
-                ),
-            ),
-        ]
         result = await router.call_node(node_name="answer_generator", messages=messages, timeout_ms=20000)
-        synthesized = (result.content or "").strip()
-        if not synthesized:
-            return None
-
-        header = [
-            f"# {schedule_name}",
-            "",
-            f"- **Cadence:** {cadence.value.capitalize()}",
-            f"- **Window:** {window_start.strftime('%Y-%m-%d %H:%M UTC')} → {window_end.strftime('%Y-%m-%d %H:%M UTC')}",
-            f"- **Documents changed:** {len(items)}",
-            "",
-            synthesized,
-            "",
-            "## Referenced Documents",
-            "",
-        ]
-        for cite in citations:
-            header.append(
-                f"- [{cite['index']}] **{cite['item_name']}** (`v{cite['version']}`, *{cite['bin_title']}*)"
-            )
-        return "\n".join(header)
-    except Exception:  # noqa: BLE001
-        logger.warning("LLM digest synthesis failed; falling back to deterministic markdown", exc_info=True)
+    except (RouterCallError, httpx.HTTPError, OSError, TimeoutError, ValueError) as exc:
+        logger.warning("LLM digest synthesis failed (%s); falling back to deterministic markdown", exc)
         return None
+
+    synthesized = (result.content or "").strip()
+    if not synthesized:
+        return None
+
+    header = [
+        f"# {schedule_name}",
+        "",
+        f"- **Cadence:** {cadence.value.capitalize()}",
+        f"- **Window:** {window_start.strftime('%Y-%m-%d %H:%M UTC')} → {window_end.strftime('%Y-%m-%d %H:%M UTC')}",
+        f"- **Documents changed:** {len(items)}",
+        "",
+        synthesized,
+        "",
+        "## Referenced Documents",
+        "",
+    ]
+    for cite in citations:
+        header.append(
+            f"- [{cite['index']}] **{cite['item_name']}** (`v{cite['version']}`, *{cite['bin_title']}*)"
+        )
+    return "\n".join(header)
 
 
 async def run_digest(

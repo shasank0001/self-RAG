@@ -24,7 +24,7 @@ REQUEST_CONTEXT_KEYS = (
     "fallback_attempt",
 )
 
-_REQUEST_CONTEXT: ContextVar[dict[str, Any]] = ContextVar("request_context", default={})
+_REQUEST_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar("request_context", default=None)
 logger = logging.getLogger(__name__)
 
 
@@ -42,7 +42,7 @@ def get_request_context() -> dict[str, Any]:
     return _normalize_context(_REQUEST_CONTEXT.get())
 
 
-def set_request_context(context: dict[str, Any]) -> Token[dict[str, Any]]:
+def set_request_context(context: dict[str, Any]) -> Token[dict[str, Any] | None]:
     return _REQUEST_CONTEXT.set(_normalize_context(context))
 
 

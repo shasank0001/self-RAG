@@ -16,9 +16,9 @@ from app.models.chat_message import ChatMessage, MessageRole
 from app.models.chat_session import ChatSession
 from app.models.user import User
 from app.observability.metrics import get_metrics_registry, record_usage_rollup
-from app.pipeline.graph import GraphExecutionResult, GraphRuntime, build_graph_runtime, run_self_rag_graph
+from app.pipeline.graph import GraphRuntime, build_graph_runtime, run_self_rag_graph
 from app.pipeline.state import GraphState, NodeOutcome, ProviderMessage, RetrievalMode, SelectedBin
-from app.services.authorization import list_owned_bins, require_session_owner, validate_session_bins
+from app.services.authorization import require_session_owner, validate_session_bins
 from app.services.usage_rollups import upsert_usage_rollup
 
 logger = logging.getLogger(__name__)

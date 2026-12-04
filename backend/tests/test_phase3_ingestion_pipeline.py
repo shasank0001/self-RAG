@@ -605,7 +605,7 @@ async def test_changed_content_deletes_by_item_then_upserts(monkeypatch) -> None
         vector_index=FakeVectorIndex(),
     )
 
-    assert events == ["delete", "embed", "upsert"]
+    assert events == ["embed", "delete", "upsert"]
     assert job.status == IngestionStatus.SUCCEEDED
 
 

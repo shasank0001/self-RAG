@@ -56,9 +56,10 @@ Run from repo root unless noted.
 - Fallback without `uv`: `cd backend && python3 -m pytest ...`
 
 ### Lint/format/typecheck status
-- No explicit backend lint config (`ruff`, `black`, `isort`, `mypy`) is committed yet.
-- No frontend `lint` script is defined in `frontend/package.json`.
-- Follow existing style conventions; do not enforce new tools unless requested.
+- Backend lint: `make lint` (`cd backend && uv run --extra dev ruff check app/`)
+- Backend typecheck: `make typecheck` (`cd backend && uv run --extra dev mypy app/`)
+- Both `ruff` and `mypy` run in GitHub Actions CI (`ci.yml`).
+- No frontend `lint` script is defined in `frontend/package.json`; strict `tsc -b` runs as part of `pnpm build`.
 
 ## 4) Conventions from Existing Markdown Docs
 - Keep frontend UI clean, simple, and minimal.

@@ -193,11 +193,19 @@ def _pack_section_chunks(
             has_code = False
             has_table = False
 
+    max_atomic_chars = max(chunk_size * 4, 12000)
+
     for kind, content in section.blocks:
         if not content:
             continue
-        # Only recursively split oversized prose; keep code/tables intact as atomic units.
-        pieces = splitter.split_text(content) if (kind == "prose" and len(content) > chunk_size) else [content]
+        # Recursively split oversized prose; keep normal code/tables atomic, but still cap
+        # pathological multi-kilobyte blocks so they never exceed embedding token limits.
+        if kind == "prose" and len(content) > chunk_size:
+            pieces = splitter.split_text(content)
+        elif kind in {"code", "table"} and len(content) > max_atomic_chars:
+            pieces = splitter.split_text(content)
+        else:
+            pieces = [content]
         for piece in pieces:
             piece = piece.strip()
             if not piece:
@@ -303,9 +311,9 @@ def build_chunks(
                     metadata_key = "parser_name" if key == "parser" else f"parser_{key}"
                     raw_metadata[metadata_key] = value
             if extra_metadata:
-                for key, value in extra_metadata.items():
-                    if value is not None:
-                        raw_metadata[key] = value
+                for extra_key, extra_value in extra_metadata.items():
+                    if extra_value is not None:
+                        raw_metadata[extra_key] = extra_value
 
             normalized_metadata = validate_chunk_metadata(raw_metadata)
             records.append(

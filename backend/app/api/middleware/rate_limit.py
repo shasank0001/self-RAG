@@ -5,6 +5,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import logging
 import time
+from typing import Any
 
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -75,8 +76,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
         self._max_buckets = max(self._settings.rate_limit_max_buckets, 100)
         self._lock = asyncio.Lock()
-        self._redis_client = None
-        self._redis_script = None
+        self._redis_client: Any = None
+        self._redis_script: Any = None
         self._redis_disabled_until = 0.0
         _ACTIVE_RATE_LIMITERS.add(self)
 

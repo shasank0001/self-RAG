@@ -43,7 +43,7 @@ def contains_secret_like_content(text: str) -> bool:
 def _cosine_similarity(left: list[float], right: list[float]) -> float:
     if not left or not right or len(left) != len(right):
         return 0.0
-    numerator = sum(a * b for a, b in zip(left, right))
+    numerator = sum(a * b for a, b in zip(left, right, strict=True))
     left_norm = sqrt(sum(a * a for a in left))
     right_norm = sqrt(sum(b * b for b in right))
     if left_norm == 0.0 or right_norm == 0.0:
@@ -61,32 +61,36 @@ async def compute_memory_embedding(
     cleaned = (text or "").strip()
     if not cleaned:
         return None
-    try:
-        provider = embedding_provider
-        if provider is None:
-            resolved = settings or get_settings()
-            from app.core.pipeline_config import get_pipeline_config
-            from app.services.ingestion.embeddings import build_embedding_provider_from_values
+    import httpx
 
-            emb_cfg = get_pipeline_config().embedding
-            provider_name = (emb_cfg.provider or "").lower()
-            if provider_name == "openai" and not resolved.openai_api_key:
-                return None
-            if provider_name == "openrouter" and not resolved.openrouter_api_key:
-                return None
-            if provider_name == "ollama":
-                return None
-            provider = build_embedding_provider_from_values(
-                provider_name=provider_name,
-                model_name=emb_cfg.model,
-                dimensions=emb_cfg.dimensions,
-                settings=resolved,
-            )
+    from app.core.pipeline_config import get_pipeline_config
+    from app.services.ingestion.embeddings import build_embedding_provider_from_values
+    from app.services.ingestion.errors import ExternalDependencyError
+
+    provider = embedding_provider
+    if provider is None:
+        resolved = settings or get_settings()
+        emb_cfg = get_pipeline_config().embedding
+        provider_name = (emb_cfg.active_provider or "").lower()
+        if provider_name == "openai" and not resolved.openai_api_key:
+            return None
+        if provider_name == "openrouter" and not resolved.openrouter_api_key:
+            return None
+        if provider_name == "ollama" and not resolved.ollama_base_url:
+            return None
+        provider = build_embedding_provider_from_values(
+            provider_name=provider_name,
+            model_name=emb_cfg.active_model,
+            dimensions=emb_cfg.dimensions,
+            settings=resolved,
+        )
+    try:
         vectors = await provider.embed([cleaned])
-        if vectors and isinstance(vectors[0], list) and vectors[0]:
-            return [float(v) for v in vectors[0]]
-    except Exception:  # noqa: BLE001
-        logger.debug("Memory embedding unavailable; continuing without vector", exc_info=True)
+    except (ExternalDependencyError, httpx.HTTPError, OSError, TimeoutError, ValueError) as exc:
+        logger.warning("Memory embedding unavailable (%s); continuing without vector", exc)
+        return None
+    if vectors and isinstance(vectors[0], list) and vectors[0]:
+        return [float(v) for v in vectors[0]]
     return None
 
 
@@ -230,8 +234,13 @@ async def recall_relevant_memories(
             for mem in vec_rows:
                 memories_by_id[mem.id] = mem
                 ordered_memories.append(mem)
-        except Exception:  # noqa: BLE001
-            logger.debug("pgvector memory recall fallback to recency scan", exc_info=True)
+        except Exception as exc:  # noqa: BLE001
+            # SQLite in unit tests lacks pgvector's vector_dims(); log SQL/driver fallbacks cleanly.
+            from sqlalchemy.exc import SQLAlchemyError
+
+            if not isinstance(exc, (SQLAlchemyError, ValueError)):
+                raise
+            logger.debug("pgvector memory recall fallback to recency scan: %s", exc)
 
     recent_rows = list(
         await session.scalars(

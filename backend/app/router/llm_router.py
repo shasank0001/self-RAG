@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 import json
 import logging
+import random
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -256,7 +258,7 @@ def _response_error_detail(response: httpx.Response) -> str | None:
 def _classify_http_error(status_code: int) -> tuple[RouterErrorType, bool]:
     if status_code == 429:
         return (RouterErrorType.RATE_LIMIT, True)
-    if status_code in {401, 403}:
+    if status_code in {401, 402, 403}:
         return (RouterErrorType.AUTH, False)
     if status_code >= 500:
         return (RouterErrorType.UPSTREAM_5XX, True)
@@ -976,8 +978,11 @@ class LLMRouter:
                             )
                             if exc.retryable and attempt < attempts_per_provider:
                                 previous_provider = provider_name
+                                await asyncio.sleep(min(0.25 * (2 ** (attempt - 1)) + random.uniform(0.0, 0.1), 2.0))
                                 continue
-                            if exc.retryable:
+                            if exc.retryable or (
+                                exc.status_code in {401, 402, 403} and provider_index < len(fallback_chain)
+                            ):
                                 previous_provider = provider_name
                                 break
 
@@ -1096,8 +1101,12 @@ class LLMRouter:
                     )
                     if not emitted_any and exc.retryable and attempt < attempts_per_provider:
                         previous_provider = provider_name
+                        await asyncio.sleep(min(0.25 * (2 ** (attempt - 1)) + random.uniform(0.0, 0.1), 2.0))
                         continue
-                    if not emitted_any and exc.retryable:
+                    if not emitted_any and (
+                        exc.retryable
+                        or (exc.status_code in {401, 402, 403} and provider_index < len(fallback_chain))
+                    ):
                         previous_provider = provider_name
                         break
                     raise RouterCallError(

@@ -51,7 +51,7 @@ async def answer_generator_node(
     prompt_spec = prompt_registry.get(prompt_key)
 
     prompt = prompt_spec.template.format(
-        query=state.active_query,
+        query=state.user_query,
         context=_build_context(grounded_docs),
         feedback=state.hallucination_feedback or "",
     )
@@ -78,7 +78,7 @@ async def answer_generator_node(
     messages = [
         ProviderMessage(role="system", content=prompt),
         *history_messages,
-        ProviderMessage(role="user", content=state.active_query),
+        ProviderMessage(role="user", content=state.user_query),
     ]
 
     response: RouterCallResult | None = None

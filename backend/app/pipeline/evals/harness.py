@@ -4,6 +4,7 @@ import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import NAMESPACE_DNS, UUID, uuid4, uuid5
 
 from app.core.config import Settings
@@ -158,7 +159,15 @@ class OfflineEvalVectorIndex(VectorIndex):
     async def delete_by_item_id(self, *, namespace: str, item_id: UUID) -> None:
         return None
 
-    async def query(self, *, namespace: str, vector: list[float], top_k: int) -> list[VectorSearchMatch]:
+    async def query(
+        self,
+        *,
+        namespace: str,
+        vector: list[float],
+        top_k: int,
+        metadata_filter: dict[str, Any] | None = None,
+    ) -> list[VectorSearchMatch]:
+        del metadata_filter
         return list(self._rows.get(namespace, []))[:top_k]
 
 
@@ -173,10 +182,11 @@ class OfflineEvalRouter(LLMRouter):
         messages: list[ProviderMessage],
         temperature: float = 0.0,
         timeout_ms: int | None = None,
+        tools: Any = None,
+        tool_choice: Any = None,
+        response_format: dict[str, Any] | None = None,
     ) -> RouterCallResult:
-        del temperature
-        del timeout_ms
-        del messages
+        del temperature, timeout_ms, messages, tools, tool_choice, response_format
 
         if node_name == "retrieval_decision":
             if self._case.expected_retrieval_mode == RetrievalMode.PARAMETRIC.value:

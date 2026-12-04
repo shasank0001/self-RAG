@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+import logging
 from uuid import UUID
 
 from sqlalchemy import select
@@ -15,6 +15,8 @@ from app.core.errors import AppError, BadRequestError, ForbiddenError, NotFoundE
 from app.models.a2a import A2APeer
 from app.services.authorization import require_workspace_member
 from app.services.workspaces import audit
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -122,6 +124,7 @@ async def execute_chat_peer_delegation(
             error_message=exc.message,
         )
     except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error during chat A2A delegation to peer %s", peer.id)
         return ChatDelegationOutcome(
             peer_id=peer.id,
             peer_name=peer.name,

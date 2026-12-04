@@ -6,18 +6,19 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-try:
-    svix_webhooks = import_module("svix.webhooks")
-    Webhook: Any = svix_webhooks.Webhook
-    WebhookVerificationError = svix_webhooks.WebhookVerificationError
-except ModuleNotFoundError:  # pragma: no cover
-    Webhook: Any = None
-    WebhookVerificationError = Exception
-
 from app.core.config import get_settings
 from app.core.errors import BadRequestError, WebhookSignatureError
 from app.db.session import get_db_session
 from app.services.clerk_webhooks import process_clerk_user_lifecycle_event
+
+Webhook: Any
+try:
+    svix_webhooks = import_module("svix.webhooks")
+    Webhook = svix_webhooks.Webhook
+    WebhookVerificationError = svix_webhooks.WebhookVerificationError
+except ModuleNotFoundError:  # pragma: no cover
+    Webhook = None
+    WebhookVerificationError = Exception
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 logger = logging.getLogger(__name__)

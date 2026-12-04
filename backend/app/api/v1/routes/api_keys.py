@@ -24,9 +24,13 @@ ApiKeyName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=
 AllowedScope = Literal["read"]
 
 
+def _default_scopes() -> list[AllowedScope]:
+    return ["read"]
+
+
 class ApiKeyCreateRequest(BaseModel):
     name: ApiKeyName
-    scopes: list[AllowedScope] = Field(default_factory=lambda: ["read"], min_length=1)
+    scopes: list[AllowedScope] = Field(default_factory=_default_scopes, min_length=1)
     allowed_bin_ids: list[UUID] | None = Field(default=None, min_length=1)
     expires_in_days: int | None = Field(default=None, ge=1, le=365)
 

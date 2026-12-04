@@ -16,6 +16,7 @@ from app.services.ingestion.service import (
 logger = logging.getLogger(__name__)
 _worker_lock = asyncio.Lock()
 _worker_task: asyncio.Task[None] | None = None
+_celery_fallback_requested = False
 
 
 def use_celery_worker(settings: Settings | None = None) -> bool:
@@ -38,6 +39,7 @@ def inprocess_worker_enabled(settings: Settings | None = None) -> bool:
 
 async def dispatch_ingestion_job(job_id: UUID, settings: Settings | None = None) -> bool:
     """Dispatch an ingestion job to Celery when configured; returns False if caller should use in-process worker."""
+    global _celery_fallback_requested
     resolved = settings or get_settings()
     if not use_celery_worker(resolved):
         return False
@@ -51,6 +53,7 @@ async def dispatch_ingestion_job(job_id: UUID, settings: Settings | None = None)
         logger.exception("Failed to dispatch ingestion job to Celery", extra={"job_id": str(job_id)})
         if resolved.ingestion_worker_mode.strip().lower() == "celery":
             raise
+        _celery_fallback_requested = True
         return False
 
 
@@ -60,10 +63,15 @@ async def recover_ingestion_worker() -> None:
     await schedule_ingestion_worker()
 
 
-async def schedule_ingestion_worker() -> None:
-    global _worker_task
+async def schedule_ingestion_worker(*, force: bool = False) -> None:
+    global _worker_task, _celery_fallback_requested
 
-    if not inprocess_worker_enabled():
+    effective_force = force or _celery_fallback_requested
+    _celery_fallback_requested = False
+    if effective_force:
+        if get_settings().ingestion_worker_mode.strip().lower() == "disabled":
+            return
+    elif not inprocess_worker_enabled():
         return
 
     async with _worker_lock:

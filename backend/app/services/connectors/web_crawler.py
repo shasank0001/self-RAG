@@ -67,8 +67,10 @@ def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> str:
     if resolve_dns:
         try:
             infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-        except OSError:
-            infos = []
+        except OSError as exc:
+            raise ConnectorError(f"Web crawler could not resolve target hostname {hostname!r}.") from exc
+        if not infos:
+            raise ConnectorError(f"Web crawler resolved no addresses for {hostname!r}.")
         for info in infos:
             sockaddr = info[4]
             if sockaddr and _is_disallowed_ip(str(sockaddr[0])):
@@ -82,8 +84,10 @@ async def validate_public_http_url_async(url: str, *, resolve_dns: bool = True) 
         loop = asyncio.get_running_loop()
         try:
             infos = await loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-        except OSError:
-            infos = []
+        except OSError as exc:
+            raise ConnectorError(f"Web crawler could not resolve target hostname {hostname!r}.") from exc
+        if not infos:
+            raise ConnectorError(f"Web crawler resolved no addresses for {hostname!r}.")
         for info in infos:
             sockaddr = info[4]
             if sockaddr and _is_disallowed_ip(str(sockaddr[0])):

@@ -333,8 +333,11 @@ def _build_compiled_graph(runtime: GraphRuntime, *, enable_token_streaming: bool
                             "reason": "hallucination_retry",
                         }
                     )
-                on_token = lambda delta: writer({"type": "token", "text": delta})
-            except Exception:
+                def _emit_token(delta: str) -> None:
+                    writer({"type": "token", "text": delta})
+
+                on_token = _emit_token
+            except RuntimeError:
                 on_token = None
         return await answer_generator_node(
             state,

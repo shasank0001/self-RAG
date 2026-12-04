@@ -38,7 +38,7 @@ async def get_or_create_user_from_claims(session: AsyncSession, claims: ClerkCla
         result = await session.execute(select(User).where(User.clerk_user_id == claims.sub))
         user = result.scalar_one()
         if not user.is_active or user.deleted_at is not None:
-            raise UnauthorizedError(code="user_inactive", message="User account is inactive or deleted")
+            raise UnauthorizedError(code="user_inactive", message="User account is inactive or deleted") from None
         if claims.email is not None:
             user.email = claims.email
         await session.flush()

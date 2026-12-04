@@ -13,7 +13,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import BadRequestError, NotFoundError
 from app.models.bin import Bin
 from app.models.document_chunk import DocumentChunk
-from app.models.ingestion_job import IngestionJob, IngestionStatus
+from app.models.ingestion_job import IngestionJob
 from app.models.item import Item, ItemSourceType
 from app.models.item_version import ItemVersion
 from app.models.user import User
@@ -65,7 +65,7 @@ async def list_bin_documents(
 
     result: list[dict[str, Any]] = []
     for item in items:
-        job = latest_jobs.get(item.id)
+        latest_job = latest_jobs.get(item.id)
         result.append(
             {
                 "id": item.id,
@@ -78,8 +78,8 @@ async def list_bin_documents(
                 "change_note": item.change_note,
                 "media_type": item.media_type,
                 "source_type": item.source_type.value,
-                "status": job.status if job else "unknown",
-                "last_error": job.last_error if job else None,
+                "status": latest_job.status if latest_job else "unknown",
+                "last_error": latest_job.last_error if latest_job else None,
             }
         )
     return result

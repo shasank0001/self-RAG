@@ -26,7 +26,7 @@ from app.models.connector import (
     SyncTrigger,
 )
 from app.models.user import User
-from app.services.authorization import bin_access_clause, bin_capabilities, require_bin_access, require_workspace_member
+from app.services.authorization import bin_access_clause, require_bin_access, require_workspace_member
 from app.services.connectors.base import ConnectorError
 from app.services.connectors.sync_engine import dispatch_connector_sync, is_connector_sync_in_flight
 from app.services.connectors.web_crawler import validate_public_http_url

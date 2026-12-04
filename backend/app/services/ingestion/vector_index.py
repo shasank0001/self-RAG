@@ -9,7 +9,7 @@ from typing import Any
 from uuid import UUID
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import cast as sa_cast, delete, func, select
+from sqlalchemy import cast as sa_cast, delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -17,6 +17,8 @@ from app.core.config import Settings
 from app.db.session import SessionLocal
 from app.models.document_chunk import DocumentChunk
 from app.services.ingestion.errors import ExternalDependencyError
+
+_LEXICAL_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 @dataclass(slots=True)
@@ -353,6 +355,13 @@ class PgVectorIndex(VectorIndex):
 
         try:
             async with self._session_factory() as session:
+                # Enable pgvector 0.8+ iterative HNSW scan so filtered namespace queries
+                # never under-fetch on smaller bins. Safe no-op on pgvector < 0.8.
+                try:
+                    async with session.begin_nested():
+                        await session.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
+                except Exception:  # noqa: BLE001
+                    pass
                 rows = (await session.execute(stmt)).all()
         except Exception as exc:
             raise ExternalDependencyError(stage="query", message="Failed to query pgvector index") from exc
@@ -388,7 +397,11 @@ class PgVectorIndex(VectorIndex):
         if not query_text.strip():
             return dense_matches[:top_k]
 
-        ts_query = func.plainto_tsquery("english", query_text)
+        or_terms = [tok for tok in _LEXICAL_TOKEN_RE.findall(query_text.lower()) if len(tok) >= 2][:16]
+        if or_terms:
+            ts_query = func.to_tsquery("english", " | ".join(dict.fromkeys(or_terms)))
+        else:
+            ts_query = func.plainto_tsquery("english", query_text)
         rank_expr = func.ts_rank_cd(DocumentChunk.content_tsv, ts_query)
         stmt = select(DocumentChunk.id, DocumentChunk.metadata_json, rank_expr.label("score")).where(
             DocumentChunk.namespace == namespace,
@@ -425,7 +438,7 @@ class PgVectorIndex(VectorIndex):
 class PineconeVectorIndex(VectorIndex):
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._client = None
+        self._client: Any = None
 
     def _index(self, *, stage: str):
         if not self._settings.pinecone_api_key:
@@ -439,7 +452,7 @@ class PineconeVectorIndex(VectorIndex):
 
         if self._client is None:
             try:
-                from pinecone import Pinecone  # type: ignore[import-not-found]
+                from pinecone import Pinecone
             except ImportError as exc:
                 raise ExternalDependencyError(
                     stage=stage,
@@ -516,7 +529,7 @@ class PineconeVectorIndex(VectorIndex):
         for raw_match in raw_matches:
             match_id = _match_attr(raw_match, "id")
             score = _match_attr(raw_match, "score")
-            if not isinstance(match_id, str) or score is None:
+            if not isinstance(match_id, str) or not isinstance(score, (int, float, str)):
                 continue
             matches.append(
                 VectorSearchMatch(

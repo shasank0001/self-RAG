@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from pathlib import Path
 from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
@@ -356,12 +356,15 @@ async def process_running_job(
     if job.bin is None:
         raise IngestionError(code="missing_bin", message="Ingestion job is missing linked bin", stage="orchestrator")
 
-    if not all((job.bin.embedding_provider, job.bin.embedding_model, job.bin.embedding_dimensions)):
+    emb_provider = job.bin.embedding_provider
+    emb_model = job.bin.embedding_model
+    emb_dimensions = job.bin.embedding_dimensions
+    if not emb_provider or not emb_model or not emb_dimensions:
         raise IngestionError(code="bin_embedding_unconfigured", message="Bin embedding configuration is missing", stage="embed", retriable=False)
     embedding_provider = embedding_provider or build_embedding_provider_from_values(
-        provider_name=job.bin.embedding_provider,
-        model_name=job.bin.embedding_model,
-        dimensions=job.bin.embedding_dimensions,
+        provider_name=emb_provider,
+        model_name=emb_model,
+        dimensions=emb_dimensions,
         settings=settings,
     )
 
@@ -374,7 +377,7 @@ async def process_running_job(
         file_bytes=_load_file_bytes(job.item, settings=settings),
     )
     parser = ParserFactory.create_parser(payload)
-    parsed = parser.parse(payload)
+    parsed = await asyncio.to_thread(parser.parse, payload)
     _log_stage(job, "parse", (time.perf_counter() - parse_start) * 1000)
 
     content_hash = sha256(parsed.normalized_text.encode("utf-8")).hexdigest()
@@ -427,11 +430,6 @@ async def process_running_job(
         )
     _log_stage(job, "chunk", (time.perf_counter() - chunk_start) * 1000)
 
-    if job.item.chunk_count > 0 or current_version > 1:
-        delete_start = time.perf_counter()
-        await vector_index.delete_by_item_id(namespace=job.bin.vector_namespace, item_id=job.item.id)
-        _log_stage(job, "delete_old_vectors", (time.perf_counter() - delete_start) * 1000)
-
     embed_start = time.perf_counter()
     vector_payloads: list[VectorPayload] = []
     batch_size = max(1, settings.ingestion_batch_size)
@@ -446,8 +444,8 @@ async def process_running_job(
                 retriable=True,
             )
 
-        validate_embedding_dimensions(vectors=embeddings, expected_dimensions=job.bin.embedding_dimensions, stage="embed")
-        for chunk, embedding in zip(batch, embeddings):
+        validate_embedding_dimensions(vectors=embeddings, expected_dimensions=emb_dimensions, stage="embed")
+        for chunk, embedding in zip(batch, embeddings, strict=True):
             vector_payloads.append(
                 VectorPayload(
                     id=chunk.chunk_id,
@@ -456,6 +454,13 @@ async def process_running_job(
                 )
             )
     _log_stage(job, "embed", (time.perf_counter() - embed_start) * 1000)
+
+    # Delete previous vectors ONLY after new embeddings succeed so rate limits or
+    # transient embedding errors never wipe searchable content.
+    if job.item.chunk_count > 0 or current_version > 1:
+        delete_start = time.perf_counter()
+        await vector_index.delete_by_item_id(namespace=job.bin.vector_namespace, item_id=job.item.id)
+        _log_stage(job, "delete_old_vectors", (time.perf_counter() - delete_start) * 1000)
 
     upsert_start = time.perf_counter()
     for offset in range(0, len(vector_payloads), batch_size):

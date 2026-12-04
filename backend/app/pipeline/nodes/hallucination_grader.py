@@ -30,17 +30,22 @@ async def hallucination_grader_node(
 
     prompt_spec = prompt_registry.get("hallucination_grader")
     prompt = prompt_spec.template.format(
-        query=state.active_query,
+        query=state.user_query,
         answer=state.final_answer or "",
         context=_build_context(state.relevant_documents),
     )
-    response = await router.call_node(
-        node_name="hallucination_grader",
-        messages=[
-            ProviderMessage(role="system", content=prompt),
-            ProviderMessage(role="user", content=state.final_answer or ""),
-        ],
-    )
+    messages = [
+        ProviderMessage(role="system", content=prompt),
+        ProviderMessage(role="user", content=state.final_answer or ""),
+    ]
+    try:
+        response = await router.call_node(
+            node_name="hallucination_grader",
+            messages=messages,
+            response_format={"type": "json_object"},
+        )
+    except TypeError:
+        response = await router.call_node(node_name="hallucination_grader", messages=messages)
 
     payload = parse_model_from_text(response.content, HallucinationGradePayload)
     max_retries = pipeline_config.pipeline.hallucination_max_retries

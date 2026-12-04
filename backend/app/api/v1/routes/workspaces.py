@@ -105,6 +105,8 @@ async def rename_workspace(
 ) -> dict[str, Any]:
     member = await lock_workspace(session, workspace_id, user.id)
     workspace = await session.get(Workspace, workspace_id)
+    if workspace is None:
+        raise NotFoundError(message="Workspace not found")
     workspace.name = payload.name
     audit(session, workspace_id, user.id, "workspace.renamed", "workspace", workspace_id)
     await session.commit()
@@ -173,7 +175,7 @@ async def change_member(
                 User.deleted_at.is_(None),
             )
         )
-        if owners <= 1:
+        if (owners or 0) <= 1:
             raise conflict("Add another owner before removing or demoting the last owner")
     previous_role = target.role
     if role is None:
@@ -287,6 +289,8 @@ async def inspect_invitation(payload: TokenInput, session: Session, user: Actor)
     if invitation.email not in await verified_emails(user):
         raise ForbiddenError(message="Sign in with a verified email matching this invitation")
     workspace = await session.get(Workspace, invitation.workspace_id)
+    if workspace is None:
+        raise NotFoundError(message="Workspace not found")
     return {"name": workspace.name, "role": invitation.role, "expires_at": invitation.expires_at}
 
 
@@ -337,6 +341,8 @@ async def accept_invitation(payload: TokenInput, session: Session, user: Actor) 
     invitation.status = "accepted"
     audit(session, invitation.workspace_id, user.id, "invitation.accepted", "invitation", invitation.id)
     workspace = await session.get(Workspace, invitation.workspace_id)
+    if workspace is None:
+        raise NotFoundError(message="Workspace not found")
     await session.commit()
     return {"id": workspace.id, "name": workspace.name, "role": member.role}
 

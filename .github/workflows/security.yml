@@ -16,13 +16,17 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v3
+
       - name: Install pip-audit
         run: pip install pip-audit
 
       - name: Run pip-audit
         run: |
           cd backend
-          pip-audit --strict
+          uv export --frozen --no-hashes --no-dev --format requirements-txt -o /tmp/backend-requirements.txt
+          pip-audit --strict -r /tmp/backend-requirements.txt
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -32,7 +36,7 @@ jobs:
       - name: Frontend audit
         run: |
           cd frontend
-          npm install
+          npm ci
           npm audit --omit=dev --audit-level=high
 
       - name: Secret scan (gitleaks)

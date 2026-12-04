@@ -91,7 +91,7 @@ class LexicalCrossReranker:
             return documents[:top_n]
 
         scored: list[tuple[float, int, RetrievedDocument]] = []
-        for idx, (doc, doc_tokens) in enumerate(zip(documents, doc_token_sets)):
+        for idx, (doc, doc_tokens) in enumerate(zip(documents, doc_token_sets, strict=True)):
             base_norm = (doc.score - min_base) / base_span if max_base != min_base else 1.0
             matched_idf = sum(idf[term] for term in query_terms if term in doc_tokens)
             term_coverage = matched_idf / max_idf_sum
@@ -170,7 +170,7 @@ class CohereReranker:
             return reranked[:top_n] if reranked else await self._fallback.rerank(
                 query=query, documents=documents, top_n=top_n
             )
-        except Exception:
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError, KeyError):
             logger.warning("cohere reranker failed; falling back to lexical reranker", exc_info=True)
             return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
 

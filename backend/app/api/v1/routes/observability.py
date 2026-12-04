@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.dependencies import get_current_user, require_operator
+from app.auth.dependencies import require_operator
 from app.db.session import get_db_session
 from app.models.usage_rollup import UsageRollup
 from app.models.user import User

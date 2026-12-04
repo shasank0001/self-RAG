@@ -63,4 +63,10 @@ class LocalObjectStore:
 
 def build_object_store(settings: Settings | None = None) -> ObjectStore:
     resolved = settings or get_settings()
-    return LocalObjectStore(resolved.ingestion_storage_dir)
+    backend = (resolved.storage_backend or "local").strip().lower()
+    if backend == "local":
+        return LocalObjectStore(resolved.ingestion_storage_dir)
+    raise ValueError(
+        f"Unsupported STORAGE_BACKEND={resolved.storage_backend!r}. "
+        "Only 'local' is currently implemented."
+    )

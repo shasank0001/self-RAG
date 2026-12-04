@@ -72,23 +72,63 @@ class RawTextParser(BaseParser):
         )
 
 
+def _format_markdown_table(rows: list[list[str]]) -> str:
+    cleaned_rows = [
+        [" ".join((cell or "").split()).replace("|", "\\|") for cell in row]
+        for row in rows
+        if any((cell or "").strip() for cell in row)
+    ]
+    if not cleaned_rows:
+        return ""
+    col_count = max(len(r) for r in cleaned_rows)
+    padded = [r + [""] * (col_count - len(r)) for r in cleaned_rows]
+    lines = [
+        "| " + " | ".join(padded[0]) + " |",
+        "| " + " | ".join("---" for _ in range(col_count)) + " |",
+    ]
+    for row in padded[1:]:
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
 class PdfParser(BaseParser):
     def parse(self, payload: ParsePayload) -> ParsedText:
         if payload.file_bytes is None:
             raise ParserExecutionError(message="PDF payload is missing file bytes")
 
         try:
-            import fitz  # type: ignore[import-not-found]
+            import fitz
         except ImportError as exc:
             raise ParserExecutionError(message="PyMuPDF is not installed") from exc
 
         try:
+            page_blocks: list[str] = []
+            table_count = 0
             with fitz.open(stream=payload.file_bytes, filetype="pdf") as document:
-                pages = [document.load_page(index).get_text("text") for index in range(document.page_count)]
+                page_count = document.page_count
+                for index in range(page_count):
+                    page = document.load_page(index)
+                    page_text = (page.get_text("text") or "").strip()
+                    table_md_parts: list[str] = []
+                    if hasattr(page, "find_tables"):
+                        try:
+                            finder = page.find_tables()
+                            for table in getattr(finder, "tables", []) or []:
+                                extracted = table.extract() or []
+                                md = _format_markdown_table(extracted)
+                                if md:
+                                    table_md_parts.append(md)
+                                    table_count += 1
+                        except Exception:
+                            # Table detection is best-effort; never fail text extraction.
+                            pass
+                    parts = [p for p in (page_text, *table_md_parts) if p]
+                    if parts:
+                        page_blocks.append(f"## Page {index + 1}\n\n" + "\n\n".join(parts))
         except Exception as exc:
             raise ParserExecutionError(message="Failed to parse PDF document") from exc
 
-        normalized = normalize_text("\n".join(pages))
+        normalized = normalize_text("\n\n".join(page_blocks))
         if not normalized:
             raise ParserExecutionError(message="PDF contains no extractable text")
 
@@ -96,7 +136,8 @@ class PdfParser(BaseParser):
             normalized_text=normalized,
             metadata={
                 "parser": "pymupdf",
-                "page_count": len(pages),
+                "page_count": page_count,
+                "table_count": table_count,
             },
         )
 
@@ -107,17 +148,53 @@ class DocxParser(BaseParser):
             raise ParserExecutionError(message="DOCX payload is missing file bytes")
 
         try:
-            from docx import Document  # type: ignore[import-not-found]
+            from docx import Document
+            from docx.table import Table
+            from docx.text.paragraph import Paragraph
         except ImportError as exc:
             raise ParserExecutionError(message="python-docx is not installed") from exc
 
         try:
             doc = Document(io.BytesIO(payload.file_bytes))
-            text_parts = [paragraph.text for paragraph in doc.paragraphs]
+            text_parts: list[str] = []
+            paragraph_count = 0
+            table_count = 0
+            body = doc.element.body
+            if body is not None:
+                for child in body.iterchildren():
+                    tag = child.tag.rsplit("}", 1)[-1]
+                    if tag == "p":
+                        paragraph = Paragraph(child, doc)
+                        text = paragraph.text.strip()
+                        if not text:
+                            continue
+                        paragraph_count += 1
+                        style_name = (paragraph.style.name if paragraph.style else "") or ""
+                        if style_name.startswith("Heading "):
+                            suffix = style_name.removeprefix("Heading ").strip()
+                            level = int(suffix) if suffix.isdigit() else 2
+                            level = max(1, min(level, 6))
+                            text_parts.append(f"{'#' * level} {text}")
+                        elif style_name == "Title":
+                            text_parts.append(f"# {text}")
+                        else:
+                            text_parts.append(text)
+                    elif tag == "tbl":
+                        table = Table(child, doc)
+                        rows = [[cell.text.strip() for cell in row.cells] for row in table.rows]
+                        md = _format_markdown_table(rows)
+                        if md:
+                            table_count += 1
+                            text_parts.append(md)
+            else:
+                for paragraph in doc.paragraphs:
+                    if paragraph.text.strip():
+                        paragraph_count += 1
+                        text_parts.append(paragraph.text.strip())
         except Exception as exc:
             raise ParserExecutionError(message="Failed to parse DOCX document") from exc
 
-        normalized = normalize_text("\n".join(text_parts))
+        normalized = normalize_text("\n\n".join(text_parts))
         if not normalized:
             raise ParserExecutionError(message="DOCX contains no extractable text")
 
@@ -125,7 +202,8 @@ class DocxParser(BaseParser):
             normalized_text=normalized,
             metadata={
                 "parser": "python-docx",
-                "paragraph_count": len(text_parts),
+                "paragraph_count": paragraph_count,
+                "table_count": table_count,
             },
         )
 
@@ -145,7 +223,7 @@ class ParserFactory:
         if suffix in cls.SUPPORTED_UPLOAD_TYPES:
             return cls.SUPPORTED_UPLOAD_TYPES[suffix]
 
-        if media_type in cls.SUPPORTED_UPLOAD_TYPES.values():
+        if media_type is not None and media_type in cls.SUPPORTED_UPLOAD_TYPES.values():
             return media_type
 
         raise ParserUnsupportedTypeError(message="Only PDF, DOCX, MD, and TXT uploads are supported")

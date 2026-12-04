@@ -63,8 +63,12 @@ class OpenAIEmbeddingProvider:
                 json={"model": self.model_name, "input": texts},
             )
 
-        if response.status_code >= 500:
-            raise ExternalDependencyError(stage="embed", message="Embedding provider unavailable", retriable=True)
+        if response.status_code == 429 or response.status_code >= 500:
+            raise ExternalDependencyError(
+                stage="embed",
+                message="Embedding provider rate limited" if response.status_code == 429 else "Embedding provider unavailable",
+                retriable=True,
+            )
         if response.status_code >= 400:
             raise ExternalDependencyError(stage="embed", message=response.text, retriable=False)
 
@@ -99,8 +103,12 @@ class OllamaEmbeddingProvider:
                 },
             )
 
-        if response.status_code >= 500:
-            raise ExternalDependencyError(stage="embed", message="Ollama unavailable", retriable=True)
+        if response.status_code == 429 or response.status_code >= 500:
+            raise ExternalDependencyError(
+                stage="embed",
+                message="Ollama rate limited" if response.status_code == 429 else "Ollama unavailable",
+                retriable=True,
+            )
         if response.status_code >= 400:
             raise ExternalDependencyError(stage="embed", message=response.text, retriable=False)
 
@@ -196,7 +204,14 @@ def build_embedding_provider_from_values(
     if normalized_provider == "router":
         return RouterEmbeddingProvider(model_name=model_name, dimensions=dimensions)
 
-    return DeterministicEmbeddingProvider(model_name=model_name, dimensions=dimensions)
+    if normalized_provider in {"deterministic", "local", "test"}:
+        return DeterministicEmbeddingProvider(model_name=model_name, dimensions=dimensions)
+
+    raise ExternalDependencyError(
+        stage="embed",
+        message=f"Unsupported embedding provider: {provider_name!r}",
+        retriable=False,
+    )
 
 
 def build_embedding_provider(settings: Settings) -> EmbeddingProvider:

@@ -106,7 +106,7 @@ class BodySizeLimitMiddleware:
         body = b"".join(chunks)
         delivered = False
 
-        async def replay() -> dict[str, Any]:
+        async def replay() -> Any:
             nonlocal delivered
             if not delivered:
                 delivered = True

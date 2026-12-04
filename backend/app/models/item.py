@@ -11,7 +11,6 @@ from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.models.bin import Bin
-    from app.models.connector import Connector
     from app.models.ingestion_job import IngestionJob
     from app.models.item_version import ItemVersion
     from app.models.user import User

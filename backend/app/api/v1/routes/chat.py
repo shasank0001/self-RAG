@@ -326,7 +326,7 @@ def _thinking_completed_detail(node_name: str, result: dict[str, Any]) -> str:
         return "Rewrite step completed."
     if node_name == "answer_generator":
         retrieval_mode = result.get("retrieval_mode")
-        if hasattr(retrieval_mode, "value"):
+        if retrieval_mode is not None and hasattr(retrieval_mode, "value"):
             retrieval_mode = retrieval_mode.value
         if retrieval_mode == "grounded":
             return "Drafted a grounded answer."
@@ -402,6 +402,15 @@ def _task_to_thinking_event(
     return StreamEvent(id=f"{assistant_message_id}:{sequence_number}", event="thinking", data=payload, ts=event_ts)
 
 
+def _event_sequence(event: StreamEvent | dict[str, Any]) -> int:
+    raw_id = event.id if isinstance(event, StreamEvent) else str(event.get("id") or "")
+    try:
+        _, seq = _cursor_parts(raw_id)
+        return seq
+    except (ValueError, TypeError):
+        return 0
+
+
 async def _load_resume_events(
     session: AsyncSession,
     *,
@@ -441,9 +450,11 @@ async def _load_resume_events(
     except ValueError as exc:
         raise BadRequestError(code="cursor_invalid", message="Resume cursor is stale or invalid") from exc
 
+    max_sequence = max((_event_sequence(item) for item in events), default=0)
     running = stream_payload.get("status") == "running"
     if running and assistant_message.updated_at is not None and (datetime.now(UTC) - assistant_message.updated_at).total_seconds() >= 120:
-        event = _error_event(event_id=f"{assistant_message_id}:{len(events) + 1}", code="stream_interrupted", message="The server stopped before this turn finished")
+        max_sequence += 1
+        event = _error_event(event_id=f"{assistant_message_id}:{max_sequence}", code="stream_interrupted", message="The server stopped before this turn finished")
         events.append(event)
         assistant_message.provider_metadata = {**metadata, "stream": {
             **stream_payload, "status": "failed", "events": [item.model_dump(mode="json") for item in events],
@@ -453,12 +464,11 @@ async def _load_resume_events(
     if not events and not running:
         raise BadRequestError(code="cursor_invalid", message="Resume cursor is stale or invalid")
 
-    max_sequence = len(events)
     if sequence_number > max_sequence or (sequence_number == max_sequence and not running):
         raise BadRequestError(code="cursor_invalid", message="Resume cursor is stale or invalid")
 
     await session.commit()
-    return events[sequence_number:]
+    return [item for item in events if _event_sequence(item) > sequence_number]
 
 
 async def _persist_stream_error(message_id: UUID, event: StreamEvent) -> StreamEvent:
@@ -468,7 +478,8 @@ async def _persist_stream_error(message_id: UUID, event: StreamEvent) -> StreamE
             record = result.scalar_one_or_none()
             if record is not None:
                 events = list(record.provider_metadata.get("stream", {}).get("events", []))
-                event = event.model_copy(update={"id": f"{message_id}:{len(events) + 1}"})
+                next_seq = max((_event_sequence(item) for item in events), default=0) + 1
+                event = event.model_copy(update={"id": f"{message_id}:{next_seq}"})
                 record.provider_metadata = {**record.provider_metadata, "stream": {
                     "status": "failed", "events": [*events, event.model_dump(mode="json")],
                 }}
@@ -856,7 +867,7 @@ async def create_chat_turn(
             if assistant_record is not None:
                 event = await _persist_stream_error(assistant_message_id, event)
             yield _encode_sse(event)
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             logger.exception(LogEvent.SSE_STREAM_ERROR, extra={"chat_id": str(session_id)})
             event_id = payload.cursor or last_event_id or "error:0"
             event = _error_event(event_id=event_id, code="stream_unexpected_error", message="Unexpected stream failure")
@@ -874,11 +885,12 @@ async def create_chat_turn(
         async with SessionLocal() as access_session:
             chat_session = await require_session_owner(access_session, session_id=session_id, owner_user_id=current_user_id)
             if getattr(chat_session, "workspace_id", None) is not None:
-                if payload.cursor or last_event_id:
+                resume_cursor = payload.cursor or last_event_id
+                if resume_cursor:
                     try:
-                        message_id, _ = _cursor_parts(payload.cursor or last_event_id)
+                        message_id, _ = _cursor_parts(resume_cursor)
                     except (ValueError, TypeError):
-                        raise BadRequestError(code="cursor_invalid", message="Resume cursor is invalid")
+                        raise BadRequestError(code="cursor_invalid", message="Resume cursor is invalid") from None
                 else:
                     message_id = assistant_message_id
                 record = await access_session.get(ChatMessage, message_id)
@@ -888,7 +900,7 @@ async def create_chat_turn(
         last_access_check_at = time.monotonic()
 
     async def generate() -> AsyncIterator[str]:
-        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=256)
 
         async def pump() -> None:
             try:

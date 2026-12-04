@@ -110,8 +110,33 @@ def test_inbound_a2a_message_send_stream_and_tasks_get(monkeypatch) -> None:
             "error": None,
         }
 
+    async def fake_stream_graph(*, runtime, user_query, selected_bins, retrieval_filters=None):
+        yield ("custom", {"type": "token", "text": "Bad draft "})
+        yield ("custom", {"type": "draft_reset", "attempt": 2, "reason": "hallucination_retry"})
+        yield ("custom", {"type": "token", "text": f"Grounded A2A stream: {user_query}"})
+        yield (
+            "values",
+            {
+                "final_answer": f"Grounded A2A stream: {user_query}",
+                "retrieval_mode": "grounded",
+                "citations": [
+                    Citation(
+                        item_name="arch.md",
+                        chunk_excerpt="Hybrid search uses pgvector.",
+                        bin_title="Platform Docs",
+                        chunk_id="c-1",
+                        bin_id=bin_id,
+                        item_id=item_id,
+                        version=1,
+                    ).model_dump(mode="json")
+                ],
+                "error": None,
+            },
+        )
+
     monkeypatch.setattr(a2a_server, "resolve_principal_bins", fake_resolve_bins)
     monkeypatch.setattr(a2a_server, "invoke_knowledge_search", fake_invoke_search)
+    monkeypatch.setattr(a2a_server, "stream_self_rag_graph", fake_stream_graph)
     monkeypatch.setattr(a2a_server, "build_graph_runtime", lambda: SimpleNamespace())
 
     app = create_app()
@@ -175,7 +200,19 @@ def test_inbound_a2a_message_send_stream_and_tasks_get(monkeypatch) -> None:
             for line in stream_resp.text.splitlines()
             if line.startswith("data: ")
         ]
-        assert [e["result"]["kind"] for e in events] == ["status-update", "artifact-update", "status-update"]
+        assert [e["result"]["kind"] for e in events] == [
+            "status-update",
+            "artifact-update",
+            "artifact-update",
+            "artifact-update",
+            "artifact-update",
+            "status-update",
+        ]
+        # Reset event replaces prior draft (append=False) and final artifact-update carries citations data.
+        assert events[2]["result"]["append"] is False
+        assert events[4]["result"]["artifact"]["parts"][0]["kind"] == "data"
+        assert len(events[4]["result"]["artifact"]["parts"][0]["data"]["citations"]) == 1
+        assert events[-1]["result"]["status"]["state"] == "completed"
         assert events[-1]["result"]["final"] is True
 
         # 4. Unauthorized bin rejected

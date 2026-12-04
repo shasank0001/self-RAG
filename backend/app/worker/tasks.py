@@ -206,7 +206,7 @@ def sync_connector_task(
     except ConnectorError as exc:
         if exc.retriable:
             countdown = exc.retry_after_seconds or (15 * (2 ** self.request.retries))
-            raise self.retry(exc=exc, countdown=min(countdown, 600))
+            raise self.retry(exc=exc, countdown=min(countdown, 600)) from exc
         raise
 
 

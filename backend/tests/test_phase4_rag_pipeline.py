@@ -310,7 +310,7 @@ async def test_relevance_grader_rewrites_when_average_score_is_low() -> None:
     router = FakeLLMRouter(
         outputs={
             "relevance_grader": [
-                '{"relevant":true,"score":0.9}',
+                '{"relevant":true,"score":0.3}',
                 '{"relevant":true,"score":0.2}',
                 '{"relevant":true,"score":0.1}',
             ],

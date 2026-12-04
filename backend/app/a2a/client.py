@@ -8,7 +8,7 @@ from uuid import uuid4
 import httpx
 
 from app.core.config import Settings, get_settings
-from app.core.errors import AppError, BadRequestError, UpstreamError
+from app.core.errors import BadRequestError, UpstreamError
 from app.core.http_client import ResponseSizeLimitExceeded, managed_http_client, read_bounded_response
 from app.services.connectors.base import ConnectorError
 from app.services.connectors.web_crawler import validate_public_http_url_async
@@ -186,9 +186,10 @@ async def discover_agent_card(
         resolve_dns=resolve_dns,
         allow_internal_host=allowed_internal,
     )
-    capabilities = card.get("capabilities") if isinstance(card.get("capabilities"), dict) else {}
-    raw_skills = card.get("skills") if isinstance(card.get("skills"), list) else []
-    skills = [s for s in raw_skills if isinstance(s, dict)]
+    raw_capabilities = card.get("capabilities")
+    capabilities: dict[str, Any] = raw_capabilities if isinstance(raw_capabilities, dict) else {}
+    raw_skills = card.get("skills")
+    skills = [s for s in raw_skills if isinstance(s, dict)] if isinstance(raw_skills, list) else []
 
     return DiscoveredAgentCard(
         name=str(card.get("name") or "External A2A Agent")[:160],
@@ -266,7 +267,8 @@ async def delegate_to_a2a_peer(
                     elif part.get("kind") == "data" and isinstance(part.get("data"), dict):
                         data_artifacts.append(part["data"])
 
-    status_obj = result.get("status") if isinstance(result.get("status"), dict) else {}
+    raw_status = result.get("status")
+    status_obj: dict[str, Any] = raw_status if isinstance(raw_status, dict) else {}
     state = str(status_obj.get("state") or result.get("state") or "completed")
 
     return {

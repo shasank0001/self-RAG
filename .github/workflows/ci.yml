@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: pgvector/pgvector:pg17
         env:
           POSTGRES_DB: selfrag
           POSTGRES_USER: postgres
@@ -39,6 +39,10 @@ jobs:
       - uses: astral-sh/setup-uv@v3
       - name: Install backend dependencies
         run: uv sync --extra dev
+      - name: Lint backend (ruff)
+        run: uv run ruff check app/
+      - name: Typecheck backend (mypy)
+        run: uv run mypy app/
       - name: Migration check
         run: uv run alembic upgrade head
       - name: Run backend tests

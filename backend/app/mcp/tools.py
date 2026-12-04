@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.principal import Principal, resolve_principal_bins
-from app.core.errors import AppError, BadRequestError, ForbiddenError, UpstreamError
+from app.core.errors import BadRequestError, ForbiddenError, UpstreamError
 from app.models.bin import Bin
 from app.models.item import Item
 from app.pipeline.graph import GraphRuntime, build_graph_runtime, invoke_knowledge_search

@@ -1,5 +1,4 @@
 from datetime import datetime
-from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 from typing import Any
@@ -166,7 +165,8 @@ async def set_access(
     record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
     if record.workspace_id is None:
         raise BadRequestError(message="Personal bins cannot be shared. Create a company bin first.")
-    await lock_workspace(session, record.workspace_id, current_user.id, admin=False)
+    workspace_id = record.workspace_id
+    await lock_workspace(session, workspace_id, current_user.id, admin=False)
     await session.execute(select(Bin.id).where(Bin.id == bin_id).with_for_update())
     record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
     await session.refresh(record)
@@ -185,11 +185,11 @@ async def set_access(
             raise BadRequestError(message="Duplicate access grant")
         principals.add(principal)
         if grant.user_id:
-            await require_workspace_member(session, record.workspace_id, grant.user_id)
+            await require_workspace_member(session, workspace_id, grant.user_id)
         else:
             group = await session.scalar(
                 select(WorkspaceGroup.id).where(
-                    WorkspaceGroup.id == grant.group_id, WorkspaceGroup.workspace_id == record.workspace_id
+                    WorkspaceGroup.id == grant.group_id, WorkspaceGroup.workspace_id == workspace_id
                 )
             )
             if group is None:
@@ -200,7 +200,7 @@ async def set_access(
     record.updated_at = utcnow()
     audit(
         session,
-        record.workspace_id,
+        workspace_id,
         current_user.id,
         "bin.access_changed",
         "bin",
@@ -222,17 +222,18 @@ async def transfer_ownership(
     record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
     if record.workspace_id is None:
         raise BadRequestError(message="Personal bins cannot be transferred")
-    await lock_workspace(session, record.workspace_id, current_user.id, admin=False)
+    workspace_id = record.workspace_id
+    await lock_workspace(session, workspace_id, current_user.id, admin=False)
     await session.execute(select(Bin.id).where(Bin.id == bin_id).with_for_update())
     record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, manage=True)
-    target = await require_workspace_member(session, record.workspace_id, payload.user_id)
+    target = await require_workspace_member(session, workspace_id, payload.user_id)
     if target.role == "viewer":
         raise BadRequestError(message="Choose a member who can maintain this bin: editor, admin, or owner")
     previous_owner = record.user_id
     record.user_id = payload.user_id
     audit(
         session,
-        record.workspace_id,
+        workspace_id,
         current_user.id,
         "bin.ownership_transferred",
         "bin",

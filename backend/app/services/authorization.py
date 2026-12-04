@@ -118,7 +118,7 @@ async def require_session_owner(session: AsyncSession, *, session_id: UUID, owne
     record = result.scalar_one_or_none()
     if record is None:
         raise NotFoundError(message="Session not found")
-    if getattr(record, "workspace_id", None) is not None:
+    if record.workspace_id is not None:
         await require_workspace_member(session, record.workspace_id, owner_user_id)
     return record
 
