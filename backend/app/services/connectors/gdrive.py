@@ -243,28 +243,48 @@ class GoogleDriveConnector:
                 token_resp = await self._request(client, "GET", "/changes/startPageToken")
                 next_cursor = str(token_resp.json().get("startPageToken") or "") or None
 
-                query_parts = ["trashed = false"]
-                if folder_id:
-                    safe_folder = folder_id.replace("'", "\\'")
-                    query_parts.append(f"'{safe_folder}' in parents")
-
                 files: list[dict[str, Any]] = []
-                list_page_token: str | None = None
-                while len(files) < max_files:
-                    params: dict[str, Any] = {
-                        "q": " and ".join(query_parts),
-                        "pageSize": min(100, max_files - len(files)),
-                        "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink,trashed,parents)",
-                    }
-                    if list_page_token:
-                        params["pageToken"] = list_page_token
-                    list_resp = await self._request(client, "GET", "/files", params=params)
-                    list_payload = list_resp.json()
-                    batch = list_payload.get("files") or []
-                    files.extend(f for f in batch if isinstance(f, dict))
-                    list_page_token = list_payload.get("nextPageToken")
-                    if not list_page_token or not batch:
-                        break
+                folder_queue: list[str | None] = [folder_id]
+                visited_folders: set[str] = {folder_id} if folder_id else set()
+                max_folders = 25
+
+                while folder_queue and len(files) < max_files:
+                    current_folder = folder_queue.pop(0)
+                    query_parts = ["trashed = false"]
+                    if current_folder:
+                        safe_folder = current_folder.replace("'", "\\'")
+                        query_parts.append(f"'{safe_folder}' in parents")
+
+                    list_page_token: str | None = None
+                    while len(files) < max_files:
+                        params: dict[str, Any] = {
+                            "q": " and ".join(query_parts),
+                            "pageSize": min(100, max_files - len(files)),
+                            "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink,trashed,parents)",
+                        }
+                        if list_page_token:
+                            params["pageToken"] = list_page_token
+                        list_resp = await self._request(client, "GET", "/files", params=params)
+                        list_payload = list_resp.json()
+                        batch = list_payload.get("files") or []
+                        for entry in batch:
+                            if not isinstance(entry, dict):
+                                continue
+                            if entry.get("mimeType") == "application/vnd.google-apps.folder":
+                                sub_id = str(entry.get("id") or "").strip()
+                                if (
+                                    current_folder
+                                    and sub_id
+                                    and sub_id not in visited_folders
+                                    and len(visited_folders) < max_folders
+                                ):
+                                    visited_folders.add(sub_id)
+                                    folder_queue.append(sub_id)
+                                continue
+                            files.append(entry)
+                        list_page_token = list_payload.get("nextPageToken")
+                        if not list_page_token or not batch:
+                            break
 
                 for file_meta in files[:max_files]:
                     try:

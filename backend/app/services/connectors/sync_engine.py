@@ -370,19 +370,31 @@ async def run_connector_sync(
         await session.commit()
 
         # Perform vector/storage deletions only after DB tombstones commit so rollbacks never orphan active rows.
+        failed_vector_deletes: list[str] = []
         for deleted_item_id, paths_to_delete in pending_deletions:
-            try:
-                await resolved_index.delete_by_item_id(
-                    namespace=target_bin.vector_namespace,
-                    item_id=deleted_item_id,
-                )
-            except Exception:  # noqa: BLE001
-                logger.warning("Failed deleting vectors for tombstoned item %s", deleted_item_id, exc_info=True)
+            deleted_ok = False
+            for _attempt in range(2):
+                try:
+                    await resolved_index.delete_by_item_id(
+                        namespace=target_bin.vector_namespace,
+                        item_id=deleted_item_id,
+                    )
+                    deleted_ok = True
+                    break
+                except Exception:  # noqa: BLE001
+                    logger.warning("Failed deleting vectors for tombstoned item %s", deleted_item_id, exc_info=True)
+            if not deleted_ok:
+                failed_vector_deletes.append(str(deleted_item_id))
             for path in paths_to_delete:
                 try:
                     resolved_store.delete(path)
                 except OSError:
                     logger.warning("Failed deleting stored file for tombstoned item %s", deleted_item_id)
+        if failed_vector_deletes:
+            warning_msg = f"Vector cleanup failed for {len(failed_vector_deletes)} deleted item(s)."
+            sync_run.error_message = warning_msg
+            connector.last_error = warning_msg
+            await session.commit()
     except Exception as exc:  # noqa: BLE001
         failed_at = datetime.now(UTC)
         is_domain_error = isinstance(exc, ConnectorError)
