@@ -1055,6 +1055,23 @@ class LLMRouter:
                 if provider_name == node_config.provider
                 else self._pipeline_config.llm.fallback_models.get(provider_name, node_config.model)
             )
+            if provider_name != node_config.provider:
+                logger.warning(
+                    LogEvent.PROVIDER_FALLBACK,
+                    extra={
+                        "provider": provider_name,
+                        "model": model_name,
+                        "fallback_from": previous_provider,
+                        "fallback_attempt": provider_index,
+                        "node_name": node_name,
+                    },
+                )
+                metrics.inc(
+                    "selfrag_provider_fallback_total",
+                    provider=provider_name,
+                    model=model_name,
+                    node=node_name,
+                )
             stream_fn = getattr(adapter, "stream_generate", None)
 
             for attempt in range(1, attempts_per_provider + 1):
@@ -1074,18 +1091,34 @@ class LLMRouter:
                 emitted_any = False
                 final_response: ProviderResponse | None = None
                 try:
-                    if callable(stream_fn):
-                        async for chunk in stream_fn(request):
-                            if chunk.delta_text:
-                                emitted_any = True
-                                yield RouterStreamEvent(kind="token", text=chunk.delta_text)
-                            if chunk.response is not None:
-                                final_response = chunk.response
-                    else:
-                        final_response = await adapter.generate(request)
-                        if final_response.content:
-                            emitted_any = True
-                            yield RouterStreamEvent(kind="token", text=final_response.content)
+                    with bind_request_context(
+                        provider=provider_name,
+                        model=model_name,
+                        fallback_attempt=provider_index,
+                    ):
+                        with start_span(
+                            "llm.provider.stream",
+                            attributes={
+                                "node_name": node_name,
+                                "provider": provider_name,
+                                "model": model_name,
+                                "attempt": attempt,
+                                "fallback_attempt": provider_index,
+                            },
+                        ) as span:
+                            if callable(stream_fn):
+                                async for chunk in stream_fn(request):
+                                    if chunk.delta_text:
+                                        emitted_any = True
+                                        yield RouterStreamEvent(kind="token", text=chunk.delta_text)
+                                    if chunk.response is not None:
+                                        final_response = chunk.response
+                            else:
+                                final_response = await adapter.generate(request)
+                                if final_response.content:
+                                    emitted_any = True
+                                    yield RouterStreamEvent(kind="token", text=final_response.content)
+                            span.set_attribute("duration_ms", round((time.perf_counter() - started) * 1000, 3))
                 except RouterCallError as exc:
                     self._record_failure(
                         node_name=node_name,

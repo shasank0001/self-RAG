@@ -98,6 +98,40 @@ def _round_robin_merge(
     return merged
 
 
+_FOLLOWUP_STARTERS = (
+    "what about",
+    "how about",
+    "and ",
+    "why ",
+    "it ",
+    "that ",
+    "this ",
+    "those ",
+    "they ",
+    "explain more",
+    "tell me more",
+)
+
+
+def _contextualize_retrieval_query(state: GraphState) -> str:
+    """Enrich short follow-up queries with the previous user turn before first-pass retrieval."""
+    base_query = state.active_query
+    if state.rewritten_query or not state.conversation_history:
+        return base_query
+    lowered = base_query.strip().lower()
+    words = lowered.split()
+    is_followup = len(words) <= 7 or any(lowered.startswith(prefix) for prefix in _FOLLOWUP_STARTERS)
+    if not is_followup:
+        return base_query
+    for msg in reversed(state.conversation_history):
+        if msg.role == "user" and msg.content.strip():
+            prev = " ".join(msg.content.strip().split())[:200]
+            if prev.lower() != lowered:
+                return f"{prev} | {base_query}"
+            break
+    return base_query
+
+
 async def retrieval_node(
     state: GraphState,
     *,
@@ -142,7 +176,8 @@ async def retrieval_node(
             "reranker_enabled": reranker_enabled,
         },
     ) as span:
-        query_vector, resolution = await embedding_router.embed_query(query=state.active_query, selected_bins=state.selected_bins)
+        retrieval_query = _contextualize_retrieval_query(state)
+        query_vector, resolution = await embedding_router.embed_query(query=retrieval_query, selected_bins=state.selected_bins)
 
         bin_lookup = {str(item.id): item for item in state.selected_bins}
 
@@ -151,7 +186,7 @@ async def retrieval_node(
             if state.retrieval_filters is not None and not state.retrieval_filters.is_empty()
             else {}
         )
-        auto_filter = {} if explicit_filter else extract_auto_filters(state.active_query).to_metadata_filter()
+        auto_filter = {} if explicit_filter else extract_auto_filters(retrieval_query).to_metadata_filter()
         active_filter = explicit_filter or auto_filter
         using_auto_filter = bool(auto_filter)
 

@@ -272,6 +272,8 @@ async def persist_chat_turn_result(
 
     retrieval_mode = graph_state.retrieval_mode or RetrievalMode.PARAMETRIC
     provider_metadata = _provider_metadata(graph_state, thinking_steps=thinking_steps)
+    if "hallucination_grader:retry_cap_reached" in graph_state.edge_transitions:
+        provider_metadata["grounding_unverified"] = True
     if stream_events:
         resolved_id = assistant_message_id or UUID(str(stream_events[0]["id"]).split(":", 1)[0])
         provider_metadata["stream"] = {
