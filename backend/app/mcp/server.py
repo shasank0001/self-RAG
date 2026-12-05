@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from typing import Any
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, Request, Response, status
@@ -11,6 +12,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.principal import Principal, get_current_principal
+from app.core.config import get_settings
 from app.core.errors import AppError
 from app.db.session import get_db_session
 from app.mcp.tools import MCP_TOOL_DEFINITIONS, execute_mcp_tool
@@ -65,6 +67,28 @@ async def mcp_delete_session(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+def _is_allowed_mcp_origin(origin: str | None) -> bool:
+    """Validate Origin header per MCP Streamable HTTP spec against DNS rebinding."""
+    if not origin:
+        return True
+    parsed = urlparse(origin.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    normalized = f"{parsed.scheme}://{parsed.netloc}".lower()
+    if parsed.hostname.lower() in {"localhost", "127.0.0.1"}:
+        return True
+    settings = get_settings()
+    allowed: set[str] = set()
+    api_parsed = urlparse(settings.api_base_url or "")
+    if api_parsed.scheme and api_parsed.netloc:
+        allowed.add(f"{api_parsed.scheme}://{api_parsed.netloc}".lower())
+    for raw in (settings.cors_allowed_origins or "").split(","):
+        candidate = raw.strip().rstrip("/").lower()
+        if candidate:
+            allowed.add(candidate)
+    return normalized in allowed
+
+
 @router.post("")
 async def mcp_endpoint(
     request: Request,
@@ -72,9 +96,12 @@ async def mcp_endpoint(
     session: AsyncSession = Depends(get_db_session),
     mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id"),
 ) -> Response:
+    if not _is_allowed_mcp_origin(request.headers.get("origin")):
+        return _jsonrpc_error(None, code=-32000, message="Forbidden: invalid Origin header", http_status=403)
+
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
         return _jsonrpc_error(None, code=-32700, message="Parse error: invalid JSON payload", http_status=400)
 
     if not isinstance(body, dict) or body.get("jsonrpc") != "2.0":

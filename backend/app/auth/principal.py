@@ -106,7 +106,8 @@ async def resolve_principal_from_bearer(
 
     claims = await asyncio.to_thread(verify_clerk_token, token)
     sync_result = await get_or_create_user_from_claims(session, claims)
-    await session.commit()
+    if sync_result.created or session.dirty:
+        await session.commit()
     user = sync_result.user
 
     if workspace_id_header is not None:

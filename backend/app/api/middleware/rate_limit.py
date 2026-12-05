@@ -4,17 +4,27 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import logging
+import re
 import time
 from typing import Any
 
-from fastapi import Request
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 _ACTIVE_RATE_LIMITERS: set["RateLimitMiddleware"] = set()
+_UUID_SEGMENT_RE = re.compile(
+    r"/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?=/|$)"
+)
+_INT_SEGMENT_RE = re.compile(r"/\d+(?=/|$)")
+
+
+def normalize_rate_limit_path(path: str) -> str:
+    """Collapse dynamic UUID and numeric path IDs so callers cannot bypass limits via random IDs."""
+    normalized = _UUID_SEGMENT_RE.sub("/:id", path or "/")
+    return _INT_SEGMENT_RE.sub("/:id", normalized)
 
 
 async def close_rate_limit_redis() -> None:
@@ -69,9 +79,11 @@ class _Bucket:
     updated_at: float
 
 
-class RateLimitMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, settings: Settings | None = None) -> None:
-        super().__init__(app)
+class RateLimitMiddleware:
+    """Pure ASGI token-bucket rate limiter (avoids BaseHTTPMiddleware SSE buffering caveats)."""
+
+    def __init__(self, app: ASGIApp, settings: Settings | None = None) -> None:
+        self.app = app
         self._settings = settings or get_settings()
         self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
         self._max_buckets = max(self._settings.rate_limit_max_buckets, 100)
@@ -82,9 +94,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         _ACTIVE_RATE_LIMITERS.add(self)
 
     @staticmethod
-    def _client_key(request: Request) -> str:
-        client_host = request.client.host if request.client else "unknown"
-        return f"{client_host}:{request.url.path}"
+    def _client_key_from_scope(scope: Scope) -> str:
+        client = scope.get("client")
+        client_host = client[0] if client else "unknown"
+        for header_name, header_val in scope.get("headers") or ():
+            if header_name == b"x-forwarded-for":
+                first_ip = header_val.decode("latin-1").split(",", 1)[0].strip()
+                if first_ip:
+                    client_host = first_ip
+                break
+        path = normalize_rate_limit_path(str(scope.get("path") or "/"))
+        return f"{client_host}:{path}"
 
     def _get_redis(self):
         if not self._settings.rate_limit_use_redis or not self._settings.redis_url:
@@ -163,16 +183,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         return await self._allow_local(key, refill_rate, burst)
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        if not self._settings.rate_limit_enabled:
-            return await call_next(request)
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http" or not self._settings.rate_limit_enabled:
+            await self.app(scope, receive, send)
+            return
 
-        if request.url.path in {"/api/v1/health", "/api/v1/ready", "/metrics"}:
-            return await call_next(request)
+        path = str(scope.get("path") or "/")
+        if path in {"/api/v1/health", "/api/v1/ready", "/metrics"}:
+            await self.app(scope, receive, send)
+            return
 
-        allowed, retry_after = await self._allow(self._client_key(request))
+        allowed, retry_after = await self._allow(self._client_key_from_scope(scope))
         if not allowed:
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=429,
                 content={
                     "error": {
@@ -183,5 +206,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 },
                 headers={"Retry-After": str(max(int(retry_after), 1))},
             )
+            await response(scope, receive, send)
+            return
 
-        return await call_next(request)
+        await self.app(scope, receive, send)
