@@ -444,6 +444,15 @@ export function ChatPage() {
                 <strong>{message.role === "assistant" ? "Assistant" : "You"}</strong>
                 <div className="message-meta-actions">
                   {message.role === "assistant" ? <RetrievalModeBadge mode={message.retrieval_mode} /> : null}
+                  {message.role === "assistant" &&
+                  (message.provider_metadata as { grounding_unverified?: boolean } | null)?.grounding_unverified ? (
+                    <span
+                      className="mode-badge mode-badge--parametric"
+                      title="Grounding check reached max retries; verify claims against the cited sources."
+                    >
+                      Unverified grounding
+                    </span>
+                  ) : null}
                   {message.role === "assistant" && message.content ? (
                     <CopyTextButton text={message.content} />
                   ) : null}

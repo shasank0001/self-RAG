@@ -60,6 +60,8 @@ jobs:
           node-version: "20"
       - name: Install dependencies
         run: npm ci
+      - name: Typecheck frontend
+        run: npm run typecheck
       - name: Run frontend regression tests
         run: npm test
       - name: Build frontend
