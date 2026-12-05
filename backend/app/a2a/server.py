@@ -215,7 +215,9 @@ async def _execute_a2a_message(
         result_json={"bin_ids_used": [str(b.id) for b in bins]},
     )
     session.add(task)
-    await session.flush()
+    # Commit working state BEFORE long LLM/RAG execution so no DB transaction stays open
+    # across network I/O and in-flight tasks are visible to tasks/get and tasks/cancel.
+    await session.commit()
 
     try:
         if not selected_bins:
@@ -324,7 +326,7 @@ async def a2a_endpoint(
             result_json={"bin_ids_used": [str(b.id) for b in bins]},
         )
         session.add(task)
-        await session.flush()
+        await session.commit()
 
         async def event_stream() -> AsyncIterator[str]:
             task_id_str = str(task.id)

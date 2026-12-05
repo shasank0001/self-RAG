@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, cast
 
 from langgraph.config import get_stream_writer
@@ -47,6 +47,7 @@ class GraphRuntime:
     vector_index: VectorIndex
     checkpointer: Any = None
     store: Any = None
+    _compiled_graphs: dict[bool, Any] = field(default_factory=dict, repr=False)
 
 
 def build_graph_runtime(
@@ -290,6 +291,9 @@ def _with_node_timeout(
 
 
 def _build_compiled_graph(runtime: GraphRuntime, *, enable_token_streaming: bool = False):
+    cached = runtime._compiled_graphs.get(enable_token_streaming)
+    if cached is not None:
+        return cached
     config = runtime.pipeline_config
     timeout_ms = config.pipeline.node_timeout_ms
 
@@ -397,7 +401,9 @@ def _build_compiled_graph(runtime: GraphRuntime, *, enable_token_streaming: bool
     builder.add_conditional_edges("hallucination_grader", _route_after_hallucination, ["answer_generator", END, "abort"])
     builder.add_edge("abort", END)
 
-    return builder.compile(checkpointer=runtime.checkpointer, store=runtime.store)
+    compiled = builder.compile(checkpointer=runtime.checkpointer, store=runtime.store)
+    runtime._compiled_graphs[enable_token_streaming] = compiled
+    return compiled
 
 
 def _initial_graph_state(

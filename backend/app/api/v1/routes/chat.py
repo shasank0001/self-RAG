@@ -536,10 +536,10 @@ async def create_chat_turn(
                                 effective_cursor = item.id
                                 if item.event in {"done", "error"}:
                                     return
-                            idle_seconds = 0.0 if replay_events else idle_seconds + 0.1
+                            idle_seconds = 0.0 if replay_events else idle_seconds + 0.25
                             if idle_seconds >= 120:
                                 raise BadRequestError(code="stream_interrupted", message="The unfinished turn was interrupted; send a new message")
-                            await asyncio.sleep(0.1)
+                            await asyncio.sleep(0.25)
 
                     if payload.message is None or not payload.message.strip():
                         raise BadRequestError(code="message_required", message="Message is required when cursor is not provided")
