@@ -37,8 +37,8 @@ def test_request_context_filter_injects_fields() -> None:
     )
     with bind_request_context(request_id="req-2", chat_id="chat-2", job_id=str(uuid4())):
         assert RequestContextFilter().filter(record) is True
-    assert getattr(record, "request_id") == "req-2"
-    assert getattr(record, "chat_id") == "chat-2"
+    assert record.request_id == "req-2"
+    assert record.chat_id == "chat-2"
 
 
 def test_json_formatter_outputs_context_fields() -> None:

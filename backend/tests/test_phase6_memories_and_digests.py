@@ -8,7 +8,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.api.v1.routes import digests as digest_routes
-from app.api.v1.routes import memories as memory_routes
 from app.auth.dependencies import get_current_user
 from app.db.session import get_db_session
 from app.main import create_app
@@ -23,7 +22,7 @@ from app.models.memory_and_digest import (
     UserMemory,
 )
 from app.models.user import User
-from app.services.digests import build_digest_markdown, find_due_digest_schedule_ids, run_digest
+from app.services.digests import find_due_digest_schedule_ids, run_digest
 from app.services.memory_service import (
     contains_secret_like_content,
     extract_candidate_memories,
