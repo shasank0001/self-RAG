@@ -2,7 +2,7 @@ groups:
   - name: self-rag-phase6
     rules:
       - alert: SelfRagHighChatLatencyP95
-        expr: histogram_quantile(0.95, sum by (le) (rate(selfrag_provider_call_latency_ms_bucket[5m]))) > 2.5
+        expr: histogram_quantile(0.95, sum by (le) (rate(selfrag_provider_call_latency_ms_bucket[5m]))) > 2500
         for: 10m
         labels:
           severity: warning
@@ -10,7 +10,7 @@ groups:
           owner: rag-platform
         annotations:
           summary: "Chat provider latency p95 is elevated"
-          description: "Provider p95 latency over 2.5s for 10m"
+          description: "Provider p95 latency over 2500ms (2.5s) for 10m"
           runbook: "docs/runbooks/slo_and_alert_policy.md"
 
       - alert: SelfRagProviderFallbackSpike

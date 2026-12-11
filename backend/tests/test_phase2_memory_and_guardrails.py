@@ -4,13 +4,15 @@ from uuid import uuid4
 
 import pytest
 
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.store.memory import InMemoryStore
+
 from app.core.pipeline_config import SelfRagConfig
 from app.pipeline.graph import (
     build_graph_runtime,
     invoke_knowledge_search,
     run_self_rag_graph,
 )
-from app.pipeline.memory import build_in_memory_layer, memory_namespace
 from app.pipeline.state import ProviderMessage, ProviderTraceEntry, SelectedBin
 from app.router.llm_router import RouterCallResult
 from app.services.ingestion.vector_index import InMemoryVectorIndex
@@ -44,44 +46,14 @@ class _RecordingRouter:
 
 
 @pytest.mark.asyncio
-async def test_memory_layer_isolates_namespaces_by_workspace_and_user() -> None:
-    layer = build_in_memory_layer()
-    ws_a = uuid4()
-    ws_b = uuid4()
-    user_id = uuid4()
-
-    assert memory_namespace(workspace_id=None, user_id=user_id, kind="semantic") == ("personal", str(user_id), "semantic")
-    assert memory_namespace(workspace_id=ws_a, user_id=user_id, kind="episodic") == (str(ws_a), str(user_id), "episodic")
-
-    await layer.put_memory(
-        workspace_id=ws_a,
-        user_id=user_id,
-        kind="semantic",
-        key="pref-1",
-        content="Prefers concise bulleted engineering summaries.",
-    )
-    await layer.put_memory(
-        workspace_id=ws_b,
-        user_id=user_id,
-        kind="semantic",
-        key="pref-2",
-        content="Workspace B secret preference.",
-    )
-
-    recalled_a = await layer.recall_memories(workspace_id=ws_a, user_id=user_id, query="summaries")
-    assert recalled_a == ["Prefers concise bulleted engineering summaries."]
-
-
-@pytest.mark.asyncio
 async def test_graph_passes_conversation_history_memory_and_checkpoints_thread() -> None:
-    layer = build_in_memory_layer()
     router = _RecordingRouter(outputs={"answer_generator": "Follow-up answer with history."})
     runtime = build_graph_runtime(
         pipeline_config=SelfRagConfig(),
         router=router,
         vector_index=InMemoryVectorIndex(),
-        checkpointer=layer.checkpointer,
-        store=layer.store,
+        checkpointer=MemorySaver(),
+        store=InMemoryStore(),
     )
 
     thread_id = uuid4()

@@ -105,28 +105,46 @@ async def test_fallback_continuity_and_latency_budget_under_primary_degradation(
     assert all(latency < 1500 for latency in degraded_latencies)
 
 
-def test_alert_rules_trigger_and_recover_in_controlled_mode() -> None:
+def test_alert_rules_thresholds_and_real_ingestion_prometheus_metrics() -> None:
+    import re
+
+    from app.observability.metrics import get_metrics_registry
+    from app.services.ingestion.metrics import IngestionMetricsRegistry
+
     with open(REPO_ROOT / "ops/monitoring/prometheus/alerts_phase6.yml", encoding="utf-8") as f:
         payload = yaml.safe_load(f)
 
-    rules = payload["groups"][0]["rules"]
-    names = {rule["alert"] for rule in rules}
+    rules = {rule["alert"]: rule for rule in payload["groups"][0]["rules"]}
     assert {
         "SelfRagHighChatLatencyP95",
         "SelfRagProviderFallbackSpike",
         "SelfRagIngestionFailuresHigh",
         "SelfRagCostDriftDetected",
-    }.issubset(names)
+    }.issubset(rules.keys())
 
-    # controlled trigger/recover checks mirroring thresholds in the alert expressions
-    assert 2.6 > 2.5  # latency fires
-    assert 2.3 <= 2.5  # latency recovers
-    assert 0.6 > 0.5  # fallback spike fires
-    assert 0.2 <= 0.5  # fallback recovers
-    assert 0.06 > 0.05  # ingestion failure fires
-    assert 0.03 <= 0.05  # ingestion failure recovers
-    assert 0.11 > 0.1  # cost drift fires
-    assert 0.05 <= 0.1  # cost drift recovers
+    # Verify latency alert compares millisecond histogram against millisecond threshold (2500ms, not 2.5).
+    latency_expr = str(rules["SelfRagHighChatLatencyP95"]["expr"])
+    assert "selfrag_provider_call_latency_ms_bucket" in latency_expr
+    latency_match = re.search(r">\s*([0-9]+(?:\.[0-9]+)?)\s*$", latency_expr)
+    assert latency_match is not None
+    assert float(latency_match.group(1)) == 2500.0
+
+    assert "selfrag_provider_fallback_total" in str(rules["SelfRagProviderFallbackSpike"]["expr"])
+    assert 'selfrag_ingestion_jobs_total{status="failed"}' in str(rules["SelfRagIngestionFailuresHigh"]["expr"])
+    assert "selfrag_usage_cost_drift_events_total" in str(rules["SelfRagCostDriftDetected"]["expr"])
+
+    # Verify real Prometheus emission and bounded stage duration history.
+    ingestion_metrics = IngestionMetricsRegistry()
+    ingestion_metrics.incr("failed")
+    ingestion_metrics.incr("succeeded")
+    for idx in range(1200):
+        ingestion_metrics.observe_stage("parse", float(idx))
+
+    assert len(ingestion_metrics.stage_durations_ms["parse"]) == 1000
+    prom_text = get_metrics_registry().render_prometheus()
+    assert 'selfrag_ingestion_jobs_total{status="failed"}' in prom_text
+    assert 'selfrag_ingestion_jobs_total{status="succeeded"}' in prom_text
+    assert 'selfrag_ingestion_stage_duration_ms_bucket{le=' in prom_text
 
 
 def test_stream_cursor_monotonicity_under_replay() -> None:
