@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from hashlib import sha256
+import json
 import logging
 from typing import Any
 
@@ -29,6 +30,46 @@ _SUPPORTED_DOWNLOAD_MIMES: dict[str, str] = {
     "text/plain": ".txt",
     "text/markdown": ".md",
 }
+
+
+_FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+
+
+def _parse_drive_cursor(cursor: str | None) -> tuple[str | None, set[str]]:
+    """Decode either a legacy plain startPageToken string or a JSON cursor containing watched folders."""
+    if not cursor:
+        return None, set()
+    stripped = cursor.strip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            return stripped, set()
+        if isinstance(payload, dict):
+            token_raw = payload.get("token")
+            token = str(token_raw).strip() if token_raw else None
+            folders_raw = payload.get("folders")
+            folders = (
+                {str(fid).strip() for fid in folders_raw if str(fid).strip()}
+                if isinstance(folders_raw, list)
+                else set()
+            )
+            return token, folders
+    return stripped, set()
+
+
+def _serialize_drive_cursor(
+    page_token: str | None,
+    *,
+    folder_id: str | None,
+    watched_folders: set[str],
+) -> str | None:
+    if not page_token:
+        return None
+    if not folder_id:
+        return page_token
+    all_folders = sorted({folder_id, *watched_folders})
+    return json.dumps({"token": page_token, "folders": all_folders}, sort_keys=True)
 
 
 def _parse_iso_datetime(value: str | None) -> datetime | None:
@@ -189,7 +230,7 @@ class GoogleDriveConnector:
                     client,
                     "GET",
                     f"/files/{file_id}",
-                    params={"alt": "media"},
+                    params={"alt": "media", "supportsAllDrives": "true"},
                     max_bytes=_MAX_DOWNLOAD_BYTES,
                 )
             except ResponseSizeLimitExceeded as exc:
@@ -231,6 +272,90 @@ class GoogleDriveConnector:
 
         return None
 
+    async def _is_in_watched_subtree(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        root_folder_id: str,
+        parents: list[str],
+        watched_folders: set[str],
+        ancestor_cache: dict[str, bool],
+        max_depth: int = 12,
+    ) -> bool:
+        """Verify whether any parent belongs to the watched folder subtree (with parent-chain resolution)."""
+        clean_parents = [str(p).strip() for p in parents if str(p).strip()]
+        if not clean_parents:
+            return False
+        for parent_id in clean_parents:
+            if parent_id == root_folder_id or parent_id in watched_folders:
+                return True
+            cached = ancestor_cache.get(parent_id)
+            if cached is True:
+                return True
+
+        for start_parent in clean_parents:
+            if ancestor_cache.get(start_parent) is False:
+                continue
+            chain: list[str] = []
+            visited: set[str] = set()
+            frontier: list[str] = [start_parent]
+            matched = False
+            depth = 0
+            while frontier and depth < max_depth:
+                depth += 1
+                next_frontier: list[str] = []
+                for current_id in frontier:
+                    if current_id in visited:
+                        continue
+                    visited.add(current_id)
+                    if current_id == root_folder_id or current_id in watched_folders or ancestor_cache.get(current_id) is True:
+                        matched = True
+                        break
+                    if ancestor_cache.get(current_id) is False:
+                        continue
+                    chain.append(current_id)
+                    try:
+                        meta_resp = await self._request(
+                            client,
+                            "GET",
+                            f"/files/{current_id}",
+                            params={"fields": "id,parents,trashed", "supportsAllDrives": "true"},
+                        )
+                    except ConnectorError as exc:
+                        if exc.retriable:
+                            raise
+                        ancestor_cache[current_id] = False
+                        continue
+                    meta = meta_resp.json()
+                    if not isinstance(meta, dict) or meta.get("trashed"):
+                        ancestor_cache[current_id] = False
+                        continue
+                    parent_ids = [str(p).strip() for p in (meta.get("parents") or []) if str(p).strip()]
+                    if not parent_ids:
+                        ancestor_cache[current_id] = False
+                        continue
+                    for pid in parent_ids:
+                        if pid == root_folder_id or pid in watched_folders or ancestor_cache.get(pid) is True:
+                            matched = True
+                            break
+                        if pid not in visited:
+                            next_frontier.append(pid)
+                    if matched:
+                        break
+                if matched:
+                    break
+                frontier = next_frontier
+
+            if matched:
+                for node_id in chain:
+                    ancestor_cache[node_id] = True
+                    watched_folders.add(node_id)
+                return True
+            for node_id in chain:
+                ancestor_cache[node_id] = False
+
+        return False
+
     async def fetch_changes(self, cursor: str | None = None) -> FetchResult:
         folder_id = str(self._config.get("folder_id") or "").strip() or None
         max_files = max(1, min(int(self._config.get("max_files") or 50), 200))
@@ -240,8 +365,13 @@ class GoogleDriveConnector:
 
         async with managed_http_client(httpx.AsyncClient, timeout=30.0) as client:
             if not cursor:
-                token_resp = await self._request(client, "GET", "/changes/startPageToken")
-                next_cursor = str(token_resp.json().get("startPageToken") or "") or None
+                token_resp = await self._request(
+                    client,
+                    "GET",
+                    "/changes/startPageToken",
+                    params={"supportsAllDrives": "true"},
+                )
+                start_page_token = str(token_resp.json().get("startPageToken") or "") or None
 
                 files: list[dict[str, Any]] = []
                 folder_queue: list[str | None] = [folder_id]
@@ -261,6 +391,8 @@ class GoogleDriveConnector:
                             "q": " and ".join(query_parts),
                             "pageSize": min(100, max_files - len(files)),
                             "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink,trashed,parents)",
+                            "supportsAllDrives": "true",
+                            "includeItemsFromAllDrives": "true",
                         }
                         if list_page_token:
                             params["pageToken"] = list_page_token
@@ -270,7 +402,7 @@ class GoogleDriveConnector:
                         for entry in batch:
                             if not isinstance(entry, dict):
                                 continue
-                            if entry.get("mimeType") == "application/vnd.google-apps.folder":
+                            if entry.get("mimeType") == _FOLDER_MIME_TYPE:
                                 sub_id = str(entry.get("id") or "").strip()
                                 if (
                                     current_folder
@@ -300,6 +432,11 @@ class GoogleDriveConnector:
                         continue
                     if doc is not None:
                         documents.append(doc)
+                next_cursor = _serialize_drive_cursor(
+                    start_page_token,
+                    folder_id=folder_id,
+                    watched_folders=visited_folders,
+                )
                 return FetchResult(
                     documents=documents,
                     deleted_external_ids=[],
@@ -307,8 +444,11 @@ class GoogleDriveConnector:
                     updated_credentials=dict(self._credentials) if self._credentials_updated else None,
                 )
 
-            page_token: str | None = cursor
-            new_start_token: str | None = cursor
+            page_token, watched_folders = _parse_drive_cursor(cursor)
+            if folder_id:
+                watched_folders.add(folder_id)
+            ancestor_cache: dict[str, bool] = {}
+            new_start_token: str | None = page_token
             processed = 0
             while page_token and processed < max_files:
                 changes_resp = await self._request(
@@ -319,6 +459,8 @@ class GoogleDriveConnector:
                         "pageToken": page_token,
                         "pageSize": min(100, max_files - processed),
                         "includeRemoved": "true",
+                        "supportsAllDrives": "true",
+                        "includeItemsFromAllDrives": "true",
                         "fields": "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,modifiedTime,webViewLink,trashed,parents))",
                     },
                 )
@@ -331,15 +473,41 @@ class GoogleDriveConnector:
                         continue
                     change_file = change.get("file")
                     if change.get("removed") or (isinstance(change_file, dict) and change_file.get("trashed")):
+                        if file_id in watched_folders and file_id != folder_id:
+                            watched_folders.discard(file_id)
+                            ancestor_cache.clear()
                         deleted_ids.append(file_id)
                         processed += 1
                         continue
                     if not isinstance(change_file, dict):
                         continue
+                    if change_file.get("mimeType") == _FOLDER_MIME_TYPE:
+                        if folder_id and file_id != folder_id:
+                            parents = change_file.get("parents") or []
+                            in_tree = await self._is_in_watched_subtree(
+                                client,
+                                root_folder_id=folder_id,
+                                parents=parents,
+                                watched_folders=watched_folders,
+                                ancestor_cache=ancestor_cache,
+                            )
+                            if in_tree:
+                                watched_folders.add(file_id)
+                            else:
+                                watched_folders.discard(file_id)
+                                ancestor_cache.clear()
+                        continue
                     if folder_id:
                         parents = change_file.get("parents") or []
-                        if folder_id not in parents:
-                            # Tombstone if the file was previously synced from this watched folder and moved out.
+                        in_tree = await self._is_in_watched_subtree(
+                            client,
+                            root_folder_id=folder_id,
+                            parents=parents,
+                            watched_folders=watched_folders,
+                            ancestor_cache=ancestor_cache,
+                        )
+                        if not in_tree:
+                            # Tombstone if the file was previously synced from this watched subtree and moved out.
                             deleted_ids.append(file_id)
                             processed += 1
                             continue
@@ -366,9 +534,14 @@ class GoogleDriveConnector:
                     new_start_token = str(next_page_token)
                 page_token = next_page_token
 
+            next_cursor = _serialize_drive_cursor(
+                new_start_token,
+                folder_id=folder_id,
+                watched_folders=watched_folders,
+            )
             return FetchResult(
                 documents=documents,
                 deleted_external_ids=deleted_ids,
-                next_cursor=new_start_token,
+                next_cursor=next_cursor,
                 updated_credentials=dict(self._credentials) if self._credentials_updated else None,
             )

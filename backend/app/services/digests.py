@@ -160,16 +160,14 @@ async def _synthesize_digest_with_llm(
 ) -> str | None:
     if not items:
         return None
-    if llm_router is None and not (settings.openrouter_api_key or settings.openai_api_key):
-        return None
 
     import httpx
 
-    from app.core.pipeline_config import get_pipeline_config
+    from app.core.pipeline_config import load_pipeline_config
     from app.pipeline.state import ProviderMessage
     from app.router.llm_router import LLMRouter, RouterCallError
 
-    router = llm_router or LLMRouter(settings=settings, pipeline_config=get_pipeline_config())
+    router = llm_router or LLMRouter(settings=settings, pipeline_config=load_pipeline_config(settings))
     source_blocks: list[str] = []
     for idx, (item, bin_title) in enumerate(items[:25], start=1):
         version = getattr(item, "current_version", 1) or 1
@@ -267,23 +265,34 @@ async def run_digest(
         digest_run.started_at = reference
 
     schedule.last_run_status = DigestRunStatus.RUNNING.value
+    schedule.updated_at = reference
+
+    # Snapshot schedule fields and commit the claim transaction immediately so the
+    # FOR UPDATE row lock is released before running slow LLM synthesis.
+    schedule_name = schedule.name
+    schedule_cadence = schedule.cadence
+    schedule_last_run_at = schedule.last_run_at
+    schedule_workspace_id = schedule.workspace_id
+    schedule_bin_id = schedule.bin_id
+    schedule_created_by = schedule.created_by
+
     await session.flush()
     persisted_run_id = digest_run.id
-    run_was_precreated = run_id is not None
+    await session.commit()
 
     try:
         window_end = reference
-        is_first_run = schedule.last_run_at is None
-        window_start = schedule.last_run_at or (reference - _cadence_interval(schedule.cadence))
+        is_first_run = schedule_last_run_at is None
+        window_start = schedule_last_run_at or (reference - _cadence_interval(schedule_cadence))
 
         ws_clause = (
-            Bin.workspace_id == schedule.workspace_id
-            if schedule.workspace_id is not None
+            Bin.workspace_id == schedule_workspace_id
+            if schedule_workspace_id is not None
             else Bin.workspace_id.is_(None)
         )
-        bin_stmt = select(Bin).where(ws_clause, bin_access_clause(schedule.created_by))
-        if schedule.bin_id is not None:
-            bin_stmt = bin_stmt.where(Bin.id == schedule.bin_id)
+        bin_stmt = select(Bin).where(ws_clause, bin_access_clause(schedule_created_by))
+        if schedule_bin_id is not None:
+            bin_stmt = bin_stmt.where(Bin.id == schedule_bin_id)
         bins = list(await session.scalars(bin_stmt))
         bin_titles = {b.id: b.title for b in bins}
 
@@ -310,16 +319,21 @@ async def run_digest(
             item_ids=[item.id for item, _ in items_with_bins],
         )
         markdown, citations = build_digest_markdown(
-            schedule_name=schedule.name,
-            cadence=schedule.cadence,
+            schedule_name=schedule_name,
+            cadence=schedule_cadence,
             window_start=window_start,
             window_end=window_end,
             items=items_with_bins,
             excerpts_by_item=excerpts_by_item,
         )
+        # End the read-only transaction before calling the external LLM so no DB
+        # transaction or row lock remains open across network I/O.
+        if isinstance(session, AsyncSession):
+            await session.rollback()
+
         synthesized_markdown = await _synthesize_digest_with_llm(
-            schedule_name=schedule.name,
-            cadence=schedule.cadence,
+            schedule_name=schedule_name,
+            cadence=schedule_cadence,
             window_start=window_start,
             window_end=window_end,
             items=items_with_bins,
@@ -332,6 +346,14 @@ async def run_digest(
             markdown = synthesized_markdown
 
         completed_at = datetime.now(UTC)
+        if isinstance(session, AsyncSession):
+            reloaded_run = await session.scalar(select(DigestRun).where(DigestRun.id == persisted_run_id))
+            reloaded_sched = await session.scalar(select(DigestSchedule).where(DigestSchedule.id == schedule_id))
+            if reloaded_run is not None:
+                digest_run = reloaded_run
+            if reloaded_sched is not None:
+                schedule = reloaded_sched
+
         digest_run.status = DigestRunStatus.SUCCEEDED
         digest_run.window_start = window_start
         digest_run.window_end = window_end
@@ -354,7 +376,7 @@ async def run_digest(
             refreshed_sched = await session.scalar(select(DigestSchedule).where(DigestSchedule.id == schedule_id))
             refreshed_run = (
                 await session.scalar(select(DigestRun).where(DigestRun.id == persisted_run_id))
-                if run_was_precreated and persisted_run_id is not None
+                if persisted_run_id is not None
                 else None
             )
             if refreshed_sched is not None:
