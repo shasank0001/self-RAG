@@ -202,4 +202,4 @@ async def test_companion_agent_real_tasks_cancel(monkeypatch) -> None:
         await asyncio.wait_for(exec_task, timeout=2.0)
     assert was_cancelled is True
     mod._ACTIVE_TASKS.pop(task_id, None)
-    mod._CANCELED_TASKS.discard(task_id)
+    mod._CANCELED_TASKS.pop(task_id, None)

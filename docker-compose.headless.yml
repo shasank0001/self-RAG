@@ -44,7 +44,6 @@ services:
     environment:
       APP_ENV: ${APP_ENV:-development}
       APP_NAME: ${APP_NAME:-self-rag-knowledge-chat}
-      HEADLESS_MODE: "true"
       API_BASE_URL: ${API_BASE_URL:-http://localhost:8000}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173}
       RUN_MIGRATIONS_ON_STARTUP: "true"
@@ -82,8 +81,15 @@ services:
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
       CEREBRAS_API_KEY: ${CEREBRAS_API_KEY:-}
       CEREBRAS_BASE_URL: ${CEREBRAS_BASE_URL:-https://api.cerebras.ai/v1}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://localhost:11434}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       COHERE_API_KEY: ${COHERE_API_KEY:-}
+      JINA_API_KEY: ${JINA_API_KEY:-}
+      RERANKER_PROVIDER: ${RERANKER_PROVIDER:-}
+      RERANKER_MODEL: ${RERANKER_MODEL:-}
+      DOCUMENT_PARSER_BACKEND: ${DOCUMENT_PARSER_BACKEND:-auto}
+      PDF_OCR_ENABLED: ${PDF_OCR_ENABLED:-false}
+      CONTEXTUAL_RETRIEVAL_ENABLED: ${CONTEXTUAL_RETRIEVAL_ENABLED:-false}
+      A2A_ALLOWED_INTERNAL_HOSTS: ${A2A_ALLOWED_INTERNAL_HOSTS:-companion-agent}
       CONNECTOR_ENCRYPTION_KEY: ${CONNECTOR_ENCRYPTION_KEY:-}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
@@ -130,8 +136,15 @@ services:
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
       CEREBRAS_API_KEY: ${CEREBRAS_API_KEY:-}
       CEREBRAS_BASE_URL: ${CEREBRAS_BASE_URL:-https://api.cerebras.ai/v1}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://localhost:11434}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       COHERE_API_KEY: ${COHERE_API_KEY:-}
+      JINA_API_KEY: ${JINA_API_KEY:-}
+      RERANKER_PROVIDER: ${RERANKER_PROVIDER:-}
+      RERANKER_MODEL: ${RERANKER_MODEL:-}
+      DOCUMENT_PARSER_BACKEND: ${DOCUMENT_PARSER_BACKEND:-auto}
+      PDF_OCR_ENABLED: ${PDF_OCR_ENABLED:-false}
+      CONTEXTUAL_RETRIEVAL_ENABLED: ${CONTEXTUAL_RETRIEVAL_ENABLED:-false}
+      A2A_ALLOWED_INTERNAL_HOSTS: ${A2A_ALLOWED_INTERNAL_HOSTS:-companion-agent}
       CONNECTOR_ENCRYPTION_KEY: ${CONNECTOR_ENCRYPTION_KEY:-}
     volumes:
       - uploads_data:/app/data

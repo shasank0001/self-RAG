@@ -245,3 +245,43 @@ def test_cli_mcp_config_outputs_all_clients(
     assert claude_cmd.startswith("claude mcp add --transport http self-rag-atlas http://localhost:8000/mcp")
     assert "Authorization: Bearer srk_demo" in claude_cmd
     assert "X-Workspace-ID: ws-9" in claude_cmd
+
+
+def test_cli_parent_url_flag_not_clobbered_by_subparser_and_ingest_continues_on_partial_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / "cfg.json"
+    monkeypatch.setenv("ATLAS_CONFIG_PATH", str(cfg_path))
+
+    seen_urls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(req.url))
+        if req.url.path == "/api/v1/auth/login":
+            return httpx.Response(200, json={"access_token": "tok-parent"})
+        if req.url.path == "/api/v1/bins/bin-1/items/upload":
+            if b"bad" in req.content:
+                return httpx.Response(400, json={"detail": "corrupt file"})
+            return httpx.Response(202, json={"item_id": "ok-item", "job_id": "ok-job", "status": "queued"})
+        raise AssertionError(f"Unexpected {req.method} {req.url}")
+
+    _patch_httpx_client(monkeypatch, handler)
+
+    # Parent --url before subcommand `login` must NOT be clobbered to None.
+    assert cli_main.main(["--url", "http://custom.atlas:9000", "login", "--email", "a@b.com", "--password", "pw"]) == 0
+    assert seen_urls[0] == "http://custom.atlas:9000/api/v1/auth/login"
+
+    # Directory ingest continues after one failing file and returns exit code 1 with partial success recorded.
+    d = tmp_path / "batch"
+    d.mkdir()
+    (d / "01_bad.md").write_text("bad", encoding="utf-8")
+    (d / "02_good.md").write_text("good", encoding="utf-8")
+    capsys.readouterr()
+    rc = cli_main.main(["ingest", str(d), "--bin", "bin-1", "--json"])
+    assert rc == 1
+    out_rows = json.loads(capsys.readouterr().out)
+    assert len(out_rows) == 2
+    assert out_rows[0]["status"] == "failed"
+    assert out_rows[1]["status"] == "queued"

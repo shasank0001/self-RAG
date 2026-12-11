@@ -21,7 +21,8 @@ app = FastAPI(title="Engineering Research Companion A2A Agent", version="1.1.0")
 _MAX_TASKS = 1000
 _TASKS: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _ACTIVE_TASKS: dict[str, asyncio.Task[Any]] = {}
-_CANCELED_TASKS: set[str] = set()
+_CANCELED_TASKS: OrderedDict[str, None] = OrderedDict()
+_MAX_CANCELED_TASKS = 1024
 
 _SYSTEM_PROMPT = (
     "You are the Engineering Research Companion A2A agent. "
@@ -332,7 +333,10 @@ def _cancel_task_by_id(task_id: str) -> dict[str, Any] | None:
     if task is None:
         return None
     if task["status"]["state"] not in {"completed", "failed", "canceled"}:
-        _CANCELED_TASKS.add(task_id)
+        while len(_CANCELED_TASKS) >= _MAX_CANCELED_TASKS:
+            _CANCELED_TASKS.popitem(last=False)
+        _CANCELED_TASKS[task_id] = None
+        _CANCELED_TASKS.move_to_end(task_id)
         active = _ACTIVE_TASKS.get(task_id)
         if active is not None and not active.done():
             active.cancel()
@@ -408,7 +412,7 @@ async def a2a_rpc(request: Request) -> Response:
                 )
         except asyncio.CancelledError:
             task = _build_task_dict(task_id=task_id, context_id=context_id, state="canceled")
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             logger.warning("Companion LLM upstream request failed: %s", exc)
             if task_id in _CANCELED_TASKS:
                 task = _build_task_dict(task_id=task_id, context_id=context_id, state="canceled")
@@ -421,7 +425,7 @@ async def a2a_rpc(request: Request) -> Response:
                 )
         finally:
             _ACTIVE_TASKS.pop(task_id, None)
-            _CANCELED_TASKS.discard(task_id)
+            _CANCELED_TASKS.pop(task_id, None)
 
         _store_task(task)
         return JSONResponse(content={"jsonrpc": "2.0", "id": req_id, "result": task})
@@ -486,7 +490,7 @@ async def a2a_rpc(request: Request) -> Response:
                     state = "canceled"
             except asyncio.CancelledError:
                 state = "canceled"
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
                 logger.warning("Companion streaming LLM request failed: %s", exc)
                 if task_id in _CANCELED_TASKS:
                     state = "canceled"
@@ -495,7 +499,7 @@ async def a2a_rpc(request: Request) -> Response:
                     err_msg = f"LLM upstream request failed: {exc}"
             finally:
                 _ACTIVE_TASKS.pop(task_id, None)
-                _CANCELED_TASKS.discard(task_id)
+                _CANCELED_TASKS.pop(task_id, None)
 
             final_task = _build_task_dict(
                 task_id=task_id,

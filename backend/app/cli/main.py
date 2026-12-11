@@ -53,8 +53,8 @@ def save_config(data: dict[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"Warning: could not set directory permissions on {path.parent}: {exc}", file=sys.stderr)
     tmp_path = path.with_suffix(".tmp")
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -70,8 +70,8 @@ def save_config(data: dict[str, Any]) -> Path:
     os.replace(tmp_path, path)
     try:
         os.chmod(path, 0o600)
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"Warning: could not enforce 0600 permissions on {path}: {exc}", file=sys.stderr)
     return path
 
 
@@ -141,11 +141,12 @@ def _check_response(response: httpx.Response) -> Any:
 
 def _cmd_init(args: argparse.Namespace) -> int:
     cfg = load_config()
-    url = str(args.url or cfg.get("url") or DEFAULT_API_URL).strip().rstrip("/")
+    url = str(getattr(args, "url", None) or cfg.get("url") or DEFAULT_API_URL).strip().rstrip("/")
     cfg["url"] = url
-    if args.workspace is not None:
-        if args.workspace.strip():
-            cfg["workspace_id"] = args.workspace.strip()
+    workspace_arg = getattr(args, "workspace", None)
+    if workspace_arg is not None:
+        if workspace_arg.strip():
+            cfg["workspace_id"] = workspace_arg.strip()
         else:
             cfg.pop("workspace_id", None)
     path = save_config(cfg)
@@ -190,9 +191,10 @@ def _cmd_login(args: argparse.Namespace) -> int:
     cfg["url"] = url
     cfg["access_token"] = token
     cfg["email"] = email
-    if args.workspace is not None:
-        if args.workspace.strip():
-            cfg["workspace_id"] = args.workspace.strip()
+    workspace_arg = getattr(args, "workspace", None)
+    if workspace_arg is not None:
+        if workspace_arg.strip():
+            cfg["workspace_id"] = workspace_arg.strip()
         else:
             cfg.pop("workspace_id", None)
     path = save_config(cfg)
@@ -289,27 +291,39 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
 
     with httpx.Client(timeout=60.0) as client:
         for file_path in files:
-            content = file_path.read_bytes()
-            resp = client.post(
-                f"{url}/api/v1/bins/{args.bin_id}/items/upload",
-                headers=headers,
-                files={"file": (file_path.name, content)},
-            )
-            accepted = _check_response(resp)
-            entry: dict[str, Any] = {
-                "file": str(file_path),
-                "item_id": accepted["item_id"],
-                "job_id": accepted["job_id"],
-                "status": accepted["status"],
-            }
-            if args.wait:
-                final_job = _wait_for_job(client, url, headers, str(accepted["job_id"]), float(args.timeout))
-                entry["status"] = final_job["status"]
-                if final_job.get("last_error"):
-                    entry["last_error"] = final_job["last_error"]
-                if str(final_job["status"]).lower() == "failed":
-                    any_failed = True
-            results.append(entry)
+            try:
+                content = file_path.read_bytes()
+                resp = client.post(
+                    f"{url}/api/v1/bins/{args.bin_id}/items/upload",
+                    headers=headers,
+                    files={"file": (file_path.name, content)},
+                )
+                accepted = _check_response(resp)
+                entry: dict[str, Any] = {
+                    "file": str(file_path),
+                    "item_id": accepted["item_id"],
+                    "job_id": accepted["job_id"],
+                    "status": accepted["status"],
+                }
+                if args.wait:
+                    final_job = _wait_for_job(client, url, headers, str(accepted["job_id"]), float(args.timeout))
+                    entry["status"] = final_job["status"]
+                    if final_job.get("last_error"):
+                        entry["last_error"] = final_job["last_error"]
+                    if str(final_job["status"]).lower() == "failed":
+                        any_failed = True
+                results.append(entry)
+            except (OSError, RuntimeError, httpx.HTTPError) as exc:
+                any_failed = True
+                results.append(
+                    {
+                        "file": str(file_path),
+                        "item_id": None,
+                        "job_id": None,
+                        "status": "failed",
+                        "last_error": str(exc),
+                    }
+                )
 
     if args.json:
         print(json.dumps(results, indent=2))
@@ -495,15 +509,15 @@ def build_parser() -> argparse.ArgumentParser:
         description="Self-RAG Atlas developer CLI for headless ingestion, verified Q&A, scoped keys, and MCP setup.",
     )
     parser.add_argument("--url", default=None, help="Atlas API base URL override (default: from config or http://localhost:8000)")
-    parser.add_argument("--token", default=None, help="Bearer token or API key override (or ATLAS_TOKEN env)")
+    parser.add_argument("--token", default=None, help="User JWT bearer token (or srk_* API key for `atlas ask` / MCP)")
     parser.add_argument("--workspace", default=None, help="Optional workspace UUID header override (or ATLAS_WORKSPACE_ID env)")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
     # init
     p_init = sub.add_parser("init", help="Initialize local Atlas CLI configuration")
-    p_init.add_argument("--url", default=None, help="Atlas API base URL (default: http://localhost:8000)")
-    p_init.add_argument("--workspace", default=None, help="Optional default workspace UUID")
+    p_init.add_argument("--url", default=argparse.SUPPRESS, help="Atlas API base URL (default: http://localhost:8000)")
+    p_init.add_argument("--workspace", default=argparse.SUPPRESS, help="Optional default workspace UUID")
     p_init.add_argument("--skip-check", action="store_true", help="Skip API health check during init")
     p_init.set_defaults(func=_cmd_init)
 
@@ -512,8 +526,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--email", required=True, help="Account email address")
     p_login.add_argument("--password", default=None, help="Account password (prompts securely if omitted)")
     p_login.add_argument("--register", action="store_true", help="Register a new local account before saving token")
-    p_login.add_argument("--url", default=None, help="Atlas API base URL override")
-    p_login.add_argument("--workspace", default=None, help="Optional default workspace UUID")
+    p_login.add_argument("--url", default=argparse.SUPPRESS, help="Atlas API base URL override")
+    p_login.add_argument("--workspace", default=argparse.SUPPRESS, help="Optional default workspace UUID")
     p_login.set_defaults(func=_cmd_login)
 
     # bin
@@ -597,8 +611,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target MCP client",
     )
     p_mcp_cfg.add_argument("--key", default=None, help="Scoped API key (srk_...)")
-    p_mcp_cfg.add_argument("--url", default=None, help="Atlas API base URL override")
-    p_mcp_cfg.add_argument("--workspace", default=None, help="Optional workspace UUID header")
+    p_mcp_cfg.add_argument("--url", default=argparse.SUPPRESS, help="Atlas API base URL override")
+    p_mcp_cfg.add_argument("--workspace", default=argparse.SUPPRESS, help="Optional workspace UUID header")
     p_mcp_cfg.set_defaults(func=_cmd_mcp_config)
 
     return parser
