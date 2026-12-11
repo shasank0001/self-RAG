@@ -15,9 +15,14 @@ llm:
     transient_max: 1
 
 pipeline:
+  default_verification_mode: balanced
   rewrite_max_attempts: 3
   hallucination_max_retries: 2
   relevance_threshold: 0.5
+  rerank_short_circuit_enabled: true
+  rerank_short_circuit_threshold: 0.80
+  rerank_short_circuit_single_threshold: 0.85
+  rerank_short_circuit_min_hits: 2
   node_timeout_ms: 30000
   retrieval:
     top_k_per_namespace: 5

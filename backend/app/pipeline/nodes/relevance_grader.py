@@ -83,6 +83,29 @@ async def _call_grader(
         return await router.call_node(node_name="relevance_grader", messages=messages)
 
 
+def _should_short_circuit_rerank(
+    state: GraphState,
+    documents: list[Any],
+    pipeline_config: SelfRagConfig,
+) -> bool:
+    """Return True when calibrated neural cross-encoder scores are confident enough to skip LLM grading."""
+    pipe_cfg = pipeline_config.pipeline
+    if state.verification_mode != "balanced":
+        return False
+    if not pipe_cfg.rerank_short_circuit_enabled:
+        return False
+    if not state.reranker_calibrated:
+        return False
+    if not documents:
+        return False
+
+    scores = sorted((float(doc.score) for doc in documents), reverse=True)
+    if scores[0] >= pipe_cfg.rerank_short_circuit_single_threshold:
+        return True
+    strong_hits = sum(1 for score in scores if score >= pipe_cfg.rerank_short_circuit_threshold)
+    return strong_hits >= pipe_cfg.rerank_short_circuit_min_hits
+
+
 async def relevance_grader_node(
     state: GraphState,
     *,
@@ -99,8 +122,26 @@ async def relevance_grader_node(
             "edge_transitions": [*state.edge_transitions, "relevance_grader:no_docs_rewrite"],
         }
 
+    threshold = pipeline_config.pipeline.relevance_threshold
+    if _should_short_circuit_rerank(state, documents, pipeline_config):
+        relevance_scores = dict(state.relevance_scores)
+        kept = [doc for doc in documents if float(doc.score) >= threshold]
+        if not kept:
+            kept = [documents[0]]
+        kept.sort(key=lambda doc: float(doc.score), reverse=True)
+        for doc in documents:
+            relevance_scores[doc.chunk_id] = float(doc.score)
+        return {
+            "next_step": NodeOutcome.GENERATE,
+            "relevant_documents": kept,
+            "relevance_scores": relevance_scores,
+            "provider_trace": list(state.provider_trace),
+            "prompt_versions": dict(state.prompt_versions),
+            "edge_transitions": [*state.edge_transitions, "relevance_grader:rerank_short_circuit"],
+        }
+
     prompt_spec = prompt_registry.get("relevance_grader")
-    relevance_scores: dict[str, float] = dict(state.relevance_scores)
+    relevance_scores = dict(state.relevance_scores)
     provider_trace = [*state.provider_trace]
     graded_by_index: dict[int, RelevanceGradePayload] = {}
 

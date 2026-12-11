@@ -20,13 +20,22 @@ from app.pipeline.nodes.relevance_grader import relevance_grader_node
 from app.pipeline.nodes.retrieval import retrieval_node
 from app.pipeline.nodes.retrieval_decision import retrieval_decision_node
 from app.pipeline.prompts.registry import PromptRegistry
-from app.pipeline.state import GraphError, GraphState, NodeOutcome, ProviderMessage, SelectedBin
+from app.pipeline.state import (
+    GraphError,
+    GraphState,
+    NodeOutcome,
+    ProviderMessage,
+    RetrievalMode,
+    SelectedBin,
+    VerificationMode,
+)
 from app.router.embedding_router import EmbeddingAlignmentError, EmbeddingRouter
 from app.router.llm_router import LLMRouter, RouterCallError
 from app.router.error_types import RouterErrorType
 from app.services.ingestion.errors import ExternalDependencyError
 from app.services.ingestion.vector_index import VectorIndex, build_vector_index
 from app.services.retrieval.filters import RetrievalFilters
+from app.services.retrieval.reranker import Reranker
 
 logger = logging.getLogger(__name__)
 metrics = get_metrics_registry()
@@ -45,6 +54,7 @@ class GraphRuntime:
     router: LLMRouter
     embedding_router: EmbeddingRouter
     vector_index: VectorIndex
+    reranker: Reranker | None = None
     checkpointer: Any = None
     store: Any = None
     _compiled_graphs: dict[bool, Any] = field(default_factory=dict, repr=False)
@@ -78,6 +88,7 @@ def build_graph_runtime(
     router: LLMRouter | None = None,
     embedding_router: EmbeddingRouter | None = None,
     vector_index: VectorIndex | None = None,
+    reranker: Reranker | None = None,
     checkpointer: Any = None,
     store: Any = None,
 ) -> GraphRuntime:
@@ -87,6 +98,7 @@ def build_graph_runtime(
         and router is None
         and embedding_router is None
         and vector_index is None
+        and reranker is None
         and checkpointer is None
         and store is None
     ):
@@ -107,6 +119,7 @@ def build_graph_runtime(
         router=llm_router,
         embedding_router=embed_router,
         vector_index=resolved_vector_index,
+        reranker=reranker,
         checkpointer=checkpointer,
         store=store,
     )
@@ -123,6 +136,8 @@ def _route_after_decision(state: GraphState) -> str:
 def _route_after_retrieval(state: GraphState) -> str:
     if state.next_step == NodeOutcome.ABORT or state.error is not None:
         return "abort"
+    if state.verification_mode == "fast":
+        return "answer_generator"
     if state.next_step == NodeOutcome.REWRITE:
         return "query_rewriter"
     return "relevance_grader"
@@ -147,6 +162,8 @@ def _route_after_rewrite(state: GraphState) -> str:
 def _route_after_answer(state: GraphState) -> str:
     if state.next_step == NodeOutcome.ABORT or state.error is not None:
         return "abort"
+    if state.verification_mode == "fast" or state.abstained:
+        return END
     if state.next_step == NodeOutcome.REGENERATE:
         return "hallucination_grader"
     return END
@@ -163,6 +180,8 @@ def _route_after_hallucination(state: GraphState) -> str:
 def _route_from_start(state: GraphState) -> str:
     if not state.selected_bins:
         return "answer_generator"
+    if state.verification_mode == "fast":
+        return "retrieval"
     return "retrieval_decision"
 
 
@@ -338,6 +357,7 @@ def _build_compiled_graph(runtime: GraphRuntime, *, enable_token_streaming: bool
             vector_index=runtime.vector_index,
             embedding_router=runtime.embedding_router,
             pipeline_config=runtime.pipeline_config,
+            reranker=runtime.reranker,
         )
 
     async def _relevance_grader(state: GraphState) -> dict[str, Any]:
@@ -383,11 +403,29 @@ def _build_compiled_graph(runtime: GraphRuntime, *, enable_token_streaming: bool
         )
 
     async def _hallucination_grader(state: GraphState) -> dict[str, Any]:
+        on_draft_reset = None
+        if enable_token_streaming:
+            try:
+                writer = get_stream_writer()
+
+                def _emit_reset(reason: str) -> None:
+                    writer(
+                        {
+                            "type": "draft_reset",
+                            "attempt": state.generation_attempts + 1,
+                            "reason": reason,
+                        }
+                    )
+
+                on_draft_reset = _emit_reset
+            except RuntimeError:
+                on_draft_reset = None
         return await hallucination_grader_node(
             state,
             router=runtime.router,
             prompt_registry=runtime.prompt_registry,
             pipeline_config=runtime.pipeline_config,
+            on_draft_reset=on_draft_reset,
         )
 
     async def _abort(_: GraphState) -> dict[str, Any]:
@@ -420,9 +458,13 @@ def _build_compiled_graph(runtime: GraphRuntime, *, enable_token_streaming: bool
     )
     builder.add_node("abort", cast(Any, _abort))
 
-    builder.add_conditional_edges(START, _route_from_start, ["retrieval_decision", "answer_generator"])
+    builder.add_conditional_edges(START, _route_from_start, ["retrieval_decision", "retrieval", "answer_generator"])
     builder.add_conditional_edges("retrieval_decision", _route_after_decision, ["retrieval", "answer_generator", "abort"])
-    builder.add_conditional_edges("retrieval", _route_after_retrieval, ["relevance_grader", "query_rewriter", "abort"])
+    builder.add_conditional_edges(
+        "retrieval",
+        _route_after_retrieval,
+        ["relevance_grader", "query_rewriter", "answer_generator", "abort"],
+    )
     builder.add_conditional_edges(
         "relevance_grader",
         _route_after_relevance,
@@ -445,6 +487,7 @@ def _initial_graph_state(
     conversation_history: list[ProviderMessage] | None = None,
     memory_context: list[str] | None = None,
     retrieval_filters: RetrievalFilters | None = None,
+    verification_mode: VerificationMode = "balanced",
     max_steps: int = 24,
     max_estimated_cost_usd: float | None = None,
 ) -> GraphState:
@@ -454,6 +497,7 @@ def _initial_graph_state(
         conversation_history=list(conversation_history or []),
         memory_context=list(memory_context or []),
         retrieval_filters=retrieval_filters,
+        verification_mode=verification_mode,
         max_steps=max_steps,
         max_estimated_cost_usd=max_estimated_cost_usd,
         selected_bins=selected_bins,
@@ -496,16 +540,19 @@ async def stream_self_rag_graph(
     conversation_history: list[ProviderMessage] | None = None,
     memory_context: list[str] | None = None,
     retrieval_filters: RetrievalFilters | None = None,
+    verification_mode: VerificationMode | None = None,
     thread_id: object | None = None,
     max_steps: int = 24,
     max_estimated_cost_usd: float | None = None,
 ) -> AsyncIterator[tuple[str, Any]]:
+    resolved_mode: VerificationMode = verification_mode or runtime.pipeline_config.pipeline.default_verification_mode
     initial_state = _initial_graph_state(
         user_query=user_query,
         selected_bins=selected_bins,
         conversation_history=conversation_history,
         memory_context=memory_context,
         retrieval_filters=retrieval_filters,
+        verification_mode=resolved_mode,
         max_steps=max_steps,
         max_estimated_cost_usd=max_estimated_cost_usd,
     )
@@ -513,8 +560,11 @@ async def stream_self_rag_graph(
     run_config = _run_config(runtime=runtime, thread_id=thread_id)
     last_state_payload: dict[str, Any] | None = None
 
-    logger.info("graph.execution.started", extra={"bin_count": len(selected_bins)})
-    with start_span("graph.execution", attributes={"selected_bin_count": len(selected_bins)}):
+    logger.info("graph.execution.started", extra={"bin_count": len(selected_bins), "verification_mode": resolved_mode})
+    with start_span(
+        "graph.execution",
+        attributes={"selected_bin_count": len(selected_bins), "verification_mode": resolved_mode},
+    ):
         async for item in graph.astream(initial_state, config=run_config, stream_mode=["tasks", "values", "custom"]):
             if isinstance(item, tuple) and len(item) == 2 and item[0] == "values" and isinstance(item[1], dict):
                 last_state_payload = item[1]
@@ -532,23 +582,29 @@ async def run_self_rag_graph(
     conversation_history: list[ProviderMessage] | None = None,
     memory_context: list[str] | None = None,
     retrieval_filters: RetrievalFilters | None = None,
+    verification_mode: VerificationMode | None = None,
     thread_id: object | None = None,
     max_steps: int = 24,
     max_estimated_cost_usd: float | None = None,
 ) -> GraphExecutionResult:
+    resolved_mode: VerificationMode = verification_mode or runtime.pipeline_config.pipeline.default_verification_mode
     initial_state = _initial_graph_state(
         user_query=user_query,
         selected_bins=selected_bins,
         conversation_history=conversation_history,
         memory_context=memory_context,
         retrieval_filters=retrieval_filters,
+        verification_mode=resolved_mode,
         max_steps=max_steps,
         max_estimated_cost_usd=max_estimated_cost_usd,
     )
     graph = _build_compiled_graph(runtime)
     run_config = _run_config(runtime=runtime, thread_id=thread_id)
-    logger.info("graph.execution.started", extra={"bin_count": len(selected_bins)})
-    with start_span("graph.execution", attributes={"selected_bin_count": len(selected_bins)}):
+    logger.info("graph.execution.started", extra={"bin_count": len(selected_bins), "verification_mode": resolved_mode})
+    with start_span(
+        "graph.execution",
+        attributes={"selected_bin_count": len(selected_bins), "verification_mode": resolved_mode},
+    ):
         result = await graph.ainvoke(initial_state, config=run_config)
     final_state = GraphState.model_validate(result)
     _finalize_graph_state(final_state)
@@ -563,6 +619,7 @@ async def invoke_knowledge_search(
     conversation_history: list[ProviderMessage] | None = None,
     memory_context: list[str] | None = None,
     retrieval_filters: RetrievalFilters | None = None,
+    verification_mode: VerificationMode | None = None,
 ) -> dict[str, Any]:
     """Reusable Self-RAG subgraph tool entrypoint for MCP servers, A2A agents, and orchestrators."""
     execution = await run_self_rag_graph(
@@ -572,11 +629,15 @@ async def invoke_knowledge_search(
         conversation_history=conversation_history,
         memory_context=memory_context,
         retrieval_filters=retrieval_filters,
+        verification_mode=verification_mode,
     )
     state = execution.state
     return {
         "answer": state.final_answer or "",
         "retrieval_mode": state.retrieval_mode.value if state.retrieval_mode else "parametric",
+        "verification_mode": state.verification_mode,
+        "grounded": bool(state.grounded) if state.grounded is not None else (state.retrieval_mode == RetrievalMode.GROUNDED and not state.abstained),
+        "abstained": state.abstained,
         "citations": [item.model_dump(mode="json") for item in state.citations],
         "bin_ids_used": [str(item) for item in state.bin_ids_used],
         "error": state.error.model_dump(mode="json") if state.error else None,

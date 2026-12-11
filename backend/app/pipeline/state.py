@@ -27,6 +27,11 @@ class RetrievalMode(str, Enum):
 
 
 QueryPlanMode = Literal["skip", "single", "decompose"]
+VerificationMode = Literal["fast", "balanced", "strict"]
+STRICT_ABSTENTION_MESSAGE = (
+    "I cannot provide a verified answer because the selected knowledge bins do not contain "
+    "sufficient grounded evidence to support a response."
+)
 
 
 class SelectedBin(BaseModel):
@@ -207,8 +212,12 @@ class GraphState(BaseModel):
     citations: list[Citation] = Field(default_factory=list)
 
     retrieval_mode: RetrievalMode | None = None
+    verification_mode: VerificationMode = "balanced"
     query_plan_mode: QueryPlanMode | None = None
     sub_queries: list[str] = Field(default_factory=list)
+    reranker_calibrated: bool = False
+    grounded: bool | None = None
+    abstained: bool = False
     bin_ids_used: list[UUID] = Field(default_factory=list)
 
     generation_attempts: int = 0

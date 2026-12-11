@@ -62,6 +62,8 @@ class Reranker(Protocol):
 
 
 class NoOpReranker:
+    is_calibrated_neural: bool = False
+
     async def rerank(
         self,
         *,
@@ -76,6 +78,8 @@ class NoOpReranker:
 class LexicalCrossReranker:
     """Fast zero-dependency reranker blending base retrieval score, term coverage, IDF, and phrase overlap."""
 
+    is_calibrated_neural: bool = False
+
     async def rerank(
         self,
         *,
@@ -88,7 +92,10 @@ class LexicalCrossReranker:
 
         query_tokens = _tokenize(query)
         if not query_tokens:
-            return documents[:top_n]
+            return [
+                doc.model_copy(update={"metadata": {**doc.metadata, "reranker_calibrated": False}})
+                for doc in documents[:top_n]
+            ]
 
         query_terms = set(query_tokens)
         query_bigrams = _bigrams(query_tokens)
@@ -110,7 +117,10 @@ class LexicalCrossReranker:
             bool(query_terms.intersection(doc_tokens)) for doc_tokens in doc_token_sets
         )
         if not has_lexical_signal:
-            return documents[:top_n]
+            return [
+                doc.model_copy(update={"metadata": {**doc.metadata, "reranker_calibrated": False}})
+                for doc in documents[:top_n]
+            ]
 
         scored: list[tuple[float, int, RetrievedDocument]] = []
         for idx, (doc, doc_tokens) in enumerate(zip(documents, doc_token_sets, strict=True)):
@@ -132,13 +142,16 @@ class LexicalCrossReranker:
         scored.sort(key=lambda entry: (-entry[0], entry[1]))
         reranked: list[RetrievedDocument] = []
         for score, _idx, doc in scored[:top_n]:
-            reranked.append(doc.model_copy(update={"score": score}))
+            meta = {**doc.metadata, "reranker_calibrated": False}
+            reranked.append(doc.model_copy(update={"score": score, "metadata": meta}))
         return reranked
 
 
 class _HttpApiReranker:
     """Shared HTTP API reranker base with calibrated [0, 1] scores and lexical fallback."""
 
+    # Calibrated status is tagged per-document ONLY when the remote neural API succeeds.
+    is_calibrated_neural: bool = False
     _provider_label: str = "http"
     _endpoint_url: str = ""
 
@@ -195,8 +208,10 @@ class _HttpApiReranker:
                 relevance = entry.get("relevance_score")
                 if isinstance(doc_index, int) and 0 <= doc_index < len(documents):
                     raw_score = float(relevance) if relevance is not None else documents[doc_index].score
+                    doc = documents[doc_index]
+                    meta = {**doc.metadata, "reranker_calibrated": True}
                     reranked.append(
-                        documents[doc_index].model_copy(update={"score": normalize_rerank_score(raw_score)})
+                        doc.model_copy(update={"score": normalize_rerank_score(raw_score), "metadata": meta})
                     )
             return reranked[:top_n] if reranked else await self._fallback.rerank(
                 query=query, documents=documents, top_n=top_n
@@ -272,6 +287,9 @@ def _load_onnx_reranker_backend(model_name: str, preferred: str = "onnx") -> tup
 class LocalOnnxReranker:
     """Local CPU ONNX cross-encoder reranker (FlashRank or FastEmbed) with calibrated [0, 1] scores."""
 
+    # Calibrated status is tagged per-document ONLY when local ONNX inference succeeds (not fallback).
+    is_calibrated_neural: bool = False
+
     def __init__(
         self,
         *,
@@ -306,7 +324,10 @@ class LocalOnnxReranker:
                 if isinstance(idx, int) and 0 <= idx < len(documents) and raw_score is not None:
                     scored.append((normalize_rerank_score(float(raw_score)), idx, documents[idx]))
             scored.sort(key=lambda item: (-item[0], item[1]))
-            return [doc.model_copy(update={"score": score}) for score, _idx, doc in scored[:top_n]]
+            return [
+                doc.model_copy(update={"score": score, "metadata": {**doc.metadata, "reranker_calibrated": True}})
+                for score, _idx, doc in scored[:top_n]
+            ]
 
         if backend_name == "fastembed":
             raw_scores = list(handle.rerank(query, [doc.chunk_text for doc in documents]))
@@ -316,7 +337,10 @@ class LocalOnnxReranker:
                     (normalize_rerank_score(float(raw_score), from_logits=True), idx, doc)
                 )
             scored_ce.sort(key=lambda item: (-item[0], item[1]))
-            return [doc.model_copy(update={"score": score}) for score, _idx, doc in scored_ce[:top_n]]
+            return [
+                doc.model_copy(update={"score": score, "metadata": {**doc.metadata, "reranker_calibrated": True}})
+                for score, _idx, doc in scored_ce[:top_n]
+            ]
 
         return None
 

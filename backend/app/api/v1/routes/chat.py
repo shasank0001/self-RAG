@@ -25,7 +25,7 @@ from app.models.chat_message import ChatMessage, MessageRole, RetrievalMode
 from app.models.user import User
 from app.observability.events import LogEvent
 from app.pipeline.graph import stream_self_rag_graph
-from app.pipeline.state import GraphState, NodeOutcome
+from app.pipeline.state import GraphState, NodeOutcome, VerificationMode
 from app.services.authorization import require_session_owner, validate_session_bins
 from app.services.chat_service import persist_chat_turn_result, prepare_chat_turn, run_chat_turn
 from app.services.retrieval.filters import RetrievalFilters
@@ -65,6 +65,7 @@ class ChatTurnRequest(BaseModel):
     bin_ids: list[UUID] | None = Field(default=None, max_length=500)
     cursor: str | None = Field(default=None, max_length=200)
     retrieval_filters: RetrievalFilters | None = None
+    verification_mode: VerificationMode | None = None
     delegate_peer_id: UUID | None = None
     approve_delegation: bool = False
 
@@ -118,6 +119,8 @@ def _build_provider_metadata(
     metadata = {
         "chosen_provider": graph_state.chosen_provider,
         "chosen_model": graph_state.chosen_model,
+        "verification_mode": graph_state.verification_mode,
+        "abstained": graph_state.abstained,
         "provider_trace": [item.model_dump(mode="json") for item in graph_state.provider_trace],
         "edge_transitions": graph_state.edge_transitions,
     }
@@ -327,7 +330,11 @@ def _thinking_completed_detail(node_name: str, result: dict[str, Any]) -> str:
             return f"Found {len(docs)} document(s) to inspect."
         return "Search completed."
     if node_name == "relevance_grader":
+        edges = result.get("edge_transitions")
         docs = result.get("relevant_documents")
+        if isinstance(edges, list) and edges and edges[-1] == "relevance_grader:rerank_short_circuit":
+            count = len(docs) if isinstance(docs, list) else 0
+            return f"High-confidence rerank short-circuit ({count} document(s))."
         if isinstance(docs, list):
             return f"Kept {len(docs)} relevant document(s)."
         return "Evidence review completed."
@@ -344,6 +351,8 @@ def _thinking_completed_detail(node_name: str, result: dict[str, Any]) -> str:
             return "Drafted a grounded answer."
         return "Drafted a parametric answer."
     if node_name == "hallucination_grader":
+        if result.get("abstained") is True:
+            return "Strict verification abstained due to insufficient grounding."
         next_step = result.get("next_step")
         if next_step == NodeOutcome.REGENERATE:
             return "Requested another answer pass."
@@ -854,6 +863,8 @@ async def create_chat_turn(
                     stream_kwargs["memory_context"] = memories
                 if payload.retrieval_filters and not payload.retrieval_filters.is_empty():
                     stream_kwargs["retrieval_filters"] = payload.retrieval_filters
+                if payload.verification_mode is not None:
+                    stream_kwargs["verification_mode"] = payload.verification_mode
                 if getattr(prepared_turn.graph_runtime, "checkpointer", None) is not None:
                     stream_kwargs["thread_id"] = session_id
 
@@ -1125,5 +1136,7 @@ async def create_chat_turn_sync(
     }
     if payload.retrieval_filters is not None and not payload.retrieval_filters.is_empty():
         run_kwargs["retrieval_filters"] = payload.retrieval_filters
+    if payload.verification_mode is not None:
+        run_kwargs["verification_mode"] = payload.verification_mode
     result = await run_chat_turn(session, **run_kwargs)
     return _legacy_chat_turn_response(result.assistant_message)

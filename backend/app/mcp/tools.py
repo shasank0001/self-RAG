@@ -14,7 +14,7 @@ from app.models.bin import Bin
 from app.models.item import Item
 from app.pipeline.graph import GraphRuntime, build_graph_runtime, invoke_knowledge_search
 from app.pipeline.nodes.retrieval import retrieval_node
-from app.pipeline.state import GraphState, SelectedBin
+from app.pipeline.state import GraphState, SelectedBin, VerificationMode
 from app.router.embedding_router import EmbeddingAlignmentError
 from app.router.llm_router import RouterCallError
 from app.services.documents import get_document_preview
@@ -97,6 +97,12 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "file_ext": {"type": "string"},
                 "source_name": {"type": "string"},
+                "verification_mode": {
+                    "type": "string",
+                    "enum": ["fast", "balanced", "strict"],
+                    "default": "balanced",
+                    "description": "Self-RAG verification rigor: 'fast' (single LLM call), 'balanced' (rerank-gated), or 'strict' (mandatory abstention if ungrounded).",
+                },
             },
             "required": ["question"],
             "additionalProperties": False,
@@ -162,6 +168,18 @@ def _parse_top_k(raw: Any, *, default: int = 5) -> int:
     if raw < 1 or raw > 20:
         raise BadRequestError(code="invalid_mcp_argument", message="'top_k' must be between 1 and 20")
     return raw
+
+
+def _parse_verification_mode(raw: Any) -> VerificationMode | None:
+    if raw is None:
+        return None
+    normalized = str(raw).strip().lower()
+    if normalized not in {"fast", "balanced", "strict"}:
+        raise BadRequestError(
+            code="invalid_mcp_argument",
+            message="'verification_mode' must be one of: fast, balanced, strict",
+        )
+    return normalized  # type: ignore[return-value]
 
 
 def _build_filters(arguments: dict[str, Any]) -> RetrievalFilters | None:
@@ -333,6 +351,7 @@ async def execute_mcp_tool(
             raise BadRequestError(code="invalid_mcp_argument", message="'question' is required")
         requested_bin_ids = _parse_uuid_list(args.get("bin_ids"), field_name="bin_ids")
         filters = _build_filters(args)
+        verification_mode = _parse_verification_mode(args.get("verification_mode"))
 
         bins = await resolve_principal_bins(session, principal, requested_bin_ids=requested_bin_ids)
         selected_bins = _to_selected_bins(bins)
@@ -344,6 +363,9 @@ async def execute_mcp_tool(
             return {
                 "answer": "No indexed knowledge bins are available in your authorized scope to answer this question.",
                 "retrieval_mode": "grounded",
+                "verification_mode": verification_mode or "balanced",
+                "grounded": False,
+                "abstained": verification_mode == "strict",
                 "citations": [],
                 "bin_ids_used": [],
                 "error": None,
@@ -351,12 +373,15 @@ async def execute_mcp_tool(
 
         runtime = runtime_factory() if runtime_factory is not None else build_graph_runtime()
         try:
-            result = await invoke_knowledge_search(
-                runtime=runtime,
-                query=question,
-                selected_bins=selected_bins,
-                retrieval_filters=filters,
-            )
+            invoke_kwargs: dict[str, Any] = {
+                "runtime": runtime,
+                "query": question,
+                "selected_bins": selected_bins,
+                "retrieval_filters": filters,
+            }
+            if verification_mode is not None:
+                invoke_kwargs["verification_mode"] = verification_mode
+            result = await invoke_knowledge_search(**invoke_kwargs)
         except EmbeddingAlignmentError as exc:
             raise BadRequestError(code="embedding_alignment_mismatch", message=str(exc)) from exc
         except (ExternalDependencyError, RouterCallError) as exc:

@@ -465,6 +465,7 @@ async def retrieval_node(
                 sibling_window=retrieval_cfg.sibling_window,
             )
 
+        reranker_calibrated = False
         if merged and reranker_enabled:
             active_reranker = reranker or build_reranker(pipeline_config)
             merged = await active_reranker.rerank(
@@ -472,6 +473,12 @@ async def retrieval_node(
                 documents=merged,
                 top_n=reranker_top_n,
             )
+            if any(doc.metadata.get("reranker_calibrated") is True for doc in merged):
+                reranker_calibrated = True
+            elif any(doc.metadata.get("reranker_calibrated") is False for doc in merged):
+                reranker_calibrated = False
+            else:
+                reranker_calibrated = bool(getattr(active_reranker, "is_calibrated_neural", False))
         relevance_scores = {item.chunk_id: item.score for item in merged}
 
         next_step = NodeOutcome.REWRITE if not merged else NodeOutcome.GENERATE
@@ -505,6 +512,7 @@ async def retrieval_node(
         "retrieved_documents": merged if merged else [],
         "relevant_documents": preserved_relevant,
         "relevance_scores": preserved_scores,
+        "reranker_calibrated": reranker_calibrated,
         "bin_ids_used": used_bins,
         "edge_transitions": [*state.edge_transitions, edge_label],
         "prompt_versions": {

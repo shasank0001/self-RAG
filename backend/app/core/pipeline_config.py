@@ -87,9 +87,14 @@ class RetrievalConfig(BaseModel):
 class PipelineConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    default_verification_mode: Literal["fast", "balanced", "strict"] = "balanced"
     rewrite_max_attempts: int = 3
     hallucination_max_retries: int = 2
     relevance_threshold: float = 0.5
+    rerank_short_circuit_enabled: bool = True
+    rerank_short_circuit_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
+    rerank_short_circuit_single_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    rerank_short_circuit_min_hits: int = Field(default=2, ge=1)
     node_timeout_ms: int = 30000
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
 

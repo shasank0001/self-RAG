@@ -3,7 +3,14 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from app.pipeline.prompts.registry import PromptRegistry
-from app.pipeline.state import Citation, GraphState, NodeOutcome, ProviderMessage, RetrievalMode
+from app.pipeline.state import (
+    STRICT_ABSTENTION_MESSAGE,
+    Citation,
+    GraphState,
+    NodeOutcome,
+    ProviderMessage,
+    RetrievalMode,
+)
 from app.router.llm_router import LLMRouter, RouterCallResult
 
 
@@ -46,6 +53,26 @@ async def answer_generator_node(
     on_token: Callable[[str], None] | None = None,
 ) -> dict:
     grounded_docs = state.relevant_documents
+
+    # In strict mode, if retrieval was requested (not explicitly skipped and bins exist)
+    # but yielded zero relevant supporting chunks, abstain rather than falling back to parametric claims.
+    if (
+        state.verification_mode == "strict"
+        and not grounded_docs
+        and state.selected_bins
+        and state.query_plan_mode != "skip"
+    ):
+        return {
+            "generation_attempts": state.generation_attempts + 1,
+            "final_answer": STRICT_ABSTENTION_MESSAGE,
+            "citations": [],
+            "retrieval_mode": RetrievalMode.GROUNDED,
+            "grounded": False,
+            "abstained": True,
+            "next_step": NodeOutcome.GENERATE,
+            "edge_transitions": [*state.edge_transitions, "answer_generator:strict_abstained"],
+        }
+
     retrieval_mode = RetrievalMode.GROUNDED if grounded_docs else RetrievalMode.PARAMETRIC
     prompt_key = "answer_generator" if grounded_docs else "answer_generator_parametric"
     prompt_spec = prompt_registry.get(prompt_key)
@@ -115,14 +142,20 @@ async def answer_generator_node(
         )
 
     answer = response.content.strip()
-    next_step = NodeOutcome.GENERATE if retrieval_mode == RetrievalMode.PARAMETRIC else NodeOutcome.REGENERATE
+    skip_hallucination = retrieval_mode == RetrievalMode.PARAMETRIC or state.verification_mode == "fast"
+    next_step = NodeOutcome.GENERATE if skip_hallucination else NodeOutcome.REGENERATE
     edge_label = "answer_generator:parametric" if retrieval_mode == RetrievalMode.PARAMETRIC else "answer_generator:grounded"
+    grounded_flag: bool | None = True if (state.verification_mode == "fast" and retrieval_mode == RetrievalMode.GROUNDED) else (
+        False if retrieval_mode == RetrievalMode.PARAMETRIC else state.grounded
+    )
 
     return {
         "generation_attempts": state.generation_attempts + 1,
         "final_answer": answer,
         "citations": _build_citations(grounded_docs, relevance_scores=state.relevance_scores),
         "retrieval_mode": retrieval_mode,
+        "grounded": grounded_flag,
+        "abstained": False,
         "chosen_provider": response.provider,
         "chosen_model": response.model,
         "provider_trace": [*state.provider_trace, *response.trace],

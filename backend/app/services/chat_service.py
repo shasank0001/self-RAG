@@ -17,7 +17,14 @@ from app.models.chat_session import ChatSession
 from app.models.user import User
 from app.observability.metrics import get_metrics_registry, record_usage_rollup
 from app.pipeline.graph import GraphRuntime, build_graph_runtime, run_self_rag_graph
-from app.pipeline.state import GraphState, NodeOutcome, ProviderMessage, RetrievalMode, SelectedBin
+from app.pipeline.state import (
+    GraphState,
+    NodeOutcome,
+    ProviderMessage,
+    RetrievalMode,
+    SelectedBin,
+    VerificationMode,
+)
 from app.services.authorization import list_accessible_bin_ids, require_session_owner, validate_session_bins
 from app.services.usage_rollups import upsert_usage_rollup
 
@@ -83,6 +90,8 @@ def _provider_metadata(
     metadata = {
         "chosen_provider": graph_state.chosen_provider,
         "chosen_model": graph_state.chosen_model,
+        "verification_mode": graph_state.verification_mode,
+        "abstained": graph_state.abstained,
         "provider_trace": [item.model_dump(mode="json") for item in graph_state.provider_trace],
         "edge_transitions": graph_state.edge_transitions,
     }
@@ -342,6 +351,7 @@ async def run_chat_turn(
     user_message: str,
     active_bin_ids: list[UUID] | None = None,
     retrieval_filters: Any = None,
+    verification_mode: VerificationMode | None = None,
     runtime: GraphRuntime | None = None,
 ) -> ChatTurnResult:
     with bind_request_context(chat_id=str(session_id)):
@@ -367,6 +377,8 @@ async def run_chat_turn(
                 graph_kwargs["memory_context"] = memories
             if retrieval_filters is not None and not retrieval_filters.is_empty():
                 graph_kwargs["retrieval_filters"] = retrieval_filters
+            if verification_mode is not None:
+                graph_kwargs["verification_mode"] = verification_mode
             if getattr(prepared_turn.graph_runtime, "checkpointer", None) is not None:
                 graph_kwargs["thread_id"] = session_id
             execution = await run_self_rag_graph(**graph_kwargs)

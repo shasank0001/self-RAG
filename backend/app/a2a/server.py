@@ -20,6 +20,7 @@ from app.db.session import get_db_session
 from app.mcp.tools import _to_selected_bins
 from app.models.a2a import A2ATask
 from app.pipeline.graph import build_graph_runtime, invoke_knowledge_search, stream_self_rag_graph
+from app.pipeline.state import VerificationMode
 from app.services.retrieval.filters import RetrievalFilters
 from app.services.workspaces import audit
 
@@ -116,6 +117,19 @@ def _extract_message_text(params: dict[str, Any]) -> str:
     return combined
 
 
+def _extract_optional_verification_mode(metadata: dict[str, Any]) -> VerificationMode | None:
+    raw = metadata.get("verification_mode")
+    if raw is None:
+        return None
+    normalized = str(raw).strip().lower()
+    if normalized not in {"fast", "balanced", "strict"}:
+        raise BadRequestError(
+            code="invalid_a2a_params",
+            message="'metadata.verification_mode' must be one of: fast, balanced, strict.",
+        )
+    return normalized  # type: ignore[return-value]
+
+
 def _extract_optional_bin_ids(metadata: dict[str, Any]) -> list[UUID] | None:
     raw = metadata.get("bin_ids")
     if raw is None:
@@ -200,6 +214,7 @@ async def _execute_a2a_message(
     metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
     requested_bin_ids = _extract_optional_bin_ids(metadata)
     filters = _extract_optional_filters(metadata)
+    verification_mode = _extract_optional_verification_mode(metadata)
     context_id = str(params.get("contextId") or metadata.get("context_id") or uuid4().hex)[:128]
 
     bins = await resolve_principal_bins(session, principal, requested_bin_ids=requested_bin_ids)
@@ -230,12 +245,15 @@ async def _execute_a2a_message(
             }
         else:
             runtime = build_graph_runtime()
-            search_result = await invoke_knowledge_search(
-                runtime=runtime,
-                query=prompt,
-                selected_bins=selected_bins,
-                retrieval_filters=filters,
-            )
+            invoke_kwargs: dict[str, Any] = {
+                "runtime": runtime,
+                "query": prompt,
+                "selected_bins": selected_bins,
+                "retrieval_filters": filters,
+            }
+            if verification_mode is not None:
+                invoke_kwargs["verification_mode"] = verification_mode
+            search_result = await invoke_knowledge_search(**invoke_kwargs)
 
         if search_result.get("error"):
             task.state = "failed"
@@ -309,6 +327,7 @@ async def a2a_endpoint(
             metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
             requested_bin_ids = _extract_optional_bin_ids(metadata)
             filters = _extract_optional_filters(metadata)
+            verification_mode = _extract_optional_verification_mode(metadata)
             context_id = str(params.get("contextId") or metadata.get("context_id") or uuid4().hex)[:128]
             bins = await resolve_principal_bins(session, principal, requested_bin_ids=requested_bin_ids)
         except AppError as exc:
@@ -364,6 +383,8 @@ async def a2a_endpoint(
                     }
                     if filters is not None:
                         stream_kwargs["retrieval_filters"] = filters
+                    if verification_mode is not None:
+                        stream_kwargs["verification_mode"] = verification_mode
 
                     async for mode, data in stream_self_rag_graph(**stream_kwargs):
                         if mode == "values" and isinstance(data, dict):
