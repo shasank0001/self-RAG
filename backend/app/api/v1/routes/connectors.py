@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -209,6 +209,8 @@ async def list_connectors(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> list[ConnectorResponse]:
     if workspace_id is not None:
         await require_workspace_member(session, workspace_id, current_user.id)
@@ -223,6 +225,8 @@ async def list_connectors(
             .where(bin_filter, bin_access_clause(current_user.id))
             .options(selectinload(Connector.credential), selectinload(Connector.bin))
             .order_by(Connector.created_at.desc())
+            .offset(offset)
+            .limit(limit)
         )
     ).all()
 

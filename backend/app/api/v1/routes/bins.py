@@ -18,7 +18,13 @@ from app.models.item import Item
 from app.models.item_version import ItemVersion
 from app.models.user import User
 from app.models.workspace import BinGrant, WorkspaceGroup
-from app.services.authorization import bin_access_clause, bin_capabilities, require_bin_access, require_workspace_member
+from app.services.authorization import (
+    bin_access_clause,
+    bin_capabilities,
+    require_bin_access,
+    require_workspace_member,
+    require_workspace_members,
+)
 from app.services.ingestion.vector_index import build_vector_index
 from app.services.storage import build_object_store
 from app.services.workspaces import audit, lock_workspace, utcnow
@@ -177,6 +183,8 @@ async def set_access(
     if payload.visibility != "restricted" and payload.grants:
         raise BadRequestError(message="Individual grants apply only to restricted bins")
     principals = set()
+    grant_user_ids: set[UUID] = set()
+    grant_group_ids: set[UUID] = set()
     for grant in payload.grants:
         if (grant.user_id is None) == (grant.group_id is None):
             raise BadRequestError(message="Select exactly one person or group per grant")
@@ -184,16 +192,23 @@ async def set_access(
         if principal in principals:
             raise BadRequestError(message="Duplicate access grant")
         principals.add(principal)
-        if grant.user_id:
-            await require_workspace_member(session, workspace_id, grant.user_id)
-        else:
-            group = await session.scalar(
+        if grant.user_id is not None:
+            grant_user_ids.add(grant.user_id)
+        elif grant.group_id is not None:
+            grant_group_ids.add(grant.group_id)
+    if grant_user_ids:
+        await require_workspace_members(session, workspace_id, grant_user_ids)
+    if grant_group_ids:
+        found_groups = set(
+            await session.scalars(
                 select(WorkspaceGroup.id).where(
-                    WorkspaceGroup.id == grant.group_id, WorkspaceGroup.workspace_id == workspace_id
+                    WorkspaceGroup.id.in_(grant_group_ids),
+                    WorkspaceGroup.workspace_id == workspace_id,
                 )
             )
-            if group is None:
-                raise NotFoundError(message="Group not found")
+        )
+        if found_groups != grant_group_ids:
+            raise NotFoundError(message="Group not found")
     await session.execute(delete(BinGrant).where(BinGrant.bin_id == bin_id))
     session.add_all([BinGrant(bin_id=bin_id, **grant.model_dump()) for grant in payload.grants])
     record.visibility = payload.visibility

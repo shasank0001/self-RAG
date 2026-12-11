@@ -4,14 +4,13 @@ import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies.security import _body_limit
 from app.core.config import Settings
-from app.core.errors import ForbiddenError
 from app.core.http_client import close_http_client, get_http_client
 from app.models.chat_message import MessageRole
 from app.services import chat_service
@@ -128,12 +127,13 @@ async def test_prepare_chat_turn_filters_revoked_workspace_assistant_history(
         AsyncMock(return_value=[]),
     )
 
-    async def fake_validate_session_bins(_session, *, user_id, bin_ids, workspace_id):
-        if revoked_bin_id in bin_ids:
-            raise ForbiddenError(code="bin_access_denied", message="revoked")
-        return []
+    batch_calls: list[set[UUID]] = []
 
-    monkeypatch.setattr(chat_service, "validate_session_bins", fake_validate_session_bins)
+    async def fake_list_accessible_bin_ids(_session, *, user_id, bin_ids, workspace_id):
+        batch_calls.append(set(bin_ids))
+        return {bid for bid in bin_ids if bid != revoked_bin_id}
+
+    monkeypatch.setattr(chat_service, "list_accessible_bin_ids", fake_list_accessible_bin_ids)
     monkeypatch.setattr(
         "app.services.memory_service.recall_relevant_memories",
         AsyncMock(return_value=[]),
@@ -148,6 +148,8 @@ async def test_prepare_chat_turn_filters_revoked_workspace_assistant_history(
         runtime=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
+    assert len(batch_calls) == 1
+    assert batch_calls[0] == {revoked_bin_id, allowed_bin_id}
     contents = [msg.content for msg in prepared.conversation_history]
     assert "CONFIDENTIAL REVOKED SECRET" not in contents
     assert "Public allowed answer" in contents

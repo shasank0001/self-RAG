@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.middleware.request_context import bind_request_context
-from app.core.errors import AppError, BadRequestError, NotFoundError, UpstreamError
+from app.core.errors import BadRequestError, NotFoundError, UpstreamError
 from app.core.tracing import start_span
 from app.models.chat_message import ChatMessage, MessageRole
 from app.models.chat_session import ChatSession
@@ -18,7 +18,7 @@ from app.models.user import User
 from app.observability.metrics import get_metrics_registry, record_usage_rollup
 from app.pipeline.graph import GraphRuntime, build_graph_runtime, run_self_rag_graph
 from app.pipeline.state import GraphState, NodeOutcome, ProviderMessage, RetrievalMode, SelectedBin
-from app.services.authorization import require_session_owner, validate_session_bins
+from app.services.authorization import list_accessible_bin_ids, require_session_owner, validate_session_bins
 from app.services.usage_rollups import upsert_usage_rollup
 
 logger = logging.getLogger(__name__)
@@ -198,18 +198,25 @@ async def prepare_chat_turn(
                 .limit(6)
             )
         )
+        accessible_history_bins: set[UUID] = set()
+        if chat_workspace_id is not None:
+            history_bin_ids: set[UUID] = set()
+            for row in prior_rows:
+                if row.role == MessageRole.ASSISTANT and row.bin_ids_used:
+                    history_bin_ids.update(row.bin_ids_used)
+            if history_bin_ids:
+                accessible_history_bins = await list_accessible_bin_ids(
+                    session,
+                    user_id=current_user.id,
+                    bin_ids=history_bin_ids,
+                    workspace_id=chat_workspace_id,
+                )
         for row in reversed(prior_rows):
             if not (row.content and row.content.strip() and row.role in {MessageRole.USER, MessageRole.ASSISTANT}):
                 continue
             if chat_workspace_id is not None and row.role == MessageRole.ASSISTANT:
-                try:
-                    await validate_session_bins(
-                        session,
-                        user_id=current_user.id,
-                        bin_ids=row.bin_ids_used,
-                        workspace_id=chat_workspace_id,
-                    )
-                except AppError:
+                used_bins = row.bin_ids_used or []
+                if any(bid not in accessible_history_bins for bid in used_bins):
                     continue
             conversation_history.append(
                 ProviderMessage(role=row.role.value, content=row.content.strip())

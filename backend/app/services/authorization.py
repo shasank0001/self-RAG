@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from uuid import UUID
 
 from sqlalchemy import and_, or_, select
@@ -121,6 +122,66 @@ async def require_session_owner(session: AsyncSession, *, session_id: UUID, owne
     if record.workspace_id is not None:
         await require_workspace_member(session, record.workspace_id, owner_user_id)
     return record
+
+
+async def require_workspace_members(
+    session: AsyncSession, workspace_id: UUID, user_ids: Iterable[UUID]
+) -> set[UUID]:
+    unique_ids = set(user_ids)
+    if not unique_ids:
+        return set()
+    rows = await session.scalars(
+        select(WorkspaceMember.user_id)
+        .join(User, User.id == WorkspaceMember.user_id)
+        .where(
+            WorkspaceMember.workspace_id == workspace_id,
+            WorkspaceMember.user_id.in_(unique_ids),
+            WorkspaceMember.active.is_(True),
+            User.is_active.is_(True),
+            User.deleted_at.is_(None),
+        )
+        .execution_options(populate_existing=True)
+    )
+    found = set(rows.all())
+    if found != unique_ids:
+        raise NotFoundError(message="Workspace not found")
+    return found
+
+
+async def list_accessible_bins(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    bin_ids: Iterable[UUID],
+) -> list[Bin]:
+    unique_ids = set(bin_ids)
+    if not unique_ids:
+        return []
+    result = await session.execute(
+        select(Bin)
+        .where(bin_access_clause(user_id), Bin.id.in_(unique_ids))
+        .execution_options(populate_existing=True)
+    )
+    return list(result.scalars().all())
+
+
+async def list_accessible_bin_ids(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    bin_ids: Iterable[UUID],
+    workspace_id: UUID | None,
+) -> set[UUID]:
+    unique_ids = set(bin_ids)
+    if not unique_ids:
+        return set()
+    ws_clause = Bin.workspace_id == workspace_id if workspace_id is not None else Bin.workspace_id.is_(None)
+    result = await session.scalars(
+        select(Bin.id)
+        .where(bin_access_clause(user_id), ws_clause, Bin.id.in_(unique_ids))
+        .execution_options(populate_existing=True)
+    )
+    return set(result.all())
 
 
 async def list_owned_bins(session: AsyncSession, *, owner_user_id: UUID, bin_ids: list[UUID]) -> list[Bin]:

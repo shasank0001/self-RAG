@@ -53,6 +53,8 @@ async def list_memories(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> list[MemoryResponse]:
     if workspace_id is not None:
         await require_workspace_member(session, workspace_id, current_user.id)
@@ -63,7 +65,7 @@ async def list_memories(
     stmt = select(UserMemory).where(UserMemory.user_id == current_user.id, ws_clause)
     if kind is not None:
         stmt = stmt.where(UserMemory.kind == kind)
-    rows = list(await session.scalars(stmt.order_by(UserMemory.updated_at.desc())))
+    rows = list(await session.scalars(stmt.order_by(UserMemory.updated_at.desc()).offset(offset).limit(limit)))
     return [MemoryResponse.model_validate(row) for row in rows]
 
 

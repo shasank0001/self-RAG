@@ -1,13 +1,13 @@
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
-from app.core.errors import AppError
-from app.services.authorization import require_session_owner, validate_session_bins
+from app.services.authorization import list_accessible_bin_ids, require_session_owner, validate_session_bins
 from app.db.session import get_db_session
 from app.models.chat_message import ChatMessage, MessageRole, RetrievalMode
 from app.models.chat_session import ChatSession
@@ -57,6 +57,8 @@ async def list_messages(
     session_id: UUID,
     session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
 ) -> list[MessageResponse]:
     chat_session = await _require_owned_session(session, session_id, current_user)
 
@@ -64,17 +66,31 @@ async def list_messages(
         select(ChatMessage)
         .where(ChatMessage.session_id == session_id, ChatMessage.user_id == current_user.id)
         .order_by(ChatMessage.created_at.asc())
+        .offset(offset)
+        .limit(limit)
     )
-    messages = result.scalars().all()
+    messages = list(result.scalars().all())
+    workspace_id = getattr(chat_session, "workspace_id", None)
+    accessible_bin_ids: set[UUID] = set()
+    if workspace_id is not None:
+        referenced_bin_ids: set[UUID] = set()
+        for item in messages:
+            if item.role == MessageRole.ASSISTANT and item.bin_ids_used:
+                referenced_bin_ids.update(item.bin_ids_used)
+        if referenced_bin_ids:
+            accessible_bin_ids = await list_accessible_bin_ids(
+                session,
+                user_id=current_user.id,
+                bin_ids=referenced_bin_ids,
+                workspace_id=workspace_id,
+            )
+
     responses = []
     for item in messages:
         response = MessageResponse.model_validate(item)
-        if getattr(chat_session, "workspace_id", None) is not None and item.role == MessageRole.ASSISTANT:
-            try:
-                await validate_session_bins(
-                    session, user_id=current_user.id, bin_ids=item.bin_ids_used, workspace_id=chat_session.workspace_id
-                )
-            except AppError:
+        if workspace_id is not None and item.role == MessageRole.ASSISTANT:
+            used_bins = item.bin_ids_used or []
+            if any(bid not in accessible_bin_ids for bid in used_bins):
                 response = response.model_copy(
                     update={
                         "content": "This answer is unavailable because source access changed.",

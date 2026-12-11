@@ -23,7 +23,7 @@ from app.models.workspace import (
     WorkspaceInvitation,
     WorkspaceMember,
 )
-from app.services.authorization import require_workspace_member
+from app.services.authorization import require_workspace_member, require_workspace_members
 from app.services.workspaces import audit, lock_workspace, utcnow, verified_emails
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
@@ -384,8 +384,9 @@ async def save_group(
     workspace_id: UUID, payload: GroupInput, session: AsyncSession, user: User, group_id: UUID | None = None
 ) -> dict[str, Any]:
     await lock_workspace(session, workspace_id, user.id)
-    for user_id in set(payload.user_ids):
-        await require_workspace_member(session, workspace_id, user_id)
+    unique_member_ids = set(payload.user_ids)
+    if unique_member_ids:
+        await require_workspace_members(session, workspace_id, unique_member_ids)
     if group_id:
         group = await session.scalar(
             select(WorkspaceGroup).where(WorkspaceGroup.id == group_id, WorkspaceGroup.workspace_id == workspace_id)

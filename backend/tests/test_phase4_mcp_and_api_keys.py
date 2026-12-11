@@ -26,7 +26,7 @@ from app.models.bin import Bin
 from app.models.user import User
 from app.models.workspace import WorkspaceAuditEvent
 from app.pipeline.graph import build_graph_runtime
-from app.pipeline.state import Citation, GraphState, RetrievalMode
+from app.pipeline.state import Citation, RetrievalMode
 from app.router.embedding_router import EmbeddingRouter
 from app.services.ingestion.vector_index import InMemoryVectorIndex, VectorPayload
 
@@ -137,11 +137,11 @@ def test_api_keys_crud_one_time_secret_and_audit(monkeypatch) -> None:
     async def fake_member(*_args, **_kwargs):
         return SimpleNamespace(role="owner")
 
-    async def fake_bin_access(*_args, **_kwargs):
-        return ws_bin
+    async def fake_accessible_bins(*_args, **_kwargs):
+        return [ws_bin]
 
     monkeypatch.setattr(api_key_routes, "require_workspace_member", fake_member)
-    monkeypatch.setattr(api_key_routes, "require_bin_access", fake_bin_access)
+    monkeypatch.setattr(api_key_routes, "list_accessible_bins", fake_accessible_bins)
 
     app = create_app()
     app.dependency_overrides[get_current_user] = lambda: user

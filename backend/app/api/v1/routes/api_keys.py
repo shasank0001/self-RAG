@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,7 +15,7 @@ from app.core.errors import ForbiddenError, NotFoundError
 from app.db.session import get_db_session
 from app.models.api_key import ApiKey
 from app.models.user import User
-from app.services.authorization import require_bin_access, require_workspace_member
+from app.services.authorization import list_accessible_bins, require_workspace_member
 from app.services.workspaces import audit
 
 router = APIRouter(prefix="/api-keys", tags=["api-keys"])
@@ -81,6 +81,8 @@ async def list_api_keys(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> list[ApiKeyResponse]:
     if workspace_id is not None:
         member = await require_workspace_member(session, workspace_id, current_user.id)
@@ -93,7 +95,7 @@ async def list_api_keys(
             ApiKey.created_by == current_user.id,
         )
 
-    records = list(await session.scalars(stmt.order_by(ApiKey.created_at.desc())))
+    records = list(await session.scalars(stmt.order_by(ApiKey.created_at.desc()).offset(offset).limit(limit)))
     return [_serialize_api_key(record) for record in records]
 
 
@@ -113,14 +115,15 @@ async def create_api_key(
         for bid in payload.allowed_bin_ids:
             if bid not in deduped:
                 deduped.append(bid)
-        for bid in deduped:
-            target_bin = await require_bin_access(
+        if deduped:
+            accessible_bins = await list_accessible_bins(
                 session,
-                bin_id=bid,
                 user_id=current_user.id,
-                write=False,
+                bin_ids=deduped,
             )
-            if target_bin.workspace_id != workspace_id:
+            if len(accessible_bins) != len(deduped):
+                raise NotFoundError(message="Bin not found")
+            if any(target_bin.workspace_id != workspace_id for target_bin in accessible_bins):
                 raise ForbiddenError(message="Selected bin does not belong to the active workspace")
         normalized_bin_ids = [str(bid) for bid in deduped] if deduped else None
 

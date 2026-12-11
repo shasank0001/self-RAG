@@ -1,7 +1,8 @@
 from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, Header, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,6 +50,8 @@ async def list_sessions(
     session: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
     workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> list[SessionResponse]:
     if workspace_id:
         await require_workspace_member(session, workspace_id, current_user.id)
@@ -56,6 +59,8 @@ async def list_sessions(
         select(ChatSession)
         .where(ChatSession.user_id == current_user.id, ChatSession.workspace_id == workspace_id)
         .order_by(ChatSession.created_at.desc())
+        .offset(offset)
+        .limit(limit)
     )
     records = result.scalars().all()
     return [SessionResponse.model_validate(item) for item in records]
