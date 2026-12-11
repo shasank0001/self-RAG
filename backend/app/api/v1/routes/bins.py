@@ -266,7 +266,7 @@ async def delete_bin(
     await build_vector_index(settings).delete_namespace(namespace=record.vector_namespace)
     store = build_object_store(settings)
     for storage_path in paths:
-        store.delete(storage_path)
+        await store.delete_async(storage_path)
     if record.workspace_id:
         audit(session, record.workspace_id, current_user.id, "bin.deleted", "bin", bin_id)
     await session.delete(record)

@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Any, Literal
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -71,7 +71,7 @@ class Settings(BaseSettings):
     connector_web_max_pages: int = Field(default=25, alias="CONNECTOR_WEB_MAX_PAGES", ge=1, le=200)
     google_oauth_client_id: str = Field(default="", alias="GOOGLE_OAUTH_CLIENT_ID")
     google_oauth_client_secret: str = Field(default="", alias="GOOGLE_OAUTH_CLIENT_SECRET")
-    a2a_allowed_internal_hosts: str = Field(default="companion-agent", alias="A2A_ALLOWED_INTERNAL_HOSTS")
+    a2a_allowed_internal_hosts: str = Field(default="", alias="A2A_ALLOWED_INTERNAL_HOSTS")
 
     pipeline_config_path: str = Field(default="config.yaml", alias="PIPELINE_CONFIG_PATH")
 
@@ -109,6 +109,7 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = Field(default=True, alias="RATE_LIMIT_ENABLED")
     rate_limit_max_buckets: int = Field(default=10_000, alias="RATE_LIMIT_MAX_BUCKETS", ge=100)
     rate_limit_use_redis: bool = Field(default=True, alias="RATE_LIMIT_USE_REDIS")
+    trusted_proxy_ips: str = Field(default="", alias="TRUSTED_PROXY_IPS")
     request_body_limit_bytes: int = Field(default=2_097_152, alias="REQUEST_BODY_LIMIT_BYTES")
 
     @property
@@ -144,6 +145,13 @@ class Settings(BaseSettings):
     @property
     def resolved_celery_result_backend(self) -> str:
         return self.celery_result_backend or self.resolved_celery_broker_url
+
+    @model_validator(mode="after")
+    def default_a2a_internal_hosts_for_local_dev(self) -> "Settings":
+        if "a2a_allowed_internal_hosts" not in self.model_fields_set:
+            if self.app_env.strip().lower() in {"development", "dev", "local", "test"}:
+                self.a2a_allowed_internal_hosts = "companion-agent"
+        return self
 
     @field_validator("alembic_database_url")
     @classmethod

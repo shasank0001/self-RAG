@@ -21,6 +21,8 @@ def test_rate_limit_normalizes_uuid_and_numeric_path_ids() -> None:
     assert normalize_rate_limit_path(f"/api/v1/bins/{id1}/items/42") == "/api/v1/bins/:id/items/:id"
     assert normalize_rate_limit_path(f"/api/v1/bins/{id1}") == normalize_rate_limit_path(f"/api/v1/bins/{id2}")
 
+    from app.api.middleware.rate_limit import parse_trusted_proxy_networks
+
     scope_a = {
         "type": "http",
         "path": f"/api/v1/bins/{id1}",
@@ -33,8 +35,16 @@ def test_rate_limit_normalizes_uuid_and_numeric_path_ids() -> None:
         "client": ("10.0.0.2", 5678),
         "headers": [(b"x-forwarded-for", b"203.0.113.5")],
     }
-    assert RateLimitMiddleware._client_key_from_scope(scope_a) == "203.0.113.5:/api/v1/bins/:id"
-    assert RateLimitMiddleware._client_key_from_scope(scope_a) == RateLimitMiddleware._client_key_from_scope(scope_b)
+    # Without trusted proxies configured, X-Forwarded-For must be ignored.
+    assert RateLimitMiddleware._client_key_from_scope(scope_a) == "10.0.0.1:/api/v1/bins/:id"
+    assert RateLimitMiddleware._client_key_from_scope(scope_b) == "10.0.0.2:/api/v1/bins/:id"
+
+    # With trusted proxy CIDR configured, X-Forwarded-For is honored.
+    trusted = parse_trusted_proxy_networks("10.0.0.0/24")
+    assert RateLimitMiddleware._client_key_from_scope(scope_a, trusted) == "203.0.113.5:/api/v1/bins/:id"
+    assert RateLimitMiddleware._client_key_from_scope(scope_a, trusted) == RateLimitMiddleware._client_key_from_scope(
+        scope_b, trusted
+    )
 
 
 def test_mcp_origin_validation_blocks_unknown_cross_origin_and_allows_cli_and_localhost() -> None:

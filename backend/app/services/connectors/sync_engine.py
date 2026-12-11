@@ -53,14 +53,14 @@ async def shutdown_connector_syncs() -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def _store_binary_doc(
+async def _store_binary_doc_async(
     *,
     object_store: ObjectStore,
     doc: ExternalDocument,
 ) -> str | None:
     if doc.file_bytes is None:
         return None
-    return object_store.put(source_name=doc.source_name, content=doc.file_bytes)
+    return await object_store.put_async(source_name=doc.source_name, content=doc.file_bytes)
 
 
 def _schedule_interval(schedule: ConnectorSchedule) -> timedelta | None:
@@ -206,7 +206,7 @@ async def run_connector_sync(
                 skipped += 1
                 continue
 
-            storage_path = _store_binary_doc(
+            storage_path = await _store_binary_doc_async(
                 object_store=resolved_store,
                 doc=doc,
             )

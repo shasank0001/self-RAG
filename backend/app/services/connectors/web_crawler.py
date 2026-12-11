@@ -7,10 +7,11 @@ import re
 import socket
 import xml.etree.ElementTree as ET
 from collections import deque
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
-from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.parse import urldefrag, urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup, Tag
@@ -55,11 +56,68 @@ def _validate_url_syntax_and_host(url: str) -> tuple[str, str, int]:
         raise ConnectorError("Web crawler URL is missing a hostname.")
     if hostname in _BLOCKED_HOSTNAMES or hostname.endswith(".local") or hostname.endswith(".internal"):
         raise ConnectorError("Web crawler cannot access local or internal hostnames.")
+    try:
+        ipaddress.ip_address(hostname)
+        is_ip_literal = True
+    except ValueError:
+        is_ip_literal = False
+    if not is_ip_literal and "." not in hostname:
+        raise ConnectorError("Web crawler cannot access local or internal hostnames.")
     if _is_disallowed_ip(hostname):
         raise ConnectorError("Web crawler cannot access private, loopback, or non-global IP addresses.")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     clean_url, _ = urldefrag(trimmed)
     return clean_url, hostname, port
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedPublicTarget:
+    url: str
+    hostname: str
+    port: int
+    pinned_ip: str | None = None
+
+
+def build_pinned_http_request(
+    url: str,
+    *,
+    pinned_ip: str | None,
+    headers: dict[str, str] | None = None,
+) -> tuple[str, dict[str, str], dict[str, Any] | None]:
+    """Rewrite a validated URL to connect directly to its pinned IP while preserving Host and TLS SNI."""
+    req_headers = dict(headers or {})
+    if not pinned_ip:
+        return url, req_headers, None
+
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").strip()
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port is not None else ip_host
+    pinned_url = urlunparse((parsed.scheme, pinned_netloc, parsed.path, parsed.params, parsed.query, ""))
+    if parsed.netloc:
+        req_headers["Host"] = parsed.netloc
+    # Prevent keep-alive TLS connection reuse across distinct virtual hosts sharing a CDN IP.
+    req_headers.setdefault("Connection", "close")
+    extensions: dict[str, Any] | None = {"sni_hostname": hostname} if parsed.scheme == "https" and hostname else None
+    return pinned_url, req_headers, extensions
+
+
+def _extract_validated_ips(infos: list[Any], hostname: str) -> list[str]:
+    if not infos:
+        raise ConnectorError(f"Web crawler resolved no addresses for {hostname!r}.")
+    validated_ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0])
+        if _is_disallowed_ip(ip_str):
+            raise ConnectorError("Web crawler target resolves to a disallowed non-global IP address.")
+        if ip_str not in validated_ips:
+            validated_ips.append(ip_str)
+    if not validated_ips:
+        raise ConnectorError(f"Web crawler resolved no addresses for {hostname!r}.")
+    return validated_ips
 
 
 def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> str:
@@ -69,30 +127,27 @@ def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> str:
             infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
         except OSError as exc:
             raise ConnectorError(f"Web crawler could not resolve target hostname {hostname!r}.") from exc
-        if not infos:
-            raise ConnectorError(f"Web crawler resolved no addresses for {hostname!r}.")
-        for info in infos:
-            sockaddr = info[4]
-            if sockaddr and _is_disallowed_ip(str(sockaddr[0])):
-                raise ConnectorError("Web crawler target resolves to a disallowed non-global IP address.")
+        _extract_validated_ips(infos, hostname)
     return clean_url
 
 
-async def validate_public_http_url_async(url: str, *, resolve_dns: bool = True) -> str:
+async def resolve_public_http_url_async(url: str, *, resolve_dns: bool = True) -> ResolvedPublicTarget:
     clean_url, hostname, port = _validate_url_syntax_and_host(url)
+    pinned_ip: str | None = None
     if resolve_dns:
         loop = asyncio.get_running_loop()
         try:
             infos = await loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
         except OSError as exc:
             raise ConnectorError(f"Web crawler could not resolve target hostname {hostname!r}.") from exc
-        if not infos:
-            raise ConnectorError(f"Web crawler resolved no addresses for {hostname!r}.")
-        for info in infos:
-            sockaddr = info[4]
-            if sockaddr and _is_disallowed_ip(str(sockaddr[0])):
-                raise ConnectorError("Web crawler target resolves to a disallowed non-global IP address.")
-    return clean_url
+        validated_ips = _extract_validated_ips(infos, hostname)
+        pinned_ip = validated_ips[0]
+    return ResolvedPublicTarget(url=clean_url, hostname=hostname, port=port, pinned_ip=pinned_ip)
+
+
+async def validate_public_http_url_async(url: str, *, resolve_dns: bool = True) -> str:
+    target = await resolve_public_http_url_async(url, resolve_dns=resolve_dns)
+    return target.url
 
 
 def html_to_markdown(html: str, *, fallback_title: str = "") -> tuple[str, str]:
@@ -266,11 +321,10 @@ class WebCrawlerConnector:
         self._max_pages_limit = max(1, max_pages_limit)
         self._resolve_dns = resolve_dns
 
-    def _validated_config(self) -> tuple[str, str, int, str | None]:
+    def _parse_config_options(self) -> tuple[str, str, int, str | None]:
         raw_url = str(self._config.get("url") or "").strip()
         if not raw_url:
             raise ConnectorError("Web crawler requires a 'url' in configuration.")
-        url = validate_public_http_url(raw_url, resolve_dns=self._resolve_dns)
         mode = str(self._config.get("mode") or "crawl").strip().lower()
         if mode not in {"single", "crawl", "sitemap"}:
             raise ConnectorError("Web crawler 'mode' must be one of: single, crawl, sitemap.")
@@ -280,24 +334,44 @@ class WebCrawlerConnector:
         path_prefix = str(path_prefix_raw).strip() if path_prefix_raw else None
         if path_prefix and not path_prefix.startswith("/"):
             path_prefix = f"/{path_prefix}"
+        return raw_url, mode, max_pages, path_prefix
+
+    def _validated_config(self) -> tuple[str, str, int, str | None]:
+        raw_url, mode, max_pages, path_prefix = self._parse_config_options()
+        url = validate_public_http_url(raw_url, resolve_dns=self._resolve_dns)
+        return url, mode, max_pages, path_prefix
+
+    async def _validated_config_async(self) -> tuple[str, str, int, str | None]:
+        raw_url, mode, max_pages, path_prefix = self._parse_config_options()
+        url = await validate_public_http_url_async(raw_url, resolve_dns=self._resolve_dns)
         return url, mode, max_pages, path_prefix
 
     async def validate_credentials(self) -> None:
-        self._validated_config()
+        await self._validated_config_async()
 
     async def _fetch_url(self, client: httpx.AsyncClient, url: str) -> httpx.Response:
-        current = await validate_public_http_url_async(url, resolve_dns=self._resolve_dns)
-        headers = {"User-Agent": "SelfRAG-KnowledgeBot/1.0 (+https://github.com/shasank0001/self-RAG)"}
+        target = await resolve_public_http_url_async(url, resolve_dns=self._resolve_dns)
+        current = target.url
+        base_headers = {"User-Agent": "SelfRAG-KnowledgeBot/1.0 (+https://github.com/shasank0001/self-RAG)"}
 
         for _hop in range(_MAX_REDIRECTS + 1):
+            request_url, req_headers, extensions = build_pinned_http_request(
+                current,
+                pinned_ip=target.pinned_ip,
+                headers=base_headers,
+            )
+            extra_kwargs: dict[str, Any] = {}
+            if extensions is not None:
+                extra_kwargs["extensions"] = extensions
             try:
                 response = await read_bounded_response(
                     client,
                     "GET",
-                    current,
+                    request_url,
                     max_bytes=_MAX_RESPONSE_BYTES,
-                    headers=headers,
+                    headers=req_headers,
                     follow_redirects=False,
+                    **extra_kwargs,
                 )
             except ResponseSizeLimitExceeded as exc:
                 raise ConnectorError(
@@ -311,7 +385,8 @@ class WebCrawlerConnector:
                 if not location:
                     return response
                 next_url = urljoin(current, location.strip())
-                current = await validate_public_http_url_async(next_url, resolve_dns=self._resolve_dns)
+                target = await resolve_public_http_url_async(next_url, resolve_dns=self._resolve_dns)
+                current = target.url
                 continue
 
             if response.status_code == 429:
@@ -341,7 +416,7 @@ class WebCrawlerConnector:
         raise ConnectorError(f"Too many redirects while fetching {url}.")
 
     async def fetch_changes(self, cursor: str | None = None) -> FetchResult:
-        root_url, mode, max_pages, path_prefix = self._validated_config()
+        root_url, mode, max_pages, path_prefix = await self._validated_config_async()
         previous_hashes: dict[str, str] = {}
         if cursor:
             try:

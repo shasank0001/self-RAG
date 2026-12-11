@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
-from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Header, Query, UploadFile, status
@@ -26,6 +26,7 @@ from app.services.ingestion.service import (
     queue_text_ingestion,
     queue_upload_ingestion,
 )
+from app.services.storage import build_object_store
 from app.services.ingestion.worker import dispatch_ingestion_job, schedule_ingestion_worker
 
 router = APIRouter(tags=["ingestion"])
@@ -151,7 +152,12 @@ async def queue_upload_item_ingestion(
         )
 
     bin_record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, write=True)
-    storage_path = persist_uploaded_file(source_name=source_name, content=content, settings=settings)
+    storage_path = await asyncio.to_thread(
+        persist_uploaded_file,
+        source_name=source_name,
+        content=content,
+        settings=settings,
+    )
 
     try:
         queued = await queue_upload_ingestion(
@@ -164,7 +170,7 @@ async def queue_upload_item_ingestion(
             settings=settings,
         )
     except Exception:
-        Path(storage_path).unlink(missing_ok=True)
+        await build_object_store(settings).delete_async(storage_path)
         raise
 
     if not await dispatch_ingestion_job(queued.job.id):

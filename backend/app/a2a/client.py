@@ -11,7 +11,11 @@ from app.core.config import Settings, get_settings
 from app.core.errors import BadRequestError, UpstreamError
 from app.core.http_client import ResponseSizeLimitExceeded, managed_http_client, read_bounded_response
 from app.services.connectors.base import ConnectorError
-from app.services.connectors.web_crawler import validate_public_http_url_async
+from app.services.connectors.web_crawler import (
+    ResolvedPublicTarget,
+    build_pinned_http_request,
+    resolve_public_http_url_async,
+)
 
 _MAX_A2A_RESPONSE_BYTES = 2 * 1024 * 1024
 _MAX_REDIRECTS = 3
@@ -34,6 +38,33 @@ def _origin_tuple(url: str) -> tuple[str, str, int]:
     return (scheme, host, port)
 
 
+async def _resolve_a2a_target(
+    url: str,
+    *,
+    settings: Settings | None = None,
+    resolve_dns: bool = True,
+    allow_internal_host: str | None = None,
+) -> ResolvedPublicTarget:
+    trimmed = (url or "").strip()
+    parsed = urlparse(trimmed)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise BadRequestError(code="invalid_a2a_url", message="A2A URL must be a valid http:// or https:// URL.")
+    hostname = parsed.hostname.strip().lower()
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    allowed_hosts = _allowed_internal_hosts(settings)
+    if hostname in allowed_hosts:
+        if allow_internal_host is None or allow_internal_host == hostname:
+            return ResolvedPublicTarget(url=trimmed, hostname=hostname, port=port, pinned_ip=None)
+        raise BadRequestError(
+            code="invalid_a2a_url",
+            message="Public A2A peers cannot redirect or point to internal allowlisted hosts.",
+        )
+    try:
+        return await resolve_public_http_url_async(trimmed, resolve_dns=resolve_dns)
+    except ConnectorError as exc:
+        raise BadRequestError(code="invalid_a2a_url", message=str(exc)) from exc
+
+
 async def validate_a2a_url(
     url: str,
     *,
@@ -41,23 +72,13 @@ async def validate_a2a_url(
     resolve_dns: bool = True,
     allow_internal_host: str | None = None,
 ) -> str:
-    trimmed = (url or "").strip()
-    parsed = urlparse(trimmed)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise BadRequestError(code="invalid_a2a_url", message="A2A URL must be a valid http:// or https:// URL.")
-    hostname = parsed.hostname.strip().lower()
-    allowed_hosts = _allowed_internal_hosts(settings)
-    if hostname in allowed_hosts:
-        if allow_internal_host is None or allow_internal_host == hostname:
-            return trimmed
-        raise BadRequestError(
-            code="invalid_a2a_url",
-            message="Public A2A peers cannot redirect or point to internal allowlisted hosts.",
-        )
-    try:
-        return await validate_public_http_url_async(trimmed, resolve_dns=resolve_dns)
-    except ConnectorError as exc:
-        raise BadRequestError(code="invalid_a2a_url", message=str(exc)) from exc
+    target = await _resolve_a2a_target(
+        url,
+        settings=settings,
+        resolve_dns=resolve_dns,
+        allow_internal_host=allow_internal_host,
+    )
+    return target.url
 
 
 @dataclass(slots=True)
@@ -81,24 +102,34 @@ async def _fetch_json_safe(
 ) -> dict[str, Any]:
     initial_host = (urlparse(url).hostname or "").strip().lower()
     allowed_internal = initial_host if initial_host in _allowed_internal_hosts(settings) else ""
-    current = await validate_a2a_url(
+    target = await _resolve_a2a_target(
         url,
         settings=settings,
         resolve_dns=resolve_dns,
         allow_internal_host=allowed_internal,
     )
+    current = target.url
     active_headers = dict(headers or {})
 
     for _ in range(_MAX_REDIRECTS + 1):
+        request_url, req_headers, extensions = build_pinned_http_request(
+            current,
+            pinned_ip=target.pinned_ip,
+            headers=active_headers,
+        )
+        extra_kwargs: dict[str, Any] = {}
+        if extensions is not None:
+            extra_kwargs["extensions"] = extensions
         try:
             response = await read_bounded_response(
                 client,
                 method,
-                current,
+                request_url,
                 max_bytes=_MAX_A2A_RESPONSE_BYTES,
-                headers=active_headers,
+                headers=req_headers,
                 json=json_body,
                 follow_redirects=False,
+                **extra_kwargs,
             )
         except ResponseSizeLimitExceeded as exc:
             raise UpstreamError(message="A2A peer response exceeded size limit.") from exc
@@ -110,12 +141,13 @@ async def _fetch_json_safe(
             if not location:
                 raise UpstreamError(message=f"A2A peer returned redirect ({response.status_code}) without Location.")
             next_url = urljoin(current, location.strip())
-            next_validated = await validate_a2a_url(
+            next_target = await _resolve_a2a_target(
                 next_url,
                 settings=settings,
                 resolve_dns=resolve_dns,
                 allow_internal_host=allowed_internal,
             )
+            next_validated = next_target.url
             prev_origin = _origin_tuple(current)
             next_origin = _origin_tuple(next_validated)
             if method.upper() == "POST":
@@ -128,6 +160,7 @@ async def _fetch_json_safe(
                 active_headers = {
                     k: v for k, v in active_headers.items() if k.lower() not in {"authorization", "cookie"}
                 }
+            target = next_target
             current = next_validated
             continue
 

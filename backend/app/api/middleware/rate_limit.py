@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
+import ipaddress
 import logging
 import re
 import time
@@ -25,6 +26,43 @@ def normalize_rate_limit_path(path: str) -> str:
     """Collapse dynamic UUID and numeric path IDs so callers cannot bypass limits via random IDs."""
     normalized = _UUID_SEGMENT_RE.sub("/:id", path or "/")
     return _INT_SEGMENT_RE.sub("/:id", normalized)
+
+
+_IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def parse_trusted_proxy_networks(raw: str) -> tuple[_IPNetwork, ...]:
+    networks: list[_IPNetwork] = []
+    for item in (raw or "").split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            logger.warning("Ignoring invalid TRUSTED_PROXY_IPS entry: %r", entry)
+    return tuple(networks)
+
+
+def _is_trusted_proxy(host: str, trusted_proxies: tuple[_IPNetwork, ...]) -> bool:
+    if not trusted_proxies or not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(ip in net for net in trusted_proxies)
+
+
+def _extract_forwarded_client_ip(header_value: str, trusted_proxies: tuple[_IPNetwork, ...]) -> str | None:
+    """Return the right-most untrusted IP from X-Forwarded-For to prevent client spoofing."""
+    hops = [part.strip() for part in header_value.split(",") if part.strip()]
+    if not hops:
+        return None
+    for candidate in reversed(hops):
+        if not _is_trusted_proxy(candidate, trusted_proxies):
+            return candidate
+    return hops[0]
 
 
 async def close_rate_limit_redis() -> None:
@@ -85,6 +123,7 @@ class RateLimitMiddleware:
     def __init__(self, app: ASGIApp, settings: Settings | None = None) -> None:
         self.app = app
         self._settings = settings or get_settings()
+        self._trusted_proxies = parse_trusted_proxy_networks(self._settings.trusted_proxy_ips)
         self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
         self._max_buckets = max(self._settings.rate_limit_max_buckets, 100)
         self._lock = asyncio.Lock()
@@ -94,15 +133,22 @@ class RateLimitMiddleware:
         _ACTIVE_RATE_LIMITERS.add(self)
 
     @staticmethod
-    def _client_key_from_scope(scope: Scope) -> str:
+    def _client_key_from_scope(
+        scope: Scope,
+        trusted_proxies: tuple[_IPNetwork, ...] = (),
+    ) -> str:
         client = scope.get("client")
         client_host = client[0] if client else "unknown"
-        for header_name, header_val in scope.get("headers") or ():
-            if header_name == b"x-forwarded-for":
-                first_ip = header_val.decode("latin-1").split(",", 1)[0].strip()
-                if first_ip:
-                    client_host = first_ip
-                break
+        if _is_trusted_proxy(client_host, trusted_proxies):
+            for header_name, header_val in scope.get("headers") or ():
+                if header_name == b"x-forwarded-for":
+                    forwarded_ip = _extract_forwarded_client_ip(
+                        header_val.decode("latin-1"),
+                        trusted_proxies,
+                    )
+                    if forwarded_ip:
+                        client_host = forwarded_ip
+                    break
         path = normalize_rate_limit_path(str(scope.get("path") or "/"))
         return f"{client_host}:{path}"
 
@@ -193,7 +239,9 @@ class RateLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        allowed, retry_after = await self._allow(self._client_key_from_scope(scope))
+        allowed, retry_after = await self._allow(
+            self._client_key_from_scope(scope, self._trusted_proxies)
+        )
         if not allowed:
             response = JSONResponse(
                 status_code=429,

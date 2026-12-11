@@ -241,6 +241,11 @@ def persist_uploaded_file(*, source_name: str, content: bytes, settings: Setting
     return store.put(source_name=source_name, content=content)
 
 
+async def persist_uploaded_file_async(*, source_name: str, content: bytes, settings: Settings | None = None) -> str:
+    store = build_object_store(settings)
+    return await store.put_async(source_name=source_name, content=content)
+
+
 async def claim_next_queued_job(session: AsyncSession) -> UUID | None:
     now = datetime.now(UTC)
     result = await session.execute(
@@ -317,6 +322,25 @@ def _load_file_bytes(item: Item, settings: Settings | None = None) -> bytes | No
         raise ParserExecutionError(message="Uploaded source file is missing from storage") from exc
 
 
+async def _load_file_bytes_async(item: Item, settings: Settings | None = None) -> bytes | None:
+    if item.source_type == ItemSourceType.TEXT:
+        return None
+    if (
+        item.source_type in {ItemSourceType.WEB, ItemSourceType.NOTION, ItemSourceType.GDRIVE}
+        and not item.storage_path
+        and item.raw_text is not None
+    ):
+        return None
+    if not item.storage_path:
+        raise ParserExecutionError(message="Upload item is missing storage_path")
+
+    store = build_object_store(settings)
+    try:
+        return await store.get_async(item.storage_path)
+    except FileNotFoundError as exc:
+        raise ParserExecutionError(message="Uploaded source file is missing from storage") from exc
+
+
 async def process_running_job(
     session: AsyncSession,
     *,
@@ -369,12 +393,13 @@ async def process_running_job(
     )
 
     parse_start = time.perf_counter()
+    file_bytes = await _load_file_bytes_async(job.item, settings=settings)
     payload = ParsePayload(
         source_name=job.item.source_name,
         source_type=job.item.source_type,
         media_type=job.item.media_type,
         raw_text=job.item.raw_text,
-        file_bytes=_load_file_bytes(job.item, settings=settings),
+        file_bytes=file_bytes,
     )
     parser = ParserFactory.create_parser(payload)
     parsed = await asyncio.to_thread(parser.parse, payload)

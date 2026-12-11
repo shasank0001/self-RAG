@@ -20,7 +20,11 @@ from app.models.user import User
 from app.services.authorization import require_bin_access
 from app.services.ingestion.errors import ParserUnsupportedTypeError
 from app.services.ingestion.parsers import ParsePayload, ParserFactory
-from app.services.ingestion.service import QueuedIngestionResult, _create_job, persist_uploaded_file
+from app.services.ingestion.service import (
+    QueuedIngestionResult,
+    _create_job,
+    persist_uploaded_file_async,
+)
 from app.services.ingestion.vector_index import build_vector_index
 from app.services.storage import build_object_store
 from app.services.workspaces import audit, lock_workspace
@@ -245,7 +249,7 @@ async def replace_document_upload(
     if item is None:
         raise NotFoundError(message="Document not found")
 
-    storage_path = persist_uploaded_file(source_name=source_name, content=content, settings=resolved)
+    storage_path = await persist_uploaded_file_async(source_name=source_name, content=content, settings=resolved)
     normalized_note = change_note.strip()[:500] if change_note and change_note.strip() else None
 
     try:
@@ -300,7 +304,7 @@ async def replace_document_upload(
         await session.refresh(job)
         return QueuedIngestionResult(item=item, job=job)
     except Exception:
-        build_object_store(resolved).delete(storage_path)
+        await build_object_store(resolved).delete_async(storage_path)
         raise
 
 
@@ -347,7 +351,7 @@ async def delete_document(
 
     store = build_object_store(resolved)
     for path in all_paths:
-        store.delete(path)
+        await store.delete_async(path)
 
     if bin_record.workspace_id:
         audit(

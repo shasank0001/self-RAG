@@ -267,7 +267,13 @@ async def test_delete_document_purges_vectors_files_and_row(monkeypatch, tmp_pat
     monkeypatch.setattr(document_service, "require_bin_access", fake_access)
     monkeypatch.setattr(document_service, "build_vector_index", lambda _settings: index)
 
-    await document_service.delete_document(session, user=user, bin_id=bin_id, item_id=item_id)
+    await document_service.delete_document(
+        session,
+        user=user,
+        bin_id=bin_id,
+        item_id=item_id,
+        settings=Settings(INGESTION_STORAGE_DIR=str(tmp_path)),
+    )
 
     assert await index.query(namespace="ns-docs", vector=[1.0, 0.0], top_k=5) == []
     assert not v1_file.exists()
@@ -298,7 +304,13 @@ async def test_delete_document_keeps_row_when_vector_cleanup_fails(monkeypatch, 
     monkeypatch.setattr(document_service, "build_vector_index", lambda _settings: FailingIndex())
 
     with pytest.raises(ExternalDependencyError):
-        await document_service.delete_document(session, user=user, bin_id=bin_id, item_id=item_id)
+        await document_service.delete_document(
+        session,
+        user=user,
+        bin_id=bin_id,
+        item_id=item_id,
+        settings=Settings(INGESTION_STORAGE_DIR=str(tmp_path)),
+    )
 
     assert stored.exists()
     assert session.deleted == []
