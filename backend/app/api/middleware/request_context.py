@@ -2,15 +2,14 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from typing import Any
 from uuid import uuid4
 
 from fastapi import Request
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import Response
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.observability.events import LogEvent
 
@@ -82,42 +81,79 @@ def _context_from_request(request: Request) -> dict[str, Any]:
     return _normalize_context(context)
 
 
-class RequestContextMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable[[Request], Any]) -> Response:
-        context = _context_from_request(request)
+def _context_from_scope(scope: Scope) -> dict[str, Any]:
+    headers = Headers(scope=scope)
+    path_params = scope.get("path_params") or {}
+    context: dict[str, Any] = {
+        "request_id": headers.get("x-request-id") or str(uuid4()),
+        "chat_id": headers.get("x-chat-id") or path_params.get("session_id"),
+        "job_id": headers.get("x-job-id") or path_params.get("job_id"),
+        "bin_id": headers.get("x-bin-id") or path_params.get("bin_id"),
+        "provider": headers.get("x-provider"),
+        "model": headers.get("x-model"),
+        "fallback_attempt": headers.get("x-fallback-attempt"),
+    }
+    return _normalize_context(context)
+
+
+class RequestContextMiddleware:
+    """Pure ASGI request context & timing middleware (zero SSE response buffering)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        context = _context_from_scope(scope)
         token = set_request_context(context)
-        request.state.request_id = context["request_id"]
-        request.state.chat_id = context["chat_id"]
-        request.state.job_id = context["job_id"]
-        request.state.bin_id = context["bin_id"]
+        state = scope.setdefault("state", {})
+        state["request_id"] = context["request_id"]
+        state["chat_id"] = context["chat_id"]
+        state["job_id"] = context["job_id"]
+        state["bin_id"] = context["bin_id"]
+
+        method = str(scope.get("method") or "GET")
+        path = str(scope.get("path") or "/")
         logger.info(
             LogEvent.API_REQUEST_STARTED,
-            extra={"method": request.method, "path": request.url.path},
+            extra={"method": method, "path": path},
         )
 
         started = time.perf_counter()
+        status_code = 500
+
+        async def send_with_headers(message: Message) -> None:
+            nonlocal status_code
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 200))
+                header_duration_ms = round((time.perf_counter() - started) * 1000, 2)
+                headers = MutableHeaders(scope=message)
+                headers["x-request-id"] = str(context["request_id"])
+                headers["x-response-time-ms"] = str(header_duration_ms)
+            await send(message)
+
         try:
-            response = await call_next(request)
+            await self.app(scope, receive, send_with_headers)
         except Exception:  # noqa: BLE001
             duration_ms = round((time.perf_counter() - started) * 1000, 2)
             logger.exception(
                 LogEvent.API_REQUEST_FAILED,
-                extra={"method": request.method, "path": request.url.path, "duration_ms": duration_ms},
+                extra={"method": method, "path": path, "duration_ms": duration_ms},
             )
-            _REQUEST_CONTEXT.reset(token)
             raise
-
-        duration_ms = round((time.perf_counter() - started) * 1000, 2)
-        logger.info(
-            LogEvent.API_REQUEST_COMPLETED,
-            extra={
-                "method": request.method,
-                "path": request.url.path,
-                "status_code": response.status_code,
-                "duration_ms": duration_ms,
-            },
-        )
-        _REQUEST_CONTEXT.reset(token)
-        response.headers["x-request-id"] = str(context["request_id"])
-        response.headers["x-response-time-ms"] = str(duration_ms)
-        return response
+        else:
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            logger.info(
+                LogEvent.API_REQUEST_COMPLETED,
+                extra={
+                    "method": method,
+                    "path": path,
+                    "status_code": status_code,
+                    "duration_ms": duration_ms,
+                },
+            )
+        finally:
+            _REQUEST_CONTEXT.reset(token)

@@ -281,9 +281,15 @@ async def test_sse_draft_reset_prunes_stale_tokens_and_throttles_access_checks(
     )
     raw = "".join([part.decode() if isinstance(part, bytes) else part async for part in response.body_iterator])
     assert "event: draft_reset" in raw
+    assert "t0 " in raw
+    # Individual token deltas are streamed live over SSE but NOT persisted into Postgres JSONB.
     persisted_tokens = [e["data"]["text"] for e in captured_events if e["event"] == "token"]
-    assert "HALLUCINATED DRAFT" not in persisted_tokens
-    assert "t0 " in persisted_tokens
+    assert persisted_tokens == []
+    assert any(e["event"] == "draft_reset" for e in captured_events)
+    done_events = [e for e in captured_events if e["event"] == "done"]
+    assert len(done_events) == 1
+    assert done_events[0]["data"]["content"] == "clean final"
+    assert "HALLUCINATED DRAFT" not in str(captured_events)
     # 50 tokens + draft_reset + done must NOT trigger 100+ DB checks.
     assert access_check_count < 15
 

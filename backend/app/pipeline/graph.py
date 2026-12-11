@@ -50,6 +50,27 @@ class GraphRuntime:
     _compiled_graphs: dict[bool, Any] = field(default_factory=dict, repr=False)
 
 
+_CACHED_DEFAULT_RUNTIME: tuple[tuple[int, int], GraphRuntime] | None = None
+
+
+def clear_graph_runtime_cache() -> None:
+    global _CACHED_DEFAULT_RUNTIME
+    _CACHED_DEFAULT_RUNTIME = None
+
+
+def get_graph_runtime() -> GraphRuntime:
+    """Return a cached singleton GraphRuntime keyed by active settings & pipeline config identity."""
+    global _CACHED_DEFAULT_RUNTIME
+    resolved_settings = get_settings()
+    resolved_config = get_pipeline_config()
+    cache_key = (id(resolved_settings), id(resolved_config))
+    if _CACHED_DEFAULT_RUNTIME is not None and _CACHED_DEFAULT_RUNTIME[0] == cache_key:
+        return _CACHED_DEFAULT_RUNTIME[1]
+    runtime = build_graph_runtime(settings=resolved_settings, pipeline_config=resolved_config)
+    _CACHED_DEFAULT_RUNTIME = (cache_key, runtime)
+    return runtime
+
+
 def build_graph_runtime(
     *,
     settings: Settings | None = None,
@@ -60,6 +81,17 @@ def build_graph_runtime(
     checkpointer: Any = None,
     store: Any = None,
 ) -> GraphRuntime:
+    if (
+        settings is None
+        and pipeline_config is None
+        and router is None
+        and embedding_router is None
+        and vector_index is None
+        and checkpointer is None
+        and store is None
+    ):
+        return get_graph_runtime()
+
     settings = settings or get_settings()
     pipeline_config = pipeline_config or get_pipeline_config()
     prompt_registry = PromptRegistry(pipeline_config=pipeline_config)

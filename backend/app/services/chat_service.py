@@ -304,6 +304,10 @@ async def persist_chat_turn_result(
         for key, value in assistant_kwargs.items():
             setattr(assistant_record, key, value)
 
+    if isinstance(session, AsyncSession):
+        attached_chat_session = await session.get(ChatSession, session_id)
+        if attached_chat_session is not None:
+            attached_chat_session.last_active_bin_ids = prepared_turn.selected_bin_ids
     prepared_turn.chat_session.last_active_bin_ids = prepared_turn.selected_bin_ids
     await session.commit()
     await session.refresh(assistant_record)

@@ -451,38 +451,100 @@ async def _load_resume_events(
         raise BadRequestError(code="cursor_invalid", message="Resume cursor is stale or invalid") from exc
 
     max_sequence = max((_event_sequence(item) for item in events), default=0)
+    cursor_max_raw = stream_payload.get("cursor_max")
+    if isinstance(cursor_max_raw, str):
+        try:
+            _, cursor_max_seq = _cursor_parts(cursor_max_raw)
+            max_sequence = max(max_sequence, cursor_max_seq)
+        except (ValueError, TypeError):
+            pass
     running = stream_payload.get("status") == "running"
     if running and assistant_message.updated_at is not None and (datetime.now(UTC) - assistant_message.updated_at).total_seconds() >= 120:
         max_sequence += 1
         event = _error_event(event_id=f"{assistant_message_id}:{max_sequence}", code="stream_interrupted", message="The server stopped before this turn finished")
         events.append(event)
         assistant_message.provider_metadata = {**metadata, "stream": {
-            **stream_payload, "status": "failed", "events": [item.model_dump(mode="json") for item in events],
+            **stream_payload,
+            "status": "failed",
+            "cursor_max": event.id,
+            "events": [item.model_dump(mode="json") for item in events],
         }}
         running = False
 
     if not events and not running:
         raise BadRequestError(code="cursor_invalid", message="Resume cursor is stale or invalid")
 
-    if sequence_number > max_sequence or (sequence_number == max_sequence and not running):
+    if not running and (sequence_number > max_sequence or sequence_number == max_sequence):
         raise BadRequestError(code="cursor_invalid", message="Resume cursor is stale or invalid")
 
     await session.commit()
     return [item for item in events if _event_sequence(item) > sequence_number]
 
 
+async def _load_assistant_message(session: Any, message_id: UUID) -> ChatMessage | None:
+    if hasattr(session, "execute"):
+        result = await session.execute(select(ChatMessage).where(ChatMessage.id == message_id))
+        return result.scalar_one_or_none()
+    if hasattr(session, "get"):
+        return await session.get(ChatMessage, message_id)
+    return None
+
+
+async def _persist_stream_checkpoint(
+    message_id: UUID,
+    persisted_events: list[StreamEvent],
+    *,
+    status_name: str = "running",
+    cursor_max: str | None = None,
+    content: str | None = None,
+    retrieval_mode: RetrievalMode | None = None,
+    extra_metadata: dict[str, Any] | None = None,
+) -> None:
+    """Persist compact milestone stream state using a short-lived DB session."""
+    async with SessionLocal() as session:
+        record = await _load_assistant_message(session, message_id)
+        if record is None:
+            return
+        existing_meta = getattr(record, "provider_metadata", None)
+        base_metadata = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+        if extra_metadata:
+            base_metadata.update(extra_metadata)
+        stream_state: dict[str, Any] = {
+            "assistant_message_id": str(message_id),
+            "events": [item.model_dump(mode="json") for item in persisted_events],
+            "status": status_name,
+        }
+        if cursor_max:
+            stream_state["cursor_max"] = cursor_max
+        elif persisted_events:
+            stream_state["cursor_max"] = persisted_events[-1].id
+        base_metadata["stream"] = stream_state
+        record.provider_metadata = base_metadata
+        if content is not None:
+            record.content = content
+        if retrieval_mode is not None:
+            record.retrieval_mode = retrieval_mode
+        await session.commit()
+
+
 async def _persist_stream_error(message_id: UUID, event: StreamEvent) -> StreamEvent:
     try:
         async with SessionLocal() as session:
-            result = await session.execute(select(ChatMessage).where(ChatMessage.id == message_id))
-            record = result.scalar_one_or_none()
+            record = await _load_assistant_message(session, message_id)
             if record is not None:
-                events = list(record.provider_metadata.get("stream", {}).get("events", []))
+                existing_meta = getattr(record, "provider_metadata", None)
+                base_meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+                events = list(base_meta.get("stream", {}).get("events", []))
                 next_seq = max((_event_sequence(item) for item in events), default=0) + 1
                 event = event.model_copy(update={"id": f"{message_id}:{next_seq}"})
-                record.provider_metadata = {**record.provider_metadata, "stream": {
-                    "status": "failed", "events": [*events, event.model_dump(mode="json")],
-                }}
+                record.provider_metadata = {
+                    **base_meta,
+                    "stream": {
+                        "status": "failed",
+                        "cursor_max": event.id,
+                        "events": [*events, event.model_dump(mode="json")],
+                    },
+                }
                 await session.commit()
     except Exception:
         logger.exception("Unable to persist failed stream", extra={"assistant_message_id": str(message_id)})
@@ -511,350 +573,380 @@ async def create_chat_turn(
 
     async def produce() -> AsyncIterator[str]:
         nonlocal company_stream
-        assistant_record: ChatMessage | None = None
+        assistant_created = False
         try:
             with bind_request_context(chat_id=str(session_id)):
                 logger.info(LogEvent.SSE_STREAM_STARTED, extra={"chat_id": str(session_id)})
-                async with SessionLocal() as stream_session:
-                    stream_user = User(id=current_user_id, clerk_user_id=current_user.clerk_user_id, email=current_user.email)
-                    owned_session = await require_session_owner(stream_session, session_id=session_id, owner_user_id=current_user_id)
+                stream_user = User(id=current_user_id, clerk_user_id=current_user.clerk_user_id, email=current_user.email)
+
+                # Short-lived session 1: verify ownership & inspect workspace scope.
+                async with SessionLocal() as init_session:
+                    owned_session = await require_session_owner(
+                        init_session, session_id=session_id, owner_user_id=current_user_id
+                    )
                     company_stream = getattr(owned_session, "workspace_id", None) is not None
-                    effective_cursor = payload.cursor or last_event_id
 
-                    if effective_cursor:
-                        logger.info(
-                            LogEvent.SSE_STREAM_RESUMED,
-                            extra={"chat_id": str(session_id), "cursor": effective_cursor},
-                        )
-                        idle_seconds = 0.0
-                        while True:
+                effective_cursor = payload.cursor or last_event_id
+
+                if effective_cursor:
+                    logger.info(
+                        LogEvent.SSE_STREAM_RESUMED,
+                        extra={"chat_id": str(session_id), "cursor": effective_cursor},
+                    )
+                    idle_seconds = 0.0
+                    while True:
+                        async with SessionLocal() as resume_session:
                             replay_events = await _load_resume_events(
-                                stream_session, current_user=stream_user, session_id=session_id, cursor=effective_cursor,
+                                resume_session,
+                                current_user=stream_user,
+                                session_id=session_id,
+                                cursor=effective_cursor,
                             )
-                            for item in replay_events:
-                                yield _encode_sse(item)
-                                effective_cursor = item.id
-                                if item.event in {"done", "error"}:
-                                    return
-                            idle_seconds = 0.0 if replay_events else idle_seconds + 0.25
-                            if idle_seconds >= 120:
-                                raise BadRequestError(code="stream_interrupted", message="The unfinished turn was interrupted; send a new message")
-                            await asyncio.sleep(0.25)
+                        for item in replay_events:
+                            yield _encode_sse(item)
+                            effective_cursor = item.id
+                            if item.event in {"done", "error"}:
+                                return
+                        idle_seconds = 0.0 if replay_events else idle_seconds + 0.25
+                        if idle_seconds >= 120:
+                            raise BadRequestError(
+                                code="stream_interrupted",
+                                message="The unfinished turn was interrupted; send a new message",
+                            )
+                        await asyncio.sleep(0.25)
 
-                    if payload.message is None or not payload.message.strip():
-                        raise BadRequestError(code="message_required", message="Message is required when cursor is not provided")
-                    guard_text_payload(text=payload.message, field_name="message")
+                if payload.message is None or not payload.message.strip():
+                    raise BadRequestError(code="message_required", message="Message is required when cursor is not provided")
+                guard_text_payload(text=payload.message, field_name="message")
 
+                # Short-lived session 2: prepare turn, persist user message + running assistant placeholder.
+                peer_to_delegate: Any = None
+                async with SessionLocal() as prep_session:
                     prepared_turn = await prepare_chat_turn(
-                        stream_session,
+                        prep_session,
                         current_user=stream_user,
                         session_id=session_id,
                         user_message=payload.message,
                         active_bin_ids=payload.bin_ids,
                     )
+                    turn_workspace_id = getattr(prepared_turn.chat_session, "workspace_id", None)
 
-                    assistant_record = ChatMessage(
-                        id=assistant_message_id, session_id=session_id, user_id=current_user_id,
-                        role=MessageRole.ASSISTANT, content="", bin_ids_used=prepared_turn.selected_bin_ids,
+                    assistant_placeholder = ChatMessage(
+                        id=assistant_message_id,
+                        session_id=session_id,
+                        user_id=current_user_id,
+                        role=MessageRole.ASSISTANT,
+                        content="",
+                        bin_ids_used=prepared_turn.selected_bin_ids,
                         created_at=datetime.now(UTC),
-                        retrieval_mode=None, citations=[], prompt_versions={},
+                        retrieval_mode=None,
+                        citations=[],
+                        prompt_versions={},
                         provider_metadata={"stream": {"events": [], "status": "running"}},
                     )
-                    stream_session.add(assistant_record)
-                    await stream_session.commit()
-                    next_sequence = 1
-                    streamed_events: list[StreamEvent] = []
-                    thinking_steps: list[dict[str, Any]] = []
-                    live_tokens_emitted = False
-                    task_attempts: dict[str, int] = {}
-                    task_context: dict[str, dict[str, Any]] = {}
-                    last_graph_state_payload: dict[str, Any] | None = None
-
-                    stream_kwargs: dict[str, Any] = {
-                        "runtime": prepared_turn.graph_runtime,
-                        "user_query": payload.message,
-                        "selected_bins": prepared_turn.selected_bins,
-                    }
-                    history = getattr(prepared_turn, "conversation_history", [])
-                    if history:
-                        stream_kwargs["conversation_history"] = history
-                    memories = list(getattr(prepared_turn, "memory_context", []))
+                    prep_session.add(assistant_placeholder)
                     if payload.delegate_peer_id is not None:
-                        from app.a2a.chat_delegation import (
-                            execute_chat_peer_delegation,
-                            load_accessible_peer_for_chat,
-                        )
+                        from app.a2a.chat_delegation import load_accessible_peer_for_chat
 
-                        peer = await load_accessible_peer_for_chat(
-                            stream_session,
+                        peer_to_delegate = await load_accessible_peer_for_chat(
+                            prep_session,
                             peer_id=payload.delegate_peer_id,
                             user_id=current_user_id,
-                            workspace_id=getattr(prepared_turn.chat_session, "workspace_id", None),
+                            workspace_id=turn_workspace_id,
                         )
-                        if peer.require_approval and not payload.approve_delegation:
-                            handoff_event = StreamEvent(
+                    await prep_session.commit()
+                    assistant_created = True
+
+                # DB session is now CLOSED before any network / LLM streaming I/O begins.
+                next_sequence = 1
+                # Persist only compact milestone events (thinking, tool, handoff, draft_reset, citations, done),
+                # never individual LLM token deltas, to prevent Postgres JSONB bloat.
+                persisted_events: list[StreamEvent] = []
+                thinking_steps: list[dict[str, Any]] = []
+                live_tokens_emitted = False
+                task_attempts: dict[str, int] = {}
+                task_context: dict[str, dict[str, Any]] = {}
+                last_graph_state_payload: dict[str, Any] | None = None
+
+                stream_kwargs: dict[str, Any] = {
+                    "runtime": prepared_turn.graph_runtime,
+                    "user_query": payload.message,
+                    "selected_bins": prepared_turn.selected_bins,
+                }
+                history = getattr(prepared_turn, "conversation_history", [])
+                if history:
+                    stream_kwargs["conversation_history"] = history
+                memories = list(getattr(prepared_turn, "memory_context", []))
+                if peer_to_delegate is not None:
+                    from app.a2a.chat_delegation import execute_chat_peer_delegation
+
+                    peer = peer_to_delegate
+                    if peer.require_approval and not payload.approve_delegation:
+                        handoff_event = StreamEvent(
+                            id=f"{assistant_message_id}:{next_sequence}",
+                            event="agent_handoff",
+                            data={
+                                "id": f"a2a-approval-{peer.id}",
+                                "agent_name": peer.name,
+                                "status": "awaiting_approval",
+                                "detail": f"Approval required before sending this request to {peer.name}.",
+                            },
+                            ts=_now_iso(),
+                        )
+                        next_sequence += 1
+                        persisted_events.append(handoff_event)
+                        yield _encode_sse(handoff_event)
+
+                        approval_prompt = (
+                            f"Approval required before delegating this request to external A2A agent **{peer.name}**. "
+                            "Click **Approve & delegate** below to confirm."
+                        )
+                        approval_meta = {
+                            "peer_id": str(peer.id),
+                            "peer_name": peer.name,
+                            "original_message": payload.message,
+                        }
+                        done_event = StreamEvent(
+                            id=f"{assistant_message_id}:{next_sequence}",
+                            event="done",
+                            data={
+                                "message_id": str(assistant_message_id),
+                                "session_id": str(session_id),
+                                "content": approval_prompt,
+                                "retrieval_mode": "parametric",
+                                "citations": [],
+                                "bin_ids_used": [str(bid) for bid in prepared_turn.selected_bin_ids],
+                                "provider_metadata": {
+                                    "a2a_approval_required": approval_meta,
+                                    "stream": {
+                                        "events": [item.model_dump(mode="json") for item in persisted_events],
+                                        "status": "completed",
+                                    },
+                                },
+                                "prompt_versions": {},
+                            },
+                            ts=_now_iso(),
+                        )
+                        persisted_events.append(done_event)
+                        await _persist_stream_checkpoint(
+                            assistant_message_id,
+                            persisted_events,
+                            status_name="completed",
+                            cursor_max=done_event.id,
+                            content=approval_prompt,
+                            retrieval_mode=RetrievalMode.PARAMETRIC,
+                            extra_metadata={"a2a_approval_required": approval_meta},
+                        )
+                        yield _encode_sse(done_event)
+                        return
+
+                    call_id = f"a2a-{uuid4().hex[:10]}"
+                    tool_call_event = StreamEvent(
+                        id=f"{assistant_message_id}:{next_sequence}",
+                        event="tool_call",
+                        data={
+                            "id": call_id,
+                            "name": f"a2a:{peer.name}",
+                            "arguments": {"peer": peer.name, "prompt": payload.message[:200]},
+                        },
+                        ts=_now_iso(),
+                    )
+                    next_sequence += 1
+                    persisted_events.append(tool_call_event)
+                    handoff_start = StreamEvent(
+                        id=f"{assistant_message_id}:{next_sequence}",
+                        event="agent_handoff",
+                        data={
+                            "id": call_id,
+                            "agent_name": peer.name,
+                            "status": "running",
+                            "detail": f"Delegating query to {peer.name}…",
+                        },
+                        ts=_now_iso(),
+                    )
+                    next_sequence += 1
+                    persisted_events.append(handoff_start)
+                    await _persist_stream_checkpoint(assistant_message_id, persisted_events, status_name="running")
+                    yield _encode_sse(tool_call_event)
+                    yield _encode_sse(handoff_start)
+
+                    async with SessionLocal() as delegation_session:
+                        outcome = await execute_chat_peer_delegation(
+                            delegation_session,
+                            peer=peer,
+                            user_id=current_user_id,
+                            workspace_id=turn_workspace_id,
+                            prompt=payload.message,
+                            settings=settings,
+                        )
+                    tool_res_event = StreamEvent(
+                        id=f"{assistant_message_id}:{next_sequence}",
+                        event="tool_result",
+                        data={
+                            "id": call_id,
+                            "name": f"a2a:{peer.name}",
+                            "status": outcome.status,
+                            "summary": outcome.summary,
+                        },
+                        ts=_now_iso(),
+                    )
+                    next_sequence += 1
+                    persisted_events.append(tool_res_event)
+                    handoff_end = StreamEvent(
+                        id=f"{assistant_message_id}:{next_sequence}",
+                        event="agent_handoff",
+                        data={
+                            "id": f"{call_id}-done",
+                            "agent_name": peer.name,
+                            "status": "completed" if outcome.status == "ok" else "failed",
+                            "detail": outcome.summary,
+                        },
+                        ts=_now_iso(),
+                    )
+                    next_sequence += 1
+                    persisted_events.append(handoff_end)
+                    await _persist_stream_checkpoint(assistant_message_id, persisted_events, status_name="running")
+                    yield _encode_sse(tool_res_event)
+                    yield _encode_sse(handoff_end)
+
+                    if outcome.status == "ok" and outcome.text:
+                        memories.append(
+                            f"[External A2A Agent '{peer.name}' Response] {outcome.text[:1500]}"
+                        )
+
+                if memories:
+                    stream_kwargs["memory_context"] = memories
+                if payload.retrieval_filters and not payload.retrieval_filters.is_empty():
+                    stream_kwargs["retrieval_filters"] = payload.retrieval_filters
+                if getattr(prepared_turn.graph_runtime, "checkpointer", None) is not None:
+                    stream_kwargs["thread_id"] = session_id
+
+                async for mode, data in stream_self_rag_graph(**stream_kwargs):
+                    if turn_workspace_id is not None:
+                        await check_delivery_access(force=(mode in {"tasks", "values"}))
+                    if mode == "values" and isinstance(data, dict):
+                        last_graph_state_payload = data
+                        continue
+                    if mode == "custom" and isinstance(data, dict):
+                        event_type = str(data.get("type") or "")
+                        if event_type == "draft_reset":
+                            live_tokens_emitted = False
+                            reset_event = StreamEvent(
                                 id=f"{assistant_message_id}:{next_sequence}",
-                                event="agent_handoff",
+                                event="draft_reset",
                                 data={
-                                    "id": f"a2a-approval-{peer.id}",
-                                    "agent_name": peer.name,
-                                    "status": "awaiting_approval",
-                                    "detail": f"Approval required before sending this request to {peer.name}.",
+                                    "attempt": int(data.get("attempt") or 2),
+                                    "reason": str(data.get("reason") or "hallucination_retry"),
                                 },
                                 ts=_now_iso(),
                             )
                             next_sequence += 1
-                            streamed_events.append(handoff_event)
-                            yield _encode_sse(handoff_event)
-
-                            approval_prompt = (
-                                f"Approval required before delegating this request to external A2A agent **{peer.name}**. "
-                                "Click **Approve & delegate** below to confirm."
+                            persisted_events.append(reset_event)
+                            await _persist_stream_checkpoint(
+                                assistant_message_id,
+                                persisted_events,
+                                status_name="running",
+                                cursor_max=reset_event.id,
                             )
-                            done_event = StreamEvent(
+                            yield _encode_sse(reset_event)
+                        elif event_type == "token" and data.get("text"):
+                            live_tokens_emitted = True
+                            token_event = StreamEvent(
                                 id=f"{assistant_message_id}:{next_sequence}",
-                                event="done",
-                                data={
-                                    "message_id": str(assistant_message_id),
-                                    "session_id": str(session_id),
-                                    "content": approval_prompt,
-                                    "retrieval_mode": "parametric",
-                                    "citations": [],
-                                    "bin_ids_used": [str(bid) for bid in prepared_turn.selected_bin_ids],
-                                    "provider_metadata": {
-                                        "a2a_approval_required": {
-                                            "peer_id": str(peer.id),
-                                            "peer_name": peer.name,
-                                            "original_message": payload.message,
-                                        },
-                                        "stream": {
-                                            "events": [item.model_dump(mode="json") for item in streamed_events],
-                                            "status": "completed",
-                                        },
-                                    },
-                                    "prompt_versions": {},
-                                },
+                                event="token",
+                                data={"text": str(data["text"])},
                                 ts=_now_iso(),
                             )
-                            streamed_events.append(done_event)
-                            assistant_record.content = approval_prompt
-                            assistant_record.retrieval_mode = RetrievalMode.PARAMETRIC
-                            assistant_record.citations = []
-                            assistant_record.provider_metadata = done_event.data["provider_metadata"]
-                            await stream_session.commit()
-                            yield _encode_sse(done_event)
-                            return
-
-                        call_id = f"a2a-{uuid4().hex[:10]}"
-                        tool_call_event = StreamEvent(
-                            id=f"{assistant_message_id}:{next_sequence}",
-                            event="tool_call",
-                            data={
-                                "id": call_id,
-                                "name": f"a2a:{peer.name}",
-                                "arguments": {"peer": peer.name, "prompt": payload.message[:200]},
-                            },
-                            ts=_now_iso(),
-                        )
-                        next_sequence += 1
-                        streamed_events.append(tool_call_event)
-                        handoff_start = StreamEvent(
-                            id=f"{assistant_message_id}:{next_sequence}",
-                            event="agent_handoff",
-                            data={
-                                "id": call_id,
-                                "agent_name": peer.name,
-                                "status": "running",
-                                "detail": f"Delegating query to {peer.name}…",
-                            },
-                            ts=_now_iso(),
-                        )
-                        next_sequence += 1
-                        streamed_events.append(handoff_start)
-                        assistant_record.provider_metadata = {
-                            "stream": {
-                                "events": [item.model_dump(mode="json") for item in streamed_events],
-                                "status": "running",
-                            }
-                        }
-                        await stream_session.commit()
-                        yield _encode_sse(tool_call_event)
-                        yield _encode_sse(handoff_start)
-
-                        outcome = await execute_chat_peer_delegation(
-                            stream_session,
-                            peer=peer,
-                            user_id=current_user_id,
-                            workspace_id=getattr(prepared_turn.chat_session, "workspace_id", None),
-                            prompt=payload.message,
-                            settings=settings,
-                        )
-                        tool_res_event = StreamEvent(
-                            id=f"{assistant_message_id}:{next_sequence}",
-                            event="tool_result",
-                            data={
-                                "id": call_id,
-                                "name": f"a2a:{peer.name}",
-                                "status": outcome.status,
-                                "summary": outcome.summary,
-                            },
-                            ts=_now_iso(),
-                        )
-                        next_sequence += 1
-                        streamed_events.append(tool_res_event)
-                        handoff_end = StreamEvent(
-                            id=f"{assistant_message_id}:{next_sequence}",
-                            event="agent_handoff",
-                            data={
-                                "id": f"{call_id}-done",
-                                "agent_name": peer.name,
-                                "status": "completed" if outcome.status == "ok" else "failed",
-                                "detail": outcome.summary,
-                            },
-                            ts=_now_iso(),
-                        )
-                        next_sequence += 1
-                        streamed_events.append(handoff_end)
-                        assistant_record.provider_metadata = {
-                            "stream": {
-                                "events": [item.model_dump(mode="json") for item in streamed_events],
-                                "status": "running",
-                            }
-                        }
-                        await stream_session.commit()
-                        yield _encode_sse(tool_res_event)
-                        yield _encode_sse(handoff_end)
-
-                        if outcome.status == "ok" and outcome.text:
-                            memories.append(
-                                f"[External A2A Agent '{peer.name}' Response] {outcome.text[:1500]}"
+                            next_sequence += 1
+                            yield _encode_sse(token_event)
+                        elif event_type in {"tool_call", "tool_result", "agent_handoff"}:
+                            custom_event = StreamEvent(
+                                id=f"{assistant_message_id}:{next_sequence}",
+                                event=event_type,
+                                data={k: v for k, v in data.items() if k != "type"},
+                                ts=_now_iso(),
                             )
+                            next_sequence += 1
+                            persisted_events.append(custom_event)
+                            await _persist_stream_checkpoint(
+                                assistant_message_id,
+                                persisted_events,
+                                status_name="running",
+                                cursor_max=custom_event.id,
+                            )
+                            yield _encode_sse(custom_event)
+                        continue
+                    if mode != "tasks" or not isinstance(data, dict):
+                        continue
 
-                    if memories:
-                        stream_kwargs["memory_context"] = memories
-                    if payload.retrieval_filters and not payload.retrieval_filters.is_empty():
-                        stream_kwargs["retrieval_filters"] = payload.retrieval_filters
-                    if getattr(prepared_turn.graph_runtime, "checkpointer", None) is not None:
-                        stream_kwargs["thread_id"] = session_id
-
-                    async for mode, data in stream_self_rag_graph(**stream_kwargs):
-                        if getattr(prepared_turn.chat_session, "workspace_id", None) is not None:
-                            await check_delivery_access(force=(mode in {"tasks", "values"}))
-                        if mode == "values" and isinstance(data, dict):
-                            last_graph_state_payload = data
-                            continue
-                        if mode == "custom" and isinstance(data, dict):
-                            event_type = str(data.get("type") or "")
-                            if event_type == "draft_reset":
-                                streamed_events = [item for item in streamed_events if item.event != "token"]
-                                live_tokens_emitted = False
-                                reset_event = StreamEvent(
-                                    id=f"{assistant_message_id}:{next_sequence}",
-                                    event="draft_reset",
-                                    data={
-                                        "attempt": int(data.get("attempt") or 2),
-                                        "reason": str(data.get("reason") or "hallucination_retry"),
-                                    },
-                                    ts=_now_iso(),
-                                )
-                                next_sequence += 1
-                                streamed_events.append(reset_event)
-                                assistant_record.provider_metadata = {
-                                    "stream": {
-                                        "events": [item.model_dump(mode="json") for item in streamed_events],
-                                        "status": "running",
-                                    }
-                                }
-                                await stream_session.commit()
-                                yield _encode_sse(reset_event)
-                            elif event_type == "token" and data.get("text"):
-                                live_tokens_emitted = True
-                                token_event = StreamEvent(
-                                    id=f"{assistant_message_id}:{next_sequence}",
-                                    event="token",
-                                    data={"text": str(data["text"])},
-                                    ts=_now_iso(),
-                                )
-                                next_sequence += 1
-                                streamed_events.append(token_event)
-                                yield _encode_sse(token_event)
-                            elif event_type in {"tool_call", "tool_result", "agent_handoff"}:
-                                custom_event = StreamEvent(
-                                    id=f"{assistant_message_id}:{next_sequence}",
-                                    event=event_type,
-                                    data={k: v for k, v in data.items() if k != "type"},
-                                    ts=_now_iso(),
-                                )
-                                next_sequence += 1
-                                streamed_events.append(custom_event)
-                                assistant_record.provider_metadata = {
-                                    "stream": {
-                                        "events": [item.model_dump(mode="json") for item in streamed_events],
-                                        "status": "running",
-                                    }
-                                }
-                                await stream_session.commit()
-                                yield _encode_sse(custom_event)
-                            continue
-                        if mode != "tasks" or not isinstance(data, dict):
-                            continue
-
-                        thinking_event = _task_to_thinking_event(
-                            assistant_message_id=assistant_message_id,
-                            sequence_number=next_sequence,
-                            task_payload=data,
-                            task_attempts=task_attempts,
-                            task_context=task_context,
-                        )
-                        if thinking_event is None:
-                            continue
-
-                        next_sequence += 1
-                        streamed_events.append(thinking_event)
-                        thinking_steps.append({**thinking_event.data, "ts": thinking_event.ts})
-                        assistant_record.provider_metadata = {"stream": {
-                            "events": [item.model_dump(mode="json") for item in streamed_events], "status": "running",
-                        }}
-                        await stream_session.commit()
-                        yield _encode_sse(thinking_event)
-
-                    if last_graph_state_payload is None:
-                        raise BadRequestError(code="stream_empty", message="Graph produced no terminal state")
-
-                    graph_state = GraphState.model_validate(last_graph_state_payload)
-                    post_graph_events = _build_post_graph_events(
+                    thinking_event = _task_to_thinking_event(
                         assistant_message_id=assistant_message_id,
-                        session_id=session_id,
-                        graph_state=graph_state,
-                        thinking_steps=thinking_steps,
-                        heartbeat_interval_ms=heartbeat_interval_ms,
-                        start_sequence=next_sequence,
-                        emit_tokens=not live_tokens_emitted,
+                        sequence_number=next_sequence,
+                        task_payload=data,
+                        task_attempts=task_attempts,
+                        task_context=task_context,
                     )
-                    all_events = streamed_events + post_graph_events
+                    if thinking_event is None:
+                        continue
 
+                    next_sequence += 1
+                    persisted_events.append(thinking_event)
+                    thinking_steps.append({**thinking_event.data, "ts": thinking_event.ts})
+                    await _persist_stream_checkpoint(
+                        assistant_message_id,
+                        persisted_events,
+                        status_name="running",
+                        cursor_max=thinking_event.id,
+                    )
+                    yield _encode_sse(thinking_event)
+
+                if last_graph_state_payload is None:
+                    raise BadRequestError(code="stream_empty", message="Graph produced no terminal state")
+
+                graph_state = GraphState.model_validate(last_graph_state_payload)
+                post_graph_events = _build_post_graph_events(
+                    assistant_message_id=assistant_message_id,
+                    session_id=session_id,
+                    graph_state=graph_state,
+                    thinking_steps=thinking_steps,
+                    heartbeat_interval_ms=heartbeat_interval_ms,
+                    start_sequence=next_sequence,
+                    emit_tokens=not live_tokens_emitted,
+                )
+                compact_persisted_events = persisted_events + [
+                    item for item in post_graph_events if item.event != "token"
+                ]
+
+                # Short-lived final session: persist final assistant message, citations, and usage.
+                async with SessionLocal() as final_session:
+                    attached_assistant: ChatMessage | None = None
+                    if hasattr(final_session, "execute"):
+                        res = await final_session.execute(
+                            select(ChatMessage).where(ChatMessage.id == assistant_message_id)
+                        )
+                        attached_assistant = res.scalar_one_or_none()
                     await persist_chat_turn_result(
-                        stream_session,
+                        final_session,
                         current_user=stream_user,
                         session_id=session_id,
                         prepared_turn=prepared_turn,
                         graph_state=graph_state,
                         assistant_message_id=assistant_message_id,
                         thinking_steps=thinking_steps,
-                        stream_events=[item.model_dump(mode="json") for item in all_events],
-                        assistant_record=assistant_record,
+                        stream_events=[item.model_dump(mode="json") for item in compact_persisted_events],
+                        assistant_record=attached_assistant,
                     )
 
-                    for item in post_graph_events:
-                        await asyncio.sleep(0)
-                        yield _encode_sse(item)
-                        if item.event == "done":
-                            logger.info(
-                                LogEvent.SSE_STREAM_DONE,
-                                extra={"chat_id": str(session_id), "assistant_message_id": item.id.split(":", 1)[0]},
-                            )
+                for item in post_graph_events:
+                    await asyncio.sleep(0)
+                    yield _encode_sse(item)
+                    if item.event == "done":
+                        logger.info(
+                            LogEvent.SSE_STREAM_DONE,
+                            extra={"chat_id": str(session_id), "assistant_message_id": item.id.split(":", 1)[0]},
+                        )
         except asyncio.CancelledError:
-            if assistant_record is not None:
+            if assistant_created:
                 await _persist_stream_error(assistant_message_id, _error_event(event_id="", code="stream_interrupted", message="The server stopped before this turn finished"))
             return
         except AppError as exc:
@@ -864,14 +956,14 @@ async def create_chat_turn(
             )
             event_id = payload.cursor or last_event_id or "error:0"
             event = _error_event(event_id=event_id, code=exc.code, message=exc.message, details=exc.details)
-            if assistant_record is not None:
+            if assistant_created:
                 event = await _persist_stream_error(assistant_message_id, event)
             yield _encode_sse(event)
         except Exception:  # noqa: BLE001
             logger.exception(LogEvent.SSE_STREAM_ERROR, extra={"chat_id": str(session_id)})
             event_id = payload.cursor or last_event_id or "error:0"
             event = _error_event(event_id=event_id, code="stream_unexpected_error", message="Unexpected stream failure")
-            if assistant_record is not None:
+            if assistant_created:
                 event = await _persist_stream_error(assistant_message_id, event)
             yield _encode_sse(event)
 
