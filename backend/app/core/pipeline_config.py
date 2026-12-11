@@ -76,6 +76,8 @@ class RetrievalConfig(BaseModel):
     merged_top_n: int = 10
     hybrid_enabled: bool = True
     rrf_k: int = 60
+    parent_expansion_enabled: bool = True
+    sibling_window: int = Field(default=1, ge=0, le=5)
     reranker_enabled: bool = True
     reranker_provider: Literal["none", "lexical", "cohere", "jina", "onnx", "flashrank"] = "onnx"
     reranker_model: str = "ms-marco-MiniLM-L-12-v2"

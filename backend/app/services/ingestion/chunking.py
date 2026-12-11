@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 import re
-from typing import Mapping
+from typing import Any, Mapping
 from uuid import UUID
 
 from app.core.config import Settings
@@ -25,6 +26,52 @@ REQUIRED_METADATA_FIELDS = {
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*#*$")
 _FENCE_RE = re.compile(r"^\s*```")
 _TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
+_TOKEN_APPROX_RE = re.compile(r"[A-Za-z0-9_]+|[^\s\w]")
+
+
+@lru_cache(maxsize=1)
+def _load_tiktoken_encoder() -> Any | None:
+    try:
+        import tiktoken
+
+        return tiktoken.get_encoding("cl100k_base")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def estimate_tokens(text: str) -> int:
+    """Fast deterministic token count using tiktoken if available, else a BPE-approx counter."""
+    if not text or not text.strip():
+        return 0
+    encoder = _load_tiktoken_encoder()
+    if encoder is not None:
+        try:
+            return len(encoder.encode(text, disallowed_special=()))
+        except Exception:  # noqa: BLE001
+            pass
+    tokens = _TOKEN_APPROX_RE.findall(text)
+    if not tokens:
+        return 0
+    return sum(max(1, (len(tok) + 3) // 4) if len(tok) > 5 else 1 for tok in tokens)
+
+
+def _tail_by_tokens(text: str, max_tokens: int) -> str:
+    """Return a clean word-boundary suffix of `text` within `max_tokens`."""
+    if max_tokens <= 0 or not text.strip():
+        return ""
+    words = text.split()
+    if not words:
+        return ""
+    selected: list[str] = []
+    running_tokens = 0
+    for word in reversed(words):
+        word_tokens = max(1, estimate_tokens(word))
+        if selected and running_tokens + word_tokens > max_tokens:
+            break
+        selected.append(word)
+        running_tokens += word_tokens
+    selected.reverse()
+    return " ".join(selected).strip()
 
 
 @dataclass(slots=True)
@@ -34,6 +81,10 @@ class ChunkRecord:
     text: str
     metadata: dict[str, VectorMetadataValue]
     embedding_text: str = ""
+    parent_chunk_id: str | None = None
+    parent_text: str | None = None
+    token_count: int = 0
+    context_prefix: str | None = None
 
 
 @dataclass(slots=True)
@@ -46,6 +97,11 @@ class _StructuralSection:
 def _build_chunk_id(*, item_id: UUID, chunk_index: int, chunk_text: str) -> str:
     suffix = sha256(chunk_text.encode("utf-8")).hexdigest()[:12]
     return f"{item_id}:{chunk_index}:{suffix}"
+
+
+def _build_parent_chunk_id(*, item_id: UUID, parent_index: int, parent_text: str) -> str:
+    suffix = sha256(parent_text.encode("utf-8")).hexdigest()[:12]
+    return f"{item_id}:p{parent_index}:{suffix}"
 
 
 def _normalize_metadata_value(value: object) -> VectorMetadataValue:
@@ -173,36 +229,42 @@ def _split_structural_sections(text: str) -> list[_StructuralSection]:
 def _pack_section_chunks(
     section: _StructuralSection,
     *,
-    chunk_size: int,
-    chunk_overlap: int,
-    splitter,
-) -> list[tuple[str, bool, bool]]:
-    """Pack atomic blocks into chunks up to chunk_size without splitting code blocks or tables."""
-    packed: list[tuple[str, bool, bool]] = []
+    child_tokens: int,
+    overlap_tokens: int,
+    max_chunk_chars: int,
+    splitter: Any,
+) -> list[tuple[str, bool, bool, int]]:
+    """Pack atomic blocks into token-bounded child chunks without splitting normal code blocks or tables."""
+    packed: list[tuple[str, bool, bool, int]] = []
     buffer_parts: list[str] = []
-    buffer_len = 0
+    buffer_tokens = 0
+    buffer_chars = 0
     has_code = False
     has_table = False
 
     def _flush_buffer() -> None:
-        nonlocal buffer_parts, buffer_len, has_code, has_table
+        nonlocal buffer_parts, buffer_tokens, buffer_chars, has_code, has_table
         if buffer_parts:
-            packed.append(("\n\n".join(buffer_parts), has_code, has_table))
+            joined = "\n\n".join(buffer_parts)
+            packed.append((joined, has_code, has_table, estimate_tokens(joined)))
             buffer_parts = []
-            buffer_len = 0
+            buffer_tokens = 0
+            buffer_chars = 0
             has_code = False
             has_table = False
 
-    max_atomic_chars = max(chunk_size * 4, 12000)
+    max_atomic_tokens = max(child_tokens * 3, 900)
+    max_atomic_chars = max(max_chunk_chars * 4, 12000)
 
     for kind, content in section.blocks:
         if not content:
             continue
-        # Recursively split oversized prose; keep normal code/tables atomic, but still cap
+        content_tokens = estimate_tokens(content)
+        # Recursively split oversized prose; keep normal code/tables atomic, while still capping
         # pathological multi-kilobyte blocks so they never exceed embedding token limits.
-        if kind == "prose" and len(content) > chunk_size:
+        if kind == "prose" and (content_tokens > child_tokens or len(content) > max_chunk_chars):
             pieces = splitter.split_text(content)
-        elif kind in {"code", "table"} and len(content) > max_atomic_chars:
+        elif kind in {"code", "table"} and (content_tokens > max_atomic_tokens or len(content) > max_atomic_chars):
             pieces = splitter.split_text(content)
         else:
             pieces = [content]
@@ -210,17 +272,27 @@ def _pack_section_chunks(
             piece = piece.strip()
             if not piece:
                 continue
-            additional = len(piece) + (2 if buffer_parts else 0)
-            if buffer_parts and (buffer_len + additional) > chunk_size:
+            piece_tokens = max(1, estimate_tokens(piece))
+            additional_chars = len(piece) + (2 if buffer_parts else 0)
+            exceeds_tokens = (buffer_tokens + piece_tokens) > child_tokens
+            exceeds_chars = (buffer_chars + additional_chars) > max_chunk_chars
+            if buffer_parts and (exceeds_tokens or exceeds_chars):
                 _flush_buffer()
-                if chunk_overlap > 0 and kind == "prose" and packed:
+                if overlap_tokens > 0 and kind == "prose" and packed:
                     prev_text = packed[-1][0]
-                    tail = prev_text[-chunk_overlap:].strip()
-                    if tail and (len(tail) + len(piece) + 2) <= chunk_size:
+                    tail = _tail_by_tokens(prev_text, overlap_tokens)
+                    tail_tokens = estimate_tokens(tail)
+                    if (
+                        tail
+                        and (tail_tokens + piece_tokens) <= child_tokens
+                        and (len(tail) + len(piece) + 2) <= max_chunk_chars
+                    ):
                         buffer_parts = [tail]
-                        buffer_len = len(tail)
+                        buffer_tokens = tail_tokens
+                        buffer_chars = len(tail)
             buffer_parts.append(piece)
-            buffer_len += len(piece) + (2 if len(buffer_parts) > 1 else 0)
+            buffer_tokens += piece_tokens
+            buffer_chars += len(piece) + (2 if len(buffer_parts) > 1 else 0)
             if kind == "code":
                 has_code = True
             elif kind == "table":
@@ -230,16 +302,69 @@ def _pack_section_chunks(
     return packed
 
 
+def _group_children_into_parents(
+    packed_chunks: list[tuple[str, bool, bool, int]],
+    *,
+    parent_tokens: int,
+) -> list[list[tuple[str, bool, bool, int]]]:
+    """Group contiguous child chunks within a section into parent windows up to `parent_tokens`."""
+    if not packed_chunks:
+        return []
+    groups: list[list[tuple[str, bool, bool, int]]] = []
+    current_group: list[tuple[str, bool, bool, int]] = []
+    current_tokens = 0
+
+    for item in packed_chunks:
+        item_tokens = max(1, item[3])
+        if current_group and (current_tokens + item_tokens) > parent_tokens:
+            groups.append(current_group)
+            current_group = [item]
+            current_tokens = item_tokens
+        else:
+            current_group.append(item)
+            current_tokens += item_tokens
+
+    if current_group:
+        groups.append(current_group)
+    return groups
+
+
 def build_contextual_embedding_text(
     *,
     source_name: str,
     section_path: str,
     chunk_text: str,
+    context_prefix: str | None = None,
 ) -> str:
     header_parts = [f"Source: {source_name}"]
     if section_path:
         header_parts.append(f"Section: {section_path}")
-    return f"[{' | '.join(header_parts)}]\n{chunk_text}"
+    header = f"[{' | '.join(header_parts)}]"
+    cleaned_prefix = (context_prefix or "").strip()
+    if cleaned_prefix:
+        return f"{header}\n{cleaned_prefix}\n\n{chunk_text}"
+    return f"{header}\n{chunk_text}"
+
+
+def _resolve_token_budgets(settings: Settings) -> tuple[int, int, int, int]:
+    """Resolve (child_tokens, overlap_tokens, parent_tokens, max_child_chars) while honoring legacy CHUNK_SIZE."""
+    fields_set = settings.model_fields_set
+    chunk_size_chars = max(64, settings.chunk_size)
+
+    if "chunk_size" in fields_set and "child_chunk_tokens" not in fields_set:
+        child_tokens = max(32, round(chunk_size_chars / 3.5))
+        max_child_chars = max(chunk_size_chars, child_tokens * 5)
+    else:
+        child_tokens = max(32, settings.child_chunk_tokens)
+        max_child_chars = max(chunk_size_chars, child_tokens * 5, 1400)
+
+    if "chunk_overlap" in fields_set and "child_chunk_overlap_tokens" not in fields_set:
+        overlap_tokens = max(0, min(child_tokens // 2, round(settings.chunk_overlap / 3.5)))
+    else:
+        overlap_tokens = max(0, min(child_tokens // 2, settings.child_chunk_overlap_tokens))
+
+    parent_tokens = max(child_tokens, settings.parent_chunk_tokens)
+    return child_tokens, overlap_tokens, parent_tokens, max_child_chars
 
 
 def build_chunks(
@@ -260,11 +385,11 @@ def build_chunks(
     except ImportError as exc:  # pragma: no cover - dependency validation path
         raise RuntimeError("langchain-text-splitters is required for chunking") from exc
 
-    chunk_size = max(1, settings.chunk_size)
-    chunk_overlap = max(0, min(settings.chunk_overlap, chunk_size // 2))
+    child_tokens, overlap_tokens, parent_tokens, max_child_chars = _resolve_token_budgets(settings)
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
+        chunk_size=child_tokens,
+        chunk_overlap=overlap_tokens,
+        length_function=estimate_tokens,
     )
 
     sections = _split_structural_sections(text)
@@ -272,59 +397,78 @@ def build_chunks(
 
     records: list[ChunkRecord] = []
     chunk_index = 0
+    parent_index = 0
+
     for section in sections:
         packed_chunks = _pack_section_chunks(
             section,
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
+            child_tokens=child_tokens,
+            overlap_tokens=overlap_tokens,
+            max_chunk_chars=max_child_chars,
             splitter=splitter,
         )
-        for chunk_text, has_code, has_table in packed_chunks:
-            chunk_id = _build_chunk_id(item_id=item_id, chunk_index=chunk_index, chunk_text=chunk_text)
-            embedding_text = build_contextual_embedding_text(
-                source_name=source_name,
-                section_path=section.heading_path,
-                chunk_text=chunk_text,
-            )
-            raw_metadata: dict[str, object] = {
-                "item_id": str(item_id),
-                "bin_id": str(bin_id),
-                "source_name": source_name,
-                "source_type": source_type.value,
-                "chunk_index": chunk_index,
-                "chunk_id": chunk_id,
-                "content_hash": content_hash,
-                "chunk_text": chunk_text,
-                "has_code": has_code,
-                "has_table": has_table,
-            }
-            if file_ext:
-                raw_metadata["file_ext"] = file_ext
-            if section.heading:
-                raw_metadata["section_heading"] = section.heading
-            if section.heading_path:
-                raw_metadata["section_path"] = section.heading_path
-            if version_number is not None:
-                raw_metadata["version"] = version_number
-            if parser_metadata:
-                for key, value in parser_metadata.items():
-                    metadata_key = "parser_name" if key == "parser" else f"parser_{key}"
-                    raw_metadata[metadata_key] = value
-            if extra_metadata:
-                for extra_key, extra_value in extra_metadata.items():
-                    if extra_value is not None:
-                        raw_metadata[extra_key] = extra_value
+        parent_groups = _group_children_into_parents(packed_chunks, parent_tokens=parent_tokens)
 
-            normalized_metadata = validate_chunk_metadata(raw_metadata)
-            records.append(
-                ChunkRecord(
-                    chunk_id=chunk_id,
-                    chunk_index=chunk_index,
-                    text=chunk_text,
-                    metadata=normalized_metadata,
-                    embedding_text=embedding_text,
-                )
+        for group in parent_groups:
+            parent_text = "\n\n".join(child_text for child_text, _, _, _ in group)
+            parent_chunk_id = _build_parent_chunk_id(
+                item_id=item_id,
+                parent_index=parent_index,
+                parent_text=parent_text,
             )
-            chunk_index += 1
+            parent_index += 1
+
+            for chunk_text, has_code, has_table, token_count in group:
+                chunk_id = _build_chunk_id(item_id=item_id, chunk_index=chunk_index, chunk_text=chunk_text)
+                embedding_text = build_contextual_embedding_text(
+                    source_name=source_name,
+                    section_path=section.heading_path,
+                    chunk_text=chunk_text,
+                )
+                raw_metadata: dict[str, object] = {
+                    "item_id": str(item_id),
+                    "bin_id": str(bin_id),
+                    "source_name": source_name,
+                    "source_type": source_type.value,
+                    "chunk_index": chunk_index,
+                    "chunk_id": chunk_id,
+                    "parent_chunk_id": parent_chunk_id,
+                    "token_count": token_count,
+                    "content_hash": content_hash,
+                    "chunk_text": chunk_text,
+                    "has_code": has_code,
+                    "has_table": has_table,
+                }
+                if file_ext:
+                    raw_metadata["file_ext"] = file_ext
+                if section.heading:
+                    raw_metadata["section_heading"] = section.heading
+                if section.heading_path:
+                    raw_metadata["section_path"] = section.heading_path
+                if version_number is not None:
+                    raw_metadata["version"] = version_number
+                if parser_metadata:
+                    for key, value in parser_metadata.items():
+                        metadata_key = "parser_name" if key == "parser" else f"parser_{key}"
+                        raw_metadata[metadata_key] = value
+                if extra_metadata:
+                    for extra_key, extra_value in extra_metadata.items():
+                        if extra_value is not None:
+                            raw_metadata[extra_key] = extra_value
+
+                normalized_metadata = validate_chunk_metadata(raw_metadata)
+                records.append(
+                    ChunkRecord(
+                        chunk_id=chunk_id,
+                        chunk_index=chunk_index,
+                        text=chunk_text,
+                        metadata=normalized_metadata,
+                        embedding_text=embedding_text,
+                        parent_chunk_id=parent_chunk_id,
+                        parent_text=parent_text,
+                        token_count=token_count,
+                    )
+                )
+                chunk_index += 1
 
     return records

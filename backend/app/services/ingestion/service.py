@@ -476,6 +476,9 @@ async def process_running_job(
                     id=chunk.chunk_id,
                     values=embedding,
                     metadata=chunk.metadata,
+                    parent_chunk_id=chunk.parent_chunk_id,
+                    parent_text=chunk.parent_text,
+                    context_prefix=chunk.context_prefix,
                 )
             )
     _log_stage(job, "embed", (time.perf_counter() - embed_start) * 1000)

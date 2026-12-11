@@ -24,6 +24,8 @@ pipeline:
     merged_top_n: 10
     hybrid_enabled: true
     rrf_k: 60
+    parent_expansion_enabled: true
+    sibling_window: 1
     reranker_enabled: true
     reranker_provider: onnx
     reranker_model: ms-marco-MiniLM-L-12-v2

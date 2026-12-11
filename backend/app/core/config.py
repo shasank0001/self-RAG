@@ -89,6 +89,9 @@ class Settings(BaseSettings):
 
     chunk_size: int = Field(default=1000, alias="CHUNK_SIZE")
     chunk_overlap: int = Field(default=200, alias="CHUNK_OVERLAP")
+    child_chunk_tokens: int = Field(default=300, alias="CHILD_CHUNK_TOKENS", ge=32)
+    child_chunk_overlap_tokens: int = Field(default=40, alias="CHILD_CHUNK_OVERLAP_TOKENS", ge=0)
+    parent_chunk_tokens: int = Field(default=1050, alias="PARENT_CHUNK_TOKENS", ge=128)
     ingestion_batch_size: int = Field(default=32, alias="INGESTION_BATCH_SIZE")
     ingestion_max_attempts: int = Field(default=3, alias="INGESTION_MAX_ATTEMPTS")
     ingestion_retry_backoff_seconds: int = Field(default=5, alias="INGESTION_RETRY_BACKOFF_SECONDS")
