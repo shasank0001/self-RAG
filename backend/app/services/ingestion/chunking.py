@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
+import logging
 from pathlib import Path
 import re
 from typing import Any, Mapping
@@ -10,6 +11,8 @@ from uuid import UUID
 
 from app.core.config import Settings
 from app.models.item import ItemSourceType
+
+logger = logging.getLogger(__name__)
 
 VectorMetadataValue = str | int | float | bool
 
@@ -36,6 +39,7 @@ def _load_tiktoken_encoder() -> Any | None:
 
         return tiktoken.get_encoding("cl100k_base")
     except Exception:  # noqa: BLE001
+        logger.debug("tiktoken unavailable; using lightweight token estimator")
         return None
 
 
@@ -48,7 +52,7 @@ def estimate_tokens(text: str) -> int:
         try:
             return len(encoder.encode(text, disallowed_special=()))
         except Exception:  # noqa: BLE001
-            pass
+            logger.debug("tiktoken encode failed; falling back to approximate token estimator")
     tokens = _TOKEN_APPROX_RE.findall(text)
     if not tokens:
         return 0
@@ -226,6 +230,15 @@ def _split_structural_sections(text: str) -> list[_StructuralSection]:
     return sections
 
 
+@dataclass(slots=True)
+class _PackedChild:
+    chunk_text: str
+    core_text: str
+    has_code: bool
+    has_table: bool
+    token_count: int
+
+
 def _pack_section_chunks(
     section: _StructuralSection,
     *,
@@ -233,21 +246,32 @@ def _pack_section_chunks(
     overlap_tokens: int,
     max_chunk_chars: int,
     splitter: Any,
-) -> list[tuple[str, bool, bool, int]]:
+) -> list[_PackedChild]:
     """Pack atomic blocks into token-bounded child chunks without splitting normal code blocks or tables."""
-    packed: list[tuple[str, bool, bool, int]] = []
+    packed: list[_PackedChild] = []
     buffer_parts: list[str] = []
+    core_parts: list[str] = []
     buffer_tokens = 0
     buffer_chars = 0
     has_code = False
     has_table = False
 
     def _flush_buffer() -> None:
-        nonlocal buffer_parts, buffer_tokens, buffer_chars, has_code, has_table
+        nonlocal buffer_parts, core_parts, buffer_tokens, buffer_chars, has_code, has_table
         if buffer_parts:
             joined = "\n\n".join(buffer_parts)
-            packed.append((joined, has_code, has_table, estimate_tokens(joined)))
+            core_joined = "\n\n".join(core_parts) if core_parts else joined
+            packed.append(
+                _PackedChild(
+                    chunk_text=joined,
+                    core_text=core_joined,
+                    has_code=has_code,
+                    has_table=has_table,
+                    token_count=estimate_tokens(joined),
+                )
+            )
             buffer_parts = []
+            core_parts = []
             buffer_tokens = 0
             buffer_chars = 0
             has_code = False
@@ -279,7 +303,7 @@ def _pack_section_chunks(
             if buffer_parts and (exceeds_tokens or exceeds_chars):
                 _flush_buffer()
                 if overlap_tokens > 0 and kind == "prose" and packed:
-                    prev_text = packed[-1][0]
+                    prev_text = packed[-1].chunk_text
                     tail = _tail_by_tokens(prev_text, overlap_tokens)
                     tail_tokens = estimate_tokens(tail)
                     if (
@@ -291,6 +315,7 @@ def _pack_section_chunks(
                         buffer_tokens = tail_tokens
                         buffer_chars = len(tail)
             buffer_parts.append(piece)
+            core_parts.append(piece)
             buffer_tokens += piece_tokens
             buffer_chars += len(piece) + (2 if len(buffer_parts) > 1 else 0)
             if kind == "code":
@@ -303,19 +328,19 @@ def _pack_section_chunks(
 
 
 def _group_children_into_parents(
-    packed_chunks: list[tuple[str, bool, bool, int]],
+    packed_chunks: list[_PackedChild],
     *,
     parent_tokens: int,
-) -> list[list[tuple[str, bool, bool, int]]]:
+) -> list[list[_PackedChild]]:
     """Group contiguous child chunks within a section into parent windows up to `parent_tokens`."""
     if not packed_chunks:
         return []
-    groups: list[list[tuple[str, bool, bool, int]]] = []
-    current_group: list[tuple[str, bool, bool, int]] = []
+    groups: list[list[_PackedChild]] = []
+    current_group: list[_PackedChild] = []
     current_tokens = 0
 
     for item in packed_chunks:
-        item_tokens = max(1, item[3])
+        item_tokens = max(1, item.token_count)
         if current_group and (current_tokens + item_tokens) > parent_tokens:
             groups.append(current_group)
             current_group = [item]
@@ -410,7 +435,7 @@ def build_chunks(
         parent_groups = _group_children_into_parents(packed_chunks, parent_tokens=parent_tokens)
 
         for group in parent_groups:
-            parent_text = "\n\n".join(child_text for child_text, _, _, _ in group)
+            parent_text = "\n\n".join(child.core_text for child in group if child.core_text)
             parent_chunk_id = _build_parent_chunk_id(
                 item_id=item_id,
                 parent_index=parent_index,
@@ -418,7 +443,11 @@ def build_chunks(
             )
             parent_index += 1
 
-            for chunk_text, has_code, has_table, token_count in group:
+            for child in group:
+                chunk_text = child.chunk_text
+                has_code = child.has_code
+                has_table = child.has_table
+                token_count = child.token_count
                 chunk_id = _build_chunk_id(item_id=item_id, chunk_index=chunk_index, chunk_text=chunk_text)
                 embedding_text = build_contextual_embedding_text(
                     source_name=source_name,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from dataclasses import dataclass
@@ -402,14 +403,23 @@ async def process_running_job(
         raw_text=job.item.raw_text,
         file_bytes=file_bytes,
     )
-    try:
+    create_parser_params = inspect.signature(ParserFactory.create_parser).parameters
+    if "settings" in create_parser_params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in create_parser_params.values()
+    ):
         parser = ParserFactory.create_parser(payload, settings=settings)
-    except TypeError:
+    else:
         parser = ParserFactory.create_parser(payload)
     parsed = await asyncio.to_thread(parser.parse, payload)
     _log_stage(job, "parse", (time.perf_counter() - parse_start) * 1000)
 
-    content_hash = sha256(parsed.normalized_text.encode("utf-8")).hexdigest()
+    contextual_enabled = bool(getattr(job.bin, "contextual_retrieval_enabled", False)) or settings.contextual_retrieval_enabled
+    raw_content_hash = sha256(parsed.normalized_text.encode("utf-8")).hexdigest()
+    content_hash = (
+        sha256(f"{raw_content_hash}:ctx=1".encode("utf-8")).hexdigest()
+        if contextual_enabled
+        else raw_content_hash
+    )
     job.content_hash = content_hash
 
     if job.item.content_hash == content_hash and job.item.chunk_count > 0 and job.item.last_ingested_at is not None:
@@ -459,7 +469,7 @@ async def process_running_job(
         )
     _log_stage(job, "chunk", (time.perf_counter() - chunk_start) * 1000)
 
-    if bool(getattr(job.bin, "contextual_retrieval_enabled", False)) or settings.contextual_retrieval_enabled:
+    if contextual_enabled:
         ctx_start = time.perf_counter()
         chunk_records = await generate_chunk_contexts(
             document_text=parsed.normalized_text,

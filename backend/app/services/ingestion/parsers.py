@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import importlib
+import importlib.util
 import io
 import json
 import logging
@@ -23,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 _MAX_ZIP_MEMBERS = 512
 _MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+_MAX_XLSX_COLS = 128
+_ZIP_READ_CHUNK_BYTES = 64 * 1024
 _XLSX_COL_RE = re.compile(r"^([A-Z]+)")
 
 
@@ -186,7 +189,7 @@ class PdfParser(BaseParser):
             raise ParserExecutionError(message="PDF payload is missing file bytes")
 
         try:
-            import fitz
+            import pymupdf
         except ImportError as exc:
             raise ParserExecutionError(message="PyMuPDF is not installed") from exc
 
@@ -196,7 +199,7 @@ class PdfParser(BaseParser):
             ocr_pages = 0
             ocr_backend_missing = False
 
-            with fitz.open(stream=payload.file_bytes, filetype="pdf") as document:
+            with pymupdf.open(stream=payload.file_bytes, filetype="pdf") as document:
                 page_count = document.page_count
                 for index in range(page_count):
                     page = document.load_page(index)
@@ -227,6 +230,7 @@ class PdfParser(BaseParser):
                         try:
                             raw_blocks = page.get_text("blocks")
                         except Exception:  # noqa: BLE001
+                            logger.debug("PDF block extraction failed on page %s; falling back to plain text", index)
                             raw_blocks = None
                         if isinstance(raw_blocks, list):
                             blocks_extracted = True
@@ -532,6 +536,79 @@ def _col_letters_to_index(ref: str) -> int:
     return max(0, acc - 1)
 
 
+def _read_zip_entry_bounded(
+    zf: zipfile.ZipFile,
+    member_name: str,
+    *,
+    budget: list[int],
+    format_label: str,
+) -> bytes:
+    """Stream-read a ZIP entry enforcing a hard decompressed byte budget (defends against forged ZIP headers)."""
+    chunks: list[bytes] = []
+    with zf.open(member_name, "r") as stream:
+        while True:
+            piece = stream.read(_ZIP_READ_CHUNK_BYTES)
+            if not piece:
+                break
+            budget[0] -= len(piece)
+            if budget[0] < 0:
+                raise ParserExecutionError(
+                    message=f"{format_label} archive exceeds uncompressed size limit during decompression"
+                )
+            chunks.append(piece)
+    return b"".join(chunks)
+
+
+def _resolve_xlsx_sheets(
+    zf: zipfile.ZipFile,
+    names: set[str],
+    *,
+    budget: list[int],
+) -> list[tuple[str, str]]:
+    """Resolve ordered (sheet_title, member_path) pairs via workbook.xml + workbook.xml.rels."""
+    rels_map: dict[str, str] = {}
+    if "xl/_rels/workbook.xml.rels" in names:
+        rels_root = ET.fromstring(
+            _read_zip_entry_bounded(zf, "xl/_rels/workbook.xml.rels", budget=budget, format_label="XLSX")
+        )
+        for rel in rels_root.iter():
+            if rel.tag.endswith("}Relationship") or rel.tag == "Relationship":
+                rid = rel.attrib.get("Id")
+                target = rel.attrib.get("Target")
+                if rid and target:
+                    normalized_target = target.lstrip("/")
+                    if not normalized_target.startswith("xl/"):
+                        normalized_target = f"xl/{normalized_target}"
+                    rels_map[rid] = normalized_target
+
+    resolved: list[tuple[str, str]] = []
+    fallback_titles: list[str] = []
+    if "xl/workbook.xml" in names:
+        wb_root = ET.fromstring(
+            _read_zip_entry_bounded(zf, "xl/workbook.xml", budget=budget, format_label="XLSX")
+        )
+        for idx, el in enumerate(wb_root.iter(), start=1):
+            if not (el.tag.endswith("}sheet") or el.tag == "sheet"):
+                continue
+            title = el.attrib.get("name") or f"Sheet {idx}"
+            fallback_titles.append(title)
+            rid = next((val for key, val in el.attrib.items() if key == "id" or key.endswith("}id")), None)
+            target_path = rels_map.get(rid or "") if rid else None
+            if target_path and target_path in names:
+                resolved.append((title, target_path))
+    if resolved:
+        return resolved
+
+    sheet_files = sorted(
+        (n for n in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)),
+        key=lambda p: int(re.search(r"sheet(\d+)\.xml$", p).group(1)),  # type: ignore[union-attr]
+    )
+    return [
+        (fallback_titles[idx] if idx < len(fallback_titles) else f"Sheet {idx + 1}", path)
+        for idx, path in enumerate(sheet_files)
+    ]
+
+
 class XlsxParser(BaseParser):
     """Zero-dependency OOXML spreadsheet parser extracting sheets as Markdown tables."""
 
@@ -541,12 +618,15 @@ class XlsxParser(BaseParser):
 
         sections: list[str] = []
         sheet_count = 0
+        budget = [_MAX_ZIP_UNCOMPRESSED_BYTES]
         try:
             with _open_safe_zip(payload.file_bytes, format_label="XLSX") as zf:
                 names = set(zf.namelist())
                 shared_strings: list[str] = []
                 if "xl/sharedStrings.xml" in names:
-                    ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                    ss_root = ET.fromstring(
+                        _read_zip_entry_bounded(zf, "xl/sharedStrings.xml", budget=budget, format_label="XLSX")
+                    )
                     for si in ss_root.iter():
                         if si.tag.endswith("}si") or si.tag == "si":
                             text_parts = [
@@ -556,21 +636,11 @@ class XlsxParser(BaseParser):
                             ]
                             shared_strings.append("".join(text_parts))
 
-                sheet_titles: list[str] = []
-                if "xl/workbook.xml" in names:
-                    wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-                    for el in wb_root.iter():
-                        if el.tag.endswith("}sheet") or el.tag == "sheet":
-                            name = el.attrib.get("name")
-                            if name:
-                                sheet_titles.append(name)
-
-                sheet_files = sorted(
-                    (n for n in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)),
-                    key=lambda p: int(re.search(r"sheet(\d+)\.xml$", p).group(1)),  # type: ignore[union-attr]
-                )
-                for idx, sheet_path in enumerate(sheet_files):
-                    sheet_root = ET.fromstring(zf.read(sheet_path))
+                ordered_sheets = _resolve_xlsx_sheets(zf, names, budget=budget)
+                for title, sheet_path in ordered_sheets:
+                    sheet_root = ET.fromstring(
+                        _read_zip_entry_bounded(zf, sheet_path, budget=budget, format_label="XLSX")
+                    )
                     rows: list[list[str]] = []
                     for row_el in sheet_root.iter():
                         if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
@@ -583,6 +653,8 @@ class XlsxParser(BaseParser):
                             ref = cell_el.attrib.get("r", "")
                             col_idx = _col_letters_to_index(ref) if ref else fallback_col
                             fallback_col = col_idx + 1
+                            if col_idx >= _MAX_XLSX_COLS:
+                                continue
                             cell_type = cell_el.attrib.get("t", "")
                             val = ""
                             if cell_type == "inlineStr":
@@ -606,12 +678,11 @@ class XlsxParser(BaseParser):
                                     val = raw_val
                             row_cells[col_idx] = val.strip()
                         if row_cells:
-                            width = max(row_cells.keys()) + 1
+                            width = min(_MAX_XLSX_COLS, max(row_cells.keys()) + 1)
                             rows.append([row_cells.get(c, "") for c in range(width)])
                     md = _format_markdown_table(rows)
                     if md:
                         sheet_count += 1
-                        title = sheet_titles[idx] if idx < len(sheet_titles) else f"Sheet {idx + 1}"
                         sections.append(f"## {title}\n\n{md}")
         except ParserExecutionError:
             raise
@@ -636,6 +707,7 @@ class PptxParser(BaseParser):
 
         slides_out: list[str] = []
         slide_count = 0
+        budget = [_MAX_ZIP_UNCOMPRESSED_BYTES]
         try:
             with _open_safe_zip(payload.file_bytes, format_label="PPTX") as zf:
                 slide_files = sorted(
@@ -643,7 +715,9 @@ class PptxParser(BaseParser):
                     key=lambda p: int(re.search(r"slide(\d+)\.xml$", p).group(1)),  # type: ignore[union-attr]
                 )
                 for idx, slide_path in enumerate(slide_files, start=1):
-                    root = ET.fromstring(zf.read(slide_path))
+                    root = ET.fromstring(
+                        _read_zip_entry_bounded(zf, slide_path, budget=budget, format_label="PPTX")
+                    )
                     parts: list[str] = []
                     # Extract tables first and mark their text elements so we don't duplicate them
                     table_text_ids: set[int] = set()
@@ -707,13 +781,9 @@ class PptxParser(BaseParser):
 
 def _is_module_available(module_name: str) -> bool:
     try:
-        return importlib.util.find_spec(module_name) is not None  # type: ignore[attr-defined]
-    except Exception:  # noqa: BLE001
-        try:
-            importlib.import_module(module_name)
-            return True
-        except Exception:  # noqa: BLE001
-            return False
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
 
 
 class DoclingParser(BaseParser):
@@ -722,12 +792,28 @@ class DoclingParser(BaseParser):
     def __init__(self, *, ocr_enabled: bool = False) -> None:
         self._ocr_enabled = ocr_enabled
 
+    def _build_converter(self, converter_mod: Any) -> Any:
+        converter_cls = converter_mod.DocumentConverter
+        try:
+            base_models = importlib.import_module("docling.datamodel.base_models")
+            pipeline_options_mod = importlib.import_module("docling.datamodel.pipeline_options")
+            input_format = getattr(base_models, "InputFormat", None)
+            pdf_options_cls = getattr(pipeline_options_mod, "PdfPipelineOptions", None)
+            pdf_format_opt_cls = getattr(converter_mod, "PdfFormatOption", None)
+            if input_format is not None and pdf_options_cls is not None and pdf_format_opt_cls is not None:
+                pdf_opts = pdf_options_cls(do_ocr=self._ocr_enabled)
+                return converter_cls(
+                    format_options={input_format.PDF: pdf_format_opt_cls(pipeline_options=pdf_opts)}
+                )
+        except (ImportError, TypeError, AttributeError):
+            logger.debug("Docling PdfPipelineOptions unavailable; instantiating default DocumentConverter")
+        return converter_cls()
+
     def parse(self, payload: ParsePayload) -> ParsedText:
         if payload.file_bytes is None:
             raise ParserExecutionError(message="Docling parser requires file bytes")
         try:
             converter_mod = importlib.import_module("docling.document_converter")
-            converter_cls = converter_mod.DocumentConverter
         except ImportError as exc:
             raise ParserExecutionError(message="docling is not installed") from exc
 
@@ -735,7 +821,7 @@ class DoclingParser(BaseParser):
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
             tmp.write(payload.file_bytes)
             tmp.flush()
-            converter = converter_cls()
+            converter = self._build_converter(converter_mod)
             result = converter.convert(tmp.name)
             document = getattr(result, "document", result)
             markdown = document.export_to_markdown()
