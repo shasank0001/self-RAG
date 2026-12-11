@@ -232,3 +232,41 @@ async def test_local_object_store_blocks_traversal_on_get_and_delete_and_support
     assert await store.get_async(stored_path) == b"pdf-bytes"
     await store.delete_async(stored_path)
     assert not Path(stored_path).exists()
+
+
+def test_rate_limit_joins_multiple_x_forwarded_for_headers() -> None:
+    trusted = parse_trusted_proxy_networks("10.0.0.0/8")
+    scope = {
+        "type": "http",
+        "path": "/api/v1/bins",
+        "client": ("10.0.0.5", 443),
+        "headers": [
+            (b"x-forwarded-for", b"1.1.1.1"),
+            (b"x-forwarded-for", b"203.0.113.42"),
+        ],
+    }
+    key = RateLimitMiddleware._client_key_from_scope(scope, trusted_proxies=trusted)
+    assert key == "203.0.113.42:/api/v1/bins"
+
+
+def test_pinned_http_request_strips_userinfo_and_prefers_ipv4() -> None:
+    from app.services.connectors.web_crawler import _extract_validated_ips
+
+    pinned_url, headers, extensions = build_pinned_http_request(
+        "https://alice:secret@docs.example.com:8443/guide",
+        pinned_ip="93.184.216.34",
+    )
+    assert pinned_url == "https://93.184.216.34:8443/guide"
+    assert headers["Host"] == "docs.example.com:8443"
+    assert "alice" not in headers["Host"]
+    assert "secret" not in headers["Host"]
+    assert extensions == {"sni_hostname": "docs.example.com"}
+
+    ips = _extract_validated_ips(
+        [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800:220:1:248:1893:25c8:1946", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        ],
+        "docs.example.com",
+    )
+    assert ips[0] == "93.184.216.34"

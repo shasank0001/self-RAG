@@ -140,15 +140,18 @@ class RateLimitMiddleware:
         client = scope.get("client")
         client_host = client[0] if client else "unknown"
         if _is_trusted_proxy(client_host, trusted_proxies):
-            for header_name, header_val in scope.get("headers") or ():
-                if header_name == b"x-forwarded-for":
-                    forwarded_ip = _extract_forwarded_client_ip(
-                        header_val.decode("latin-1"),
-                        trusted_proxies,
-                    )
-                    if forwarded_ip:
-                        client_host = forwarded_ip
-                    break
+            xff_values = [
+                header_val.decode("latin-1")
+                for header_name, header_val in (scope.get("headers") or ())
+                if header_name == b"x-forwarded-for"
+            ]
+            if xff_values:
+                forwarded_ip = _extract_forwarded_client_ip(
+                    ", ".join(xff_values),
+                    trusted_proxies,
+                )
+                if forwarded_ip:
+                    client_host = forwarded_ip
         path = normalize_rate_limit_path(str(scope.get("path") or "/"))
         return f"{client_host}:{path}"
 

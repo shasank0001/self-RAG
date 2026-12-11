@@ -299,3 +299,67 @@ async def test_run_digest_commits_claim_lock_before_llm_synthesis() -> None:
     assert run.status == DigestRunStatus.SUCCEEDED
     # Claim transaction must commit BEFORE llm_call so FOR UPDATE row lock is released prior to network I/O.
     assert events == ["commit", "llm_call", "commit"]
+
+
+@pytest.mark.asyncio
+async def test_gdrive_delta_sync_invalidates_descendants_when_parent_folder_trashed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trashing/moving subA must invalidate cached child subB so files in subB are tombstoned."""
+    connector = GoogleDriveConnector(
+        config={"folder_id": "root-folder", "max_files": 50},
+        credentials={"access_token": "ya29.test"},
+    )
+    seed_cursor = json.dumps(
+        {"token": "tok-10", "folders": ["root-folder", "subA", "subB"]}
+    )
+
+    async def fake_request(
+        _client: httpx.AsyncClient,
+        _method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        **_kwargs: Any,
+    ) -> httpx.Response:
+        if path == "/changes":
+            return httpx.Response(
+                200,
+                json={
+                    "newStartPageToken": "tok-11",
+                    "changes": [
+                        {
+                            "fileId": "subA",
+                            "removed": False,
+                            "file": {
+                                "id": "subA",
+                                "name": "Old Dept",
+                                "mimeType": "application/vnd.google-apps.folder",
+                                "trashed": True,
+                                "parents": ["root-folder"],
+                            },
+                        },
+                        {
+                            "fileId": "file-in-subB",
+                            "removed": False,
+                            "file": {
+                                "id": "file-in-subB",
+                                "name": "secret.md",
+                                "mimeType": "text/markdown",
+                                "parents": ["subB"],
+                            },
+                        },
+                    ],
+                },
+            )
+        if path == "/files/subB":
+            return httpx.Response(200, json={"id": "subB", "parents": ["subA"], "trashed": False})
+        if path == "/files/subA":
+            return httpx.Response(200, json={"id": "subA", "parents": ["root-folder"], "trashed": True})
+        raise AssertionError(f"Unexpected path {path}")
+
+    monkeypatch.setattr(connector, "_request", fake_request)
+    result = await connector.fetch_changes(cursor=seed_cursor)
+    assert result.documents == []
+    assert "subA" in result.deleted_external_ids
+    assert "file-in-subB" in result.deleted_external_ids

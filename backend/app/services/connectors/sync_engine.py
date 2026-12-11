@@ -387,7 +387,10 @@ async def run_connector_sync(
                 failed_vector_deletes.append(str(deleted_item_id))
             for path in paths_to_delete:
                 try:
-                    resolved_store.delete(path)
+                    if hasattr(resolved_store, "delete_async"):
+                        await resolved_store.delete_async(path)
+                    else:
+                        resolved_store.delete(path)
                 except OSError:
                     logger.warning("Failed deleting stored file for tombstoned item %s", deleted_item_id)
         if failed_vector_deletes:

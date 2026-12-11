@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -146,13 +148,26 @@ async def _load_item_chunk_excerpts(
     return {item_id: " ".join(parts)[:1200] for item_id, parts in grouped.items() if parts}
 
 
+_STALE_DIGEST_RUN_TIMEOUT = timedelta(minutes=30)
+
+
+@dataclass(slots=True)
+class _DigestItemSnapshot:
+    id: UUID
+    source_name: str
+    current_version: int
+    change_note: str
+    raw_text: str
+    bin_title: str
+
+
 async def _synthesize_digest_with_llm(
     *,
     schedule_name: str,
     cadence: DigestCadence,
     window_start: datetime,
     window_end: datetime,
-    items: list[tuple[Item, str]],
+    items: Sequence[tuple[Item, str] | _DigestItemSnapshot],
     excerpts_by_item: dict[UUID, str],
     citations: list[dict[str, Any]],
     settings: Settings,
@@ -169,13 +184,25 @@ async def _synthesize_digest_with_llm(
 
     router = llm_router or LLMRouter(settings=settings, pipeline_config=load_pipeline_config(settings))
     source_blocks: list[str] = []
-    for idx, (item, bin_title) in enumerate(items[:25], start=1):
-        version = getattr(item, "current_version", 1) or 1
-        note = getattr(item, "change_note", None) or "updated"
-        body = excerpts_by_item.get(item.id) or (item.raw_text or "")[:1000]
+    for idx, entry in enumerate(items[:25], start=1):
+        if isinstance(entry, _DigestItemSnapshot):
+            item_id = entry.id
+            source_name = entry.source_name
+            version = entry.current_version
+            note = entry.change_note
+            raw_text = entry.raw_text
+            bin_title = entry.bin_title
+        else:
+            item, bin_title = entry
+            item_id = item.id
+            source_name = item.source_name
+            version = getattr(item, "current_version", 1) or 1
+            note = getattr(item, "change_note", None) or "updated"
+            raw_text = item.raw_text or ""
+        body = excerpts_by_item.get(item_id) or raw_text[:1000]
         clean_body = " ".join(body.strip().split())[:800] if body else "(no extracted text preview)"
         source_blocks.append(
-            f"[{idx}] {item.source_name} (v{version}, bin: {bin_title}, note: {note})\n{clean_body}"
+            f"[{idx}] {source_name} (v{version}, bin: {bin_title}, note: {note})\n{clean_body}"
         )
 
     messages = [
@@ -247,6 +274,18 @@ async def run_digest(
     schedule = await session.scalar(stmt)
     if schedule is None:
         raise RuntimeError(f"Digest schedule {schedule_id} not found or already running.")
+
+    # Guard against concurrent duplicate execution once the claim commit releases FOR UPDATE.
+    if isinstance(session, AsyncSession):
+        active_run_stmt = select(DigestRun.id).where(
+            DigestRun.schedule_id == schedule.id,
+            DigestRun.status == DigestRunStatus.RUNNING,
+            DigestRun.started_at >= reference - _STALE_DIGEST_RUN_TIMEOUT,
+        )
+        if run_id is not None:
+            active_run_stmt = active_run_stmt.where(DigestRun.id != run_id)
+        if await session.scalar(active_run_stmt.limit(1)) is not None:
+            raise RuntimeError(f"Digest schedule {schedule_id} already has an active run.")
 
     digest_run: DigestRun | None = None
     if run_id is not None:
@@ -326,6 +365,17 @@ async def run_digest(
             items=items_with_bins,
             excerpts_by_item=excerpts_by_item,
         )
+        item_snapshots = [
+            _DigestItemSnapshot(
+                id=item.id,
+                source_name=item.source_name,
+                current_version=getattr(item, "current_version", 1) or 1,
+                change_note=getattr(item, "change_note", None) or "updated",
+                raw_text=item.raw_text or "",
+                bin_title=bin_title,
+            )
+            for item, bin_title in items_with_bins
+        ]
         # End the read-only transaction before calling the external LLM so no DB
         # transaction or row lock remains open across network I/O.
         if isinstance(session, AsyncSession):
@@ -336,7 +386,7 @@ async def run_digest(
             cadence=schedule_cadence,
             window_start=window_start,
             window_end=window_end,
-            items=items_with_bins,
+            items=item_snapshots,
             excerpts_by_item=excerpts_by_item,
             citations=citations,
             settings=resolved_settings,

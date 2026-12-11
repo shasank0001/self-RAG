@@ -94,8 +94,11 @@ def build_pinned_http_request(
     ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
     pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port is not None else ip_host
     pinned_url = urlunparse((parsed.scheme, pinned_netloc, parsed.path, parsed.params, parsed.query, ""))
-    if parsed.netloc:
-        req_headers["Host"] = parsed.netloc
+    if hostname:
+        host_header = f"[{hostname}]" if ":" in hostname else hostname
+        if parsed.port is not None:
+            host_header = f"{host_header}:{parsed.port}"
+        req_headers["Host"] = host_header
     # Prevent keep-alive TLS connection reuse across distinct virtual hosts sharing a CDN IP.
     req_headers.setdefault("Connection", "close")
     extensions: dict[str, Any] | None = {"sni_hostname": hostname} if parsed.scheme == "https" and hostname else None
@@ -117,6 +120,8 @@ def _extract_validated_ips(infos: list[Any], hostname: str) -> list[str]:
             validated_ips.append(ip_str)
     if not validated_ips:
         raise ConnectorError(f"Web crawler resolved no addresses for {hostname!r}.")
+    # Prefer IPv4 addresses before IPv6 so IPv4-only hosts/containers don't fail on AAAA-first DNS responses.
+    validated_ips.sort(key=lambda ip: ":" in ip)
     return validated_ips
 
 

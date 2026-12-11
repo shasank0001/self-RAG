@@ -303,7 +303,7 @@ def _log_stage(job: IngestionJob, stage: str, duration_ms: float) -> None:
     metrics.observe_stage(stage, duration_ms)
 
 
-def _load_file_bytes(item: Item, settings: Settings | None = None) -> bytes | None:
+def _resolve_item_storage_path(item: Item) -> str | None:
     if item.source_type == ItemSourceType.TEXT:
         return None
     if (
@@ -314,29 +314,29 @@ def _load_file_bytes(item: Item, settings: Settings | None = None) -> bytes | No
         return None
     if not item.storage_path:
         raise ParserExecutionError(message="Upload item is missing storage_path")
+    return item.storage_path
+
+
+def _load_file_bytes(item: Item, settings: Settings | None = None) -> bytes | None:
+    storage_path = _resolve_item_storage_path(item)
+    if storage_path is None:
+        return None
 
     store = build_object_store(settings)
     try:
-        return store.get(item.storage_path)
+        return store.get(storage_path)
     except FileNotFoundError as exc:
         raise ParserExecutionError(message="Uploaded source file is missing from storage") from exc
 
 
 async def _load_file_bytes_async(item: Item, settings: Settings | None = None) -> bytes | None:
-    if item.source_type == ItemSourceType.TEXT:
+    storage_path = _resolve_item_storage_path(item)
+    if storage_path is None:
         return None
-    if (
-        item.source_type in {ItemSourceType.WEB, ItemSourceType.NOTION, ItemSourceType.GDRIVE}
-        and not item.storage_path
-        and item.raw_text is not None
-    ):
-        return None
-    if not item.storage_path:
-        raise ParserExecutionError(message="Upload item is missing storage_path")
 
     store = build_object_store(settings)
     try:
-        return await store.get_async(item.storage_path)
+        return await store.get_async(storage_path)
     except FileNotFoundError as exc:
         raise ParserExecutionError(message="Uploaded source file is missing from storage") from exc
 

@@ -473,8 +473,10 @@ class GoogleDriveConnector:
                         continue
                     change_file = change.get("file")
                     if change.get("removed") or (isinstance(change_file, dict) and change_file.get("trashed")):
-                        if file_id in watched_folders and file_id != folder_id:
-                            watched_folders.discard(file_id)
+                        if folder_id and file_id in watched_folders and file_id != folder_id:
+                            # Reset cached descendants so children of a trashed/removed folder must re-verify ancestry.
+                            watched_folders.clear()
+                            watched_folders.add(folder_id)
                             ancestor_cache.clear()
                         deleted_ids.append(file_id)
                         processed += 1
@@ -494,7 +496,9 @@ class GoogleDriveConnector:
                             if in_tree:
                                 watched_folders.add(file_id)
                             else:
-                                watched_folders.discard(file_id)
+                                # Reset cached descendants so children of a moved-out folder must re-verify ancestry.
+                                watched_folders.clear()
+                                watched_folders.add(folder_id)
                                 ancestor_cache.clear()
                         continue
                     if folder_id:
