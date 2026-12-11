@@ -88,6 +88,9 @@ export function SettingsPage() {
   const [originalGroupUsers, setOriginalGroupUsers] = useState<string[]>([]);
   const [memberOffset, setMemberOffset] = useState(0);
   const [activityOffset, setActivityOffset] = useState(0);
+  const [activityActorFilter, setActivityActorFilter] = useState<
+    "all" | "agent" | "user"
+  >("all");
   const [confirmAction, setConfirmAction] = useState<{
     title: string;
     description: string;
@@ -114,10 +117,15 @@ export function SettingsPage() {
     queryFn: () => apiFetch<Invitation[]>(`${base}/invitations`),
   });
   const activity = useQuery({
-    queryKey: ["activity", activityOffset],
+    queryKey: ["activity", activityOffset, activityActorFilter],
     enabled: !!admin && tab === "Activity",
-    queryFn: () =>
-      apiFetch<Activity[]>(`${base}/activity?offset=${activityOffset}`),
+    queryFn: () => {
+      const params = new URLSearchParams({ offset: String(activityOffset) });
+      if (activityActorFilter !== "all") {
+        params.set("actor_type", activityActorFilter);
+      }
+      return apiFetch<Activity[]>(`${base}/activity?${params.toString()}`);
+    },
   });
   const mutation = useMutation({
     mutationFn: ({
@@ -680,9 +688,33 @@ export function SettingsPage() {
         <>
           <h3>Workspace activity</h3>
           <p className="bin-panel-copy">
-            Membership, invitations, groups, and bin sharing changes. Document
-            contents and invitation tokens are excluded.
+            Membership, invitations, groups, bin sharing, and agent (MCP &amp; A2A) audit events.
+            Document contents and invitation tokens are excluded.
           </p>
+          <div className="company-row-actions" role="group" aria-label="Filter activity by actor">
+            {(
+              [
+                { value: "all", label: "All activity" },
+                { value: "agent", label: "Agent (MCP & A2A)" },
+                { value: "user", label: "User actions" },
+              ] as const
+            ).map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={
+                  activityActorFilter === option.value ? "bins-primary-button" : undefined
+                }
+                aria-pressed={activityActorFilter === option.value}
+                onClick={() => {
+                  setActivityActorFilter(option.value);
+                  setActivityOffset(0);
+                }}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
           {activity.error ? <p role="alert">{activity.error.message}</p> : null}
           <div className="company-list">
             {activity.data?.map((event) => (

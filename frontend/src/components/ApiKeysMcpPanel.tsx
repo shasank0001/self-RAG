@@ -5,7 +5,13 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useBins } from "@/hooks/useBins";
 import { apiFetch, getApiBaseUrl } from "@/lib/api/client";
 import { useWorkspace } from "@/lib/workspace/context";
-import type { ApiKeyCreatedRecord, ApiKeyRecord } from "@/types/apiKeys";
+import type { ApiKeyCreatedRecord, ApiKeyRecord, ApiKeyScope } from "@/types/apiKeys";
+
+const SCOPE_OPTIONS: Array<{ value: ApiKeyScope; label: string; hint: string }> = [
+  { value: "read", label: "Read", hint: "Search, ask, and read documents/resources" },
+  { value: "write", label: "Write", hint: "Ingest notes and append document versions" },
+  { value: "a2a:delegate", label: "A2A Delegate", hint: "List and delegate to registered A2A peers" },
+];
 
 function resolveMcpEndpointUrl(): string {
   const configured = getApiBaseUrl().trim().replace(/\/$/, "");
@@ -32,6 +38,9 @@ export function ApiKeysMcpPanel() {
 
   const [name, setName] = useState("");
   const [expiresInDays, setExpiresInDays] = useState<string>("90");
+  const [selectedScopes, setSelectedScopes] = useState<ApiKeyScope[]>(["read"]);
+  const [maxRequestsPerDay, setMaxRequestsPerDay] = useState<string>("");
+  const [maxCostUsdPerDay, setMaxCostUsdPerDay] = useState<string>("");
   const [selectedBinIds, setSelectedBinIds] = useState<string[]>([]);
   const [revealedKey, setRevealedKey] = useState<{ id: string; secret: string } | null>(null);
   const [notice, setNotice] = useState("");
@@ -42,9 +51,12 @@ export function ApiKeysMcpPanel() {
       apiFetch<ApiKeyCreatedRecord>("/api/v1/api-keys", { method: "POST", body }),
     onSuccess: (created) => {
       setName("");
+      setSelectedScopes(["read"]);
+      setMaxRequestsPerDay("");
+      setMaxCostUsdPerDay("");
       setSelectedBinIds([]);
       setRevealedKey({ id: created.id, secret: created.api_key });
-      setNotice("Read-only API key created. Copy it now before leaving this tab.");
+      setNotice("API key created. Copy it now before leaving this tab.");
       void client.invalidateQueries({ queryKey: ["api-keys", workspaceKey] });
     },
   });
@@ -112,11 +124,21 @@ export function ApiKeysMcpPanel() {
     const validSelectedBins = selectedBinIds.filter((id) =>
       accessibleBins.some((bin) => bin.id === id),
     );
+    const scopesToSend: ApiKeyScope[] =
+      selectedScopes.length > 0 ? selectedScopes : ["read"];
+    const parsedMaxReq = maxRequestsPerDay.trim() ? Number(maxRequestsPerDay) : null;
+    const parsedMaxCost = maxCostUsdPerDay.trim() ? Number(maxCostUsdPerDay) : null;
     createMutation.mutate({
       name: trimmed,
-      scopes: ["read"],
+      scopes: scopesToSend,
       ...(validSelectedBins.length > 0 ? { allowed_bin_ids: validSelectedBins } : {}),
       ...(expiresInDays ? { expires_in_days: Number(expiresInDays) } : {}),
+      ...(parsedMaxReq && Number.isFinite(parsedMaxReq) && parsedMaxReq > 0
+        ? { max_requests_per_day: Math.floor(parsedMaxReq) }
+        : {}),
+      ...(parsedMaxCost && Number.isFinite(parsedMaxCost) && parsedMaxCost > 0
+        ? { max_cost_usd_per_day: parsedMaxCost }
+        : {}),
     });
   };
 
@@ -138,7 +160,8 @@ export function ApiKeysMcpPanel() {
         <h3>API keys &amp; MCP server</h3>
         <p className="bin-panel-copy">
           Connect external clients such as Cursor or Claude Desktop to your knowledge bins over
-          Streamable HTTP MCP. Keys are read-only and inherit your bin permissions.
+          Streamable HTTP MCP or A2A. Keys default to read-only and enforce your bin permissions
+          and daily budgets.
         </p>
 
         {activeError ? (
@@ -188,8 +211,10 @@ export function ApiKeysMcpPanel() {
             </button>
           </div>
           <p className="connector-meta">
-            Available read-only tools: <code>list_bins</code>, <code>search_bins</code>,{" "}
-            <code>ask_bins</code>, <code>get_document</code>.
+            Read tools: <code>list_bins</code>, <code>search_bins</code>, <code>ask_bins</code>,{" "}
+            <code>get_document</code> · Write tools: <code>ingest_text</code>,{" "}
+            <code>append_document</code> · A2A bridge: <code>list_agents</code>,{" "}
+            <code>delegate_to_agent</code>.
           </p>
           <pre className="mcp-config-snippet">
             <code>{mcpSnippet}</code>
@@ -227,6 +252,19 @@ export function ApiKeysMcpPanel() {
                     ? ` · Expires ${new Date(key.expires_at).toLocaleDateString()}`
                     : " · No expiration"}
                 </p>
+                {key.max_requests_per_day != null ||
+                key.max_cost_usd_per_day != null ||
+                (key.requests_today ?? 0) > 0 ||
+                (key.cost_usd_today ?? 0) > 0 ? (
+                  <p className="connector-meta">
+                    Today: {key.requests_today ?? 0}
+                    {key.max_requests_per_day != null ? ` / ${key.max_requests_per_day}` : ""}{" "}
+                    reqs · ${(key.cost_usd_today ?? 0).toFixed(4)}
+                    {key.max_cost_usd_per_day != null
+                      ? ` / $${key.max_cost_usd_per_day.toFixed(2)}`
+                      : ""}
+                  </p>
+                ) : null}
                 {!isRevoked ? (
                   <div className="connector-actions">
                     <button
@@ -257,10 +295,10 @@ export function ApiKeysMcpPanel() {
       </article>
 
       <article className="bin-workbench-card">
-        <h3>Generate read-only API key</h3>
+        <h3>Generate scoped API key</h3>
         <p className="bin-panel-copy">
-          Keys are hashed with SHA-256 before storage. Restrict a key to specific bins or leave
-          all unchecked to allow every bin you can read in this workspace.
+          Keys are hashed with SHA-256 before storage. Restrict scopes, bins, and optional daily
+          request or USD budgets to prevent runaway agent loops.
         </p>
 
         <form className="bin-form" onSubmit={onCreate}>
@@ -272,6 +310,52 @@ export function ApiKeysMcpPanel() {
               value={name}
               onChange={(event) => setName(event.target.value)}
               placeholder="Example: Cursor IDE"
+            />
+          </label>
+
+          <fieldset className="company-checklist">
+            <legend>Scopes</legend>
+            {SCOPE_OPTIONS.map((opt) => (
+              <label key={opt.value} title={opt.hint}>
+                <input
+                  type="checkbox"
+                  checked={selectedScopes.includes(opt.value)}
+                  onChange={(event) =>
+                    setSelectedScopes((prev) =>
+                      event.target.checked
+                        ? [...prev, opt.value]
+                        : prev.filter((item) => item !== opt.value),
+                    )
+                  }
+                />
+                {opt.label} — {opt.hint}
+              </label>
+            ))}
+          </fieldset>
+
+          <label>
+            Daily request cap (optional)
+            <input
+              type="number"
+              min={1}
+              max={1000000}
+              step={1}
+              value={maxRequestsPerDay}
+              onChange={(event) => setMaxRequestsPerDay(event.target.value)}
+              placeholder="Unlimited"
+            />
+          </label>
+
+          <label>
+            Daily USD budget cap (optional)
+            <input
+              type="number"
+              min={0.01}
+              max={100000}
+              step={0.01}
+              value={maxCostUsdPerDay}
+              onChange={(event) => setMaxCostUsdPerDay(event.target.value)}
+              placeholder="Unlimited"
             />
           </label>
 
@@ -314,7 +398,7 @@ export function ApiKeysMcpPanel() {
           <button
             type="submit"
             className="bins-primary-button"
-            disabled={createMutation.isPending || !name.trim()}
+            disabled={createMutation.isPending || !name.trim() || selectedScopes.length === 0}
           >
             {createMutation.isPending ? "Generating…" : "Generate key"}
           </button>

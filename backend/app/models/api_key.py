@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, func
+from sqlalchemy import Date, DateTime, ForeignKey, Index, Integer, Numeric, String, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -37,6 +38,13 @@ class ApiKey(Base):
         JSONB, nullable=False, default=lambda: ["read"], server_default='["read"]'
     )
     allowed_bin_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    max_requests_per_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_cost_usd_per_day: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
+    requests_today: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    cost_usd_today: Mapped[Decimal] = mapped_column(
+        Numeric(12, 6), nullable=False, default=Decimal("0"), server_default=text("0")
+    )
+    usage_window_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

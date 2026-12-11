@@ -80,6 +80,17 @@ class BadRequestError(AppError):
         super().__init__(status_code=400, code=code, message=message, details=details)
 
 
+class TooManyRequestsError(AppError):
+    def __init__(
+        self,
+        code: str = "too_many_requests",
+        message: str = "Too many requests",
+        *,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(status_code=429, code=code, message=message, details=details)
+
+
 class UpstreamError(AppError):
     def __init__(
         self,

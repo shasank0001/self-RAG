@@ -152,11 +152,11 @@ def test_api_keys_crud_one_time_secret_and_audit(monkeypatch) -> None:
     app.dependency_overrides[get_db_session] = override_db
 
     with TestClient(app) as client:
-        # Write scope rejected by Pydantic Literal["read"].
+        # Unknown scope rejected by Pydantic AllowedScope Literal.
         bad_scope = client.post(
             "/api/v1/api-keys",
             headers={"X-Workspace-ID": str(ws_id)},
-            json={"name": "Bad", "scopes": ["write"]},
+            json={"name": "Bad", "scopes": ["admin"]},
         )
         assert bad_scope.status_code == 422
 

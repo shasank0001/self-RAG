@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field, StringConstraints
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
@@ -442,12 +442,25 @@ async def list_activity(
     user: Actor,
     offset: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
+    actor_type: Literal["all", "agent", "user"] = Query("all"),
+    action_prefix: str | None = Query(default=None, max_length=64),
 ) -> list[dict[str, Any]]:
     await require_workspace_member(session, workspace_id, user.id, admin=True)
+    stmt = select(WorkspaceAuditEvent).where(WorkspaceAuditEvent.workspace_id == workspace_id)
+    agent_clause = or_(
+        WorkspaceAuditEvent.action.like("mcp.%"),
+        WorkspaceAuditEvent.action.like("a2a.%"),
+    )
+    if actor_type == "agent":
+        stmt = stmt.where(agent_clause)
+    elif actor_type == "user":
+        stmt = stmt.where(not_(agent_clause))
+    if action_prefix and action_prefix.strip():
+        escaped = action_prefix.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        stmt = stmt.where(WorkspaceAuditEvent.action.like(f"{escaped}%", escape="\\"))
+
     records = await session.scalars(
-        select(WorkspaceAuditEvent)
-        .where(WorkspaceAuditEvent.workspace_id == workspace_id)
-        .order_by(WorkspaceAuditEvent.created_at.desc(), WorkspaceAuditEvent.id)
+        stmt.order_by(WorkspaceAuditEvent.created_at.desc(), WorkspaceAuditEvent.id)
         .offset(offset)
         .limit(limit)
     )

@@ -153,16 +153,26 @@ async def list_accessible_bins(
     *,
     user_id: UUID,
     bin_ids: Iterable[UUID],
+    write: bool = False,
 ) -> list[Bin]:
     unique_ids = set(bin_ids)
     if not unique_ids:
         return []
     result = await session.execute(
         select(Bin)
-        .where(bin_access_clause(user_id), Bin.id.in_(unique_ids))
+        .where(bin_access_clause(user_id, write=write), Bin.id.in_(unique_ids))
         .execution_options(populate_existing=True)
     )
     return list(result.scalars().all())
+
+
+async def list_writable_bins(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    bin_ids: Iterable[UUID],
+) -> list[Bin]:
+    return await list_accessible_bins(session, user_id=user_id, bin_ids=bin_ids, write=True)
 
 
 async def list_accessible_bin_ids(
