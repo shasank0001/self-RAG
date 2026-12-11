@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import re
 
 from app.pipeline.prompts.registry import PromptRegistry
 from app.pipeline.state import (
@@ -13,6 +14,10 @@ from app.pipeline.state import (
 )
 from app.router.llm_router import LLMRouter, RouterCallResult
 
+_INLINE_CITATION_RE = re.compile(r"\[(\d+)\](?!\s*[\(:])")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([.,;:!?])")
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+
 
 def _build_context(documents) -> str:
     if not documents:
@@ -24,11 +29,49 @@ def _build_context(documents) -> str:
     return "\n\n".join(lines)
 
 
-def _build_citations(documents, *, relevance_scores: dict[str, float]) -> list[Citation]:
+def parse_and_validate_inline_citations(
+    answer: str,
+    *,
+    max_index: int,
+) -> tuple[str, list[int], list[int]]:
+    """Extract 1-based inline [n] citations, stripping any out-of-range hallucinated markers."""
+    valid_indices: list[int] = []
+    seen_valid: set[int] = set()
+    invalid_indices: list[int] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        if 1 <= idx <= max_index:
+            if idx not in seen_valid:
+                seen_valid.add(idx)
+                valid_indices.append(idx)
+            return match.group(0)
+        invalid_indices.append(idx)
+        return ""
+
+    cleaned = _INLINE_CITATION_RE.sub(_replace, answer)
+    if invalid_indices:
+        cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
+        cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
+    return cleaned, valid_indices, invalid_indices
+
+
+def _build_citations(
+    documents,
+    *,
+    relevance_scores: dict[str, float],
+    used_indices: list[int] | None = None,
+) -> list[Citation]:
+    selected_set = set(used_indices) if used_indices else None
     citations: list[Citation] = []
-    for item in documents:
-        excerpt = item.chunk_text[:320]
-        raw_version = item.metadata.get("version") if isinstance(item.metadata, dict) else None
+    for idx, item in enumerate(documents, start=1):
+        if selected_set is not None and idx not in selected_set:
+            continue
+        raw_meta = item.metadata if isinstance(item.metadata, dict) else {}
+        raw_child = raw_meta.get("child_chunk_text")
+        excerpt_source = raw_child if isinstance(raw_child, str) and raw_child else item.chunk_text
+        excerpt = excerpt_source[:320]
+        raw_version = raw_meta.get("version")
         version = int(raw_version) if isinstance(raw_version, int) else None
         citations.append(
             Citation(
@@ -36,6 +79,7 @@ def _build_citations(documents, *, relevance_scores: dict[str, float]) -> list[C
                 chunk_excerpt=excerpt,
                 bin_title=item.bin_title,
                 chunk_id=item.chunk_id,
+                citation_index=idx,
                 score=relevance_scores.get(item.chunk_id, item.score),
                 bin_id=item.bin_id,
                 item_id=item.item_id,
@@ -66,6 +110,8 @@ async def answer_generator_node(
             "generation_attempts": state.generation_attempts + 1,
             "final_answer": STRICT_ABSTENTION_MESSAGE,
             "citations": [],
+            "used_citation_indices": [],
+            "citation_pruned": False,
             "retrieval_mode": RetrievalMode.GROUNDED,
             "grounded": False,
             "abstained": True,
@@ -141,18 +187,39 @@ async def answer_generator_node(
             timeout_ms=None,
         )
 
-    answer = response.content.strip()
+    raw_answer = response.content.strip()
+    if grounded_docs:
+        answer, used_indices, _invalid_indices = parse_and_validate_inline_citations(
+            raw_answer,
+            max_index=len(grounded_docs),
+        )
+        citations = _build_citations(
+            grounded_docs,
+            relevance_scores=state.relevance_scores,
+            used_indices=used_indices if used_indices else None,
+        )
+        citation_pruned = bool(used_indices) and (len(citations) < len(grounded_docs))
+    else:
+        answer = raw_answer
+        used_indices = []
+        citations = []
+        citation_pruned = False
+
     skip_hallucination = retrieval_mode == RetrievalMode.PARAMETRIC or state.verification_mode == "fast"
     next_step = NodeOutcome.GENERATE if skip_hallucination else NodeOutcome.REGENERATE
     edge_label = "answer_generator:parametric" if retrieval_mode == RetrievalMode.PARAMETRIC else "answer_generator:grounded"
-    grounded_flag: bool | None = True if (state.verification_mode == "fast" and retrieval_mode == RetrievalMode.GROUNDED) else (
-        False if retrieval_mode == RetrievalMode.PARAMETRIC else state.grounded
+    grounded_flag: bool | None = (
+        True
+        if (state.verification_mode == "fast" and retrieval_mode == RetrievalMode.GROUNDED)
+        else (False if retrieval_mode == RetrievalMode.PARAMETRIC else state.grounded)
     )
 
     return {
         "generation_attempts": state.generation_attempts + 1,
         "final_answer": answer,
-        "citations": _build_citations(grounded_docs, relevance_scores=state.relevance_scores),
+        "citations": citations,
+        "used_citation_indices": used_indices,
+        "citation_pruned": citation_pruned,
         "retrieval_mode": retrieval_mode,
         "grounded": grounded_flag,
         "abstained": False,

@@ -12,6 +12,7 @@ import type {
   StreamDonePayload,
   StreamErrorPayload,
   ThinkingStep,
+  VerificationMode,
 } from "@/types/chat";
 
 export type SendMessageArgs = {
@@ -19,6 +20,7 @@ export type SendMessageArgs = {
   message: string;
   binIds: string[];
   retrievalFilters?: RetrievalFilters;
+  verificationMode?: VerificationMode;
   cursor?: string | null;
   delegatePeerId?: string | null;
   approveDelegation?: boolean;
@@ -119,6 +121,7 @@ export function useChatStream() {
       message,
       binIds,
       retrievalFilters,
+      verificationMode,
       cursor,
       delegatePeerId,
       approveDelegation,
@@ -240,6 +243,7 @@ export function useChatStream() {
               message: activeCursor ? undefined : message,
               bin_ids: activeCursor ? undefined : binIds,
               retrieval_filters: activeCursor ? undefined : normalizedFilters,
+              verification_mode: activeCursor ? undefined : (verificationMode ?? undefined),
               cursor: activeCursor ?? undefined,
               delegate_peer_id: activeCursor ? undefined : (delegatePeerId ?? undefined),
               approve_delegation: activeCursor ? undefined : (approveDelegation || undefined),

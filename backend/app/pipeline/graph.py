@@ -25,10 +25,10 @@ from app.pipeline.state import (
     GraphState,
     NodeOutcome,
     ProviderMessage,
-    RetrievalMode,
     SelectedBin,
     VerificationMode,
 )
+from app.pipeline.utils import compute_grounding_contract
 from app.router.embedding_router import EmbeddingAlignmentError, EmbeddingRouter
 from app.router.llm_router import LLMRouter, RouterCallError
 from app.router.error_types import RouterErrorType
@@ -632,13 +632,11 @@ async def invoke_knowledge_search(
         verification_mode=verification_mode,
     )
     state = execution.state
+    contract = compute_grounding_contract(state)
     return {
         "answer": state.final_answer or "",
         "retrieval_mode": state.retrieval_mode.value if state.retrieval_mode else "parametric",
-        "verification_mode": state.verification_mode,
-        "grounded": bool(state.grounded) if state.grounded is not None else (state.retrieval_mode == RetrievalMode.GROUNDED and not state.abstained),
-        "abstained": state.abstained,
-        "citations": [item.model_dump(mode="json") for item in state.citations],
+        **contract,
         "bin_ids_used": [str(item) for item in state.bin_ids_used],
         "error": state.error.model_dump(mode="json") if state.error else None,
     }

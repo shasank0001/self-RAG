@@ -10,7 +10,7 @@ import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
 import { ThinkingPanel } from "@/components/ThinkingPanel";
 import { apiFetch } from "@/lib/api/client";
 import type { A2APeerRecord } from "@/types/a2a";
-import type { Citation, RetrievalFilters, RetrievalSourceType } from "@/types/chat";
+import type { Citation, RetrievalFilters, RetrievalSourceType, VerificationMode } from "@/types/chat";
 import type { MemoryRecord } from "@/types/memoriesAndDigests";
 import {
   toStreamError,
@@ -30,6 +30,7 @@ export function ChatPage() {
   const { sessionId } = useParams<{ sessionId?: string }>();
   const [draft, setDraft] = useState("");
   const [selectedBinIds, setSelectedBinIds] = useState<string[]>([]);
+  const [verificationMode, setVerificationMode] = useState<VerificationMode>("balanced");
   const [sourceTypeFilter, setSourceTypeFilter] = useState<"" | RetrievalSourceType>("");
   const [fileExtFilter, setFileExtFilter] = useState("");
   const [sourceNameFilter, setSourceNameFilter] = useState("");
@@ -204,6 +205,7 @@ export function ChatPage() {
         message: trimmed,
         binIds: selectedBinIds,
         retrievalFilters: activeRetrievalFilters,
+        verificationMode,
         delegatePeerId: selectedPeerId || null,
       });
     } catch (error) {
@@ -221,6 +223,7 @@ export function ChatPage() {
         message: originalMessage,
         binIds: selectedBinIds,
         retrievalFilters: activeRetrievalFilters,
+        verificationMode,
         delegatePeerId: peerId,
         approveDelegation: true,
       });
@@ -435,87 +438,118 @@ export function ChatPage() {
               <p>Use selected bins for grounded answers, or leave them empty for parametric mode.</p>
             </section>
           ) : null}
-          {messages.map((message) => (
-            <article
-              key={message.id}
-              className={message.role === "assistant" ? "message-row is-assistant" : "message-row is-user"}
-            >
-              <header className="message-meta">
-                <strong>{message.role === "assistant" ? "Assistant" : "You"}</strong>
-                <div className="message-meta-actions">
-                  {message.role === "assistant" ? <RetrievalModeBadge mode={message.retrieval_mode} /> : null}
-                  {message.role === "assistant" &&
-                  (message.provider_metadata as { grounding_unverified?: boolean } | null)?.grounding_unverified ? (
-                    <span
-                      className="mode-badge mode-badge--parametric"
-                      title="Grounding check reached max retries; verify claims against the cited sources."
+          {messages.map((message) => {
+            const meta = (message.provider_metadata ?? {}) as {
+              grounded?: boolean;
+              abstained?: boolean;
+              grounding_unverified?: boolean;
+              a2a_approval_required?: {
+                peer_id?: string;
+                peer_name?: string;
+                original_message?: string;
+              };
+            };
+            const isAbstained = Boolean(meta.abstained);
+            const isUnverified =
+              !isAbstained &&
+              (Boolean(meta.grounding_unverified) ||
+                (message.retrieval_mode === "grounded" && meta.grounded === false));
+            const isVerified =
+              !isAbstained &&
+              !isUnverified &&
+              message.retrieval_mode === "grounded" &&
+              meta.grounded === true;
+            const handleInspectCitation = (citation: Citation) => {
+              if (citation.bin_id && citation.item_id) {
+                setPreviewTarget({
+                  binId: citation.bin_id,
+                  itemId: citation.item_id,
+                  chunkId: citation.chunk_id,
+                });
+              }
+            };
+            return (
+              <article
+                key={message.id}
+                className={message.role === "assistant" ? "message-row is-assistant" : "message-row is-user"}
+              >
+                <header className="message-meta">
+                  <strong>{message.role === "assistant" ? "Assistant" : "You"}</strong>
+                  <div className="message-meta-actions">
+                    {message.role === "assistant" ? <RetrievalModeBadge mode={message.retrieval_mode} /> : null}
+                    {message.role === "assistant" && isVerified ? (
+                      <span
+                        className="verification-badge is-verified"
+                        title="Grounded claims verified against retrieved sources."
+                      >
+                        Verified
+                      </span>
+                    ) : null}
+                    {message.role === "assistant" && isUnverified ? (
+                      <span
+                        className="verification-badge is-unverified"
+                        title="Grounding check reached max retries; verify claims against the cited sources."
+                      >
+                        Unverified grounding
+                      </span>
+                    ) : null}
+                    {message.role === "assistant" && isAbstained ? (
+                      <span
+                        className="verification-badge is-abstained"
+                        title="Strict verification abstained because selected bins lacked sufficient grounded evidence."
+                      >
+                        Abstained
+                      </span>
+                    ) : null}
+                    {message.role === "assistant" && message.content ? (
+                      <CopyTextButton text={message.content} />
+                    ) : null}
+                  </div>
+                </header>
+                {message.role === "assistant" ? (
+                  <ThinkingPanel
+                    steps={message.thinkingSteps}
+                    events={message.timelineEvents}
+                  />
+                ) : null}
+                {message.role === "assistant" ? (
+                  <MessageContent
+                    content={message.content}
+                    citations={message.citationsNormalized}
+                    onInspectCitation={handleInspectCitation}
+                  />
+                ) : (
+                  <p>{message.content}</p>
+                )}
+                {message.role === "assistant" &&
+                message === messages[messages.length - 1] &&
+                typeof meta.a2a_approval_required === "object" &&
+                meta.a2a_approval_required?.peer_id ? (
+                  <div className="a2a-hitl-card" role="region" aria-label="Agent delegation approval">
+                    <button
+                      type="button"
+                      className="bins-primary-button"
+                      disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
+                      onClick={() => {
+                        const req = meta.a2a_approval_required;
+                        if (req?.peer_id && req.original_message) {
+                          void onApproveDelegation(req.peer_id, req.original_message);
+                        }
+                      }}
                     >
-                      Unverified grounding
-                    </span>
-                  ) : null}
-                  {message.role === "assistant" && message.content ? (
-                    <CopyTextButton text={message.content} />
-                  ) : null}
-                </div>
-              </header>
-              {message.role === "assistant" ? (
-                <ThinkingPanel
-                  steps={message.thinkingSteps}
-                  events={message.timelineEvents}
-                />
-              ) : null}
-              {message.role === "assistant" ? <MessageContent content={message.content} /> : <p>{message.content}</p>}
-              {message.role === "assistant" &&
-              message === messages[messages.length - 1] &&
-              typeof (message.provider_metadata as { a2a_approval_required?: unknown } | null)
-                ?.a2a_approval_required === "object" &&
-              (message.provider_metadata as { a2a_approval_required?: { peer_id?: string; peer_name?: string; original_message?: string } })
-                .a2a_approval_required?.peer_id ? (
-                <div className="a2a-hitl-card" role="region" aria-label="Agent delegation approval">
-                  <button
-                    type="button"
-                    className="bins-primary-button"
-                    disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
-                    onClick={() => {
-                      const req = (
-                        message.provider_metadata as {
-                          a2a_approval_required: {
-                            peer_id: string;
-                            peer_name: string;
-                            original_message: string;
-                          };
-                        }
-                      ).a2a_approval_required;
-                      void onApproveDelegation(req.peer_id, req.original_message);
-                    }}
-                  >
-                    Approve &amp; delegate to{" "}
-                    {
-                      (
-                        message.provider_metadata as {
-                          a2a_approval_required: { peer_name: string };
-                        }
-                      ).a2a_approval_required.peer_name
-                    }
-                  </button>
-                </div>
-              ) : null}
-              {message.role === "assistant" ? (
-                <CitationPanel
-                  citations={message.citationsNormalized}
-                  onInspectCitation={(citation: Citation) => {
-                    if (citation.bin_id && citation.item_id) {
-                      setPreviewTarget({
-                        binId: citation.bin_id,
-                        itemId: citation.item_id,
-                        chunkId: citation.chunk_id,
-                      });
-                    }
-                  }}
-                />
-              ) : null}
-            </article>
-          ))}
+                      Approve &amp; delegate to {meta.a2a_approval_required.peer_name}
+                    </button>
+                  </div>
+                ) : null}
+                {message.role === "assistant" ? (
+                  <CitationPanel
+                    citations={message.citationsNormalized}
+                    onInspectCitation={handleInspectCitation}
+                  />
+                ) : null}
+              </article>
+            );
+          })}
 
           {draftAssistantText || streamThinkingSteps.length > 0 || streamTimelineEvents.length > 0 ? (
             <article className="message-row is-assistant is-draft">
@@ -531,7 +565,21 @@ export function ChatPage() {
                 events={streamTimelineEvents}
                 isStreaming
               />
-              {draftAssistantText ? <MessageContent content={draftAssistantText} /> : null}
+              {draftAssistantText ? (
+                <MessageContent
+                  content={draftAssistantText}
+                  citations={streamCitations}
+                  onInspectCitation={(citation: Citation) => {
+                    if (citation.bin_id && citation.item_id) {
+                      setPreviewTarget({
+                        binId: citation.bin_id,
+                        itemId: citation.item_id,
+                        chunkId: citation.chunk_id,
+                      });
+                    }
+                  }}
+                />
+              ) : null}
               <CitationPanel
                 citations={streamCitations}
                 onInspectCitation={(citation: Citation) => {
@@ -571,6 +619,31 @@ export function ChatPage() {
             disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
           />
           <div className="composer-actions">
+            <div className="verification-mode-selector" role="group" aria-label="Verification mode">
+              {(["fast", "balanced", "strict"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={
+                    verificationMode === mode
+                      ? "verification-mode-btn is-active"
+                      : "verification-mode-btn"
+                  }
+                  aria-pressed={verificationMode === mode}
+                  disabled={status === "connecting" || status === "streaming" || status === "reconnecting"}
+                  onClick={() => setVerificationMode(mode)}
+                  title={
+                    mode === "fast"
+                      ? "Fast: single LLM call with reranked retrieval"
+                      : mode === "balanced"
+                        ? "Balanced: adaptive planner + rerank-gated verification"
+                        : "Strict: full verification + mandatory abstention if ungrounded"
+                  }
+                >
+                  {mode === "fast" ? "Fast" : mode === "balanced" ? "Balanced" : "Strict"}
+                </button>
+              ))}
+            </div>
             <button type="button" onClick={onSend} disabled={!draft.trim() || createSession.isPending || status === "connecting" || status === "streaming" || status === "reconnecting"}>
               Send
             </button>

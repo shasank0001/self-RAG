@@ -66,6 +66,7 @@ class Citation(BaseModel):
     chunk_excerpt: str
     bin_title: str
     chunk_id: str
+    citation_index: int | None = None
     score: float | None = None
     bin_id: UUID | None = None
     item_id: UUID | None = None
@@ -210,6 +211,8 @@ class GraphState(BaseModel):
     relevant_documents: list[RetrievedDocument] = Field(default_factory=list)
     relevance_scores: dict[str, float] = Field(default_factory=dict)
     citations: list[Citation] = Field(default_factory=list)
+    used_citation_indices: list[int] = Field(default_factory=list)
+    citation_pruned: bool = False
 
     retrieval_mode: RetrievalMode | None = None
     verification_mode: VerificationMode = "balanced"

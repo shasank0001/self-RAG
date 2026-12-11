@@ -20,7 +20,8 @@ from app.db.session import get_db_session
 from app.mcp.tools import _to_selected_bins
 from app.models.a2a import A2ATask
 from app.pipeline.graph import build_graph_runtime, invoke_knowledge_search, stream_self_rag_graph
-from app.pipeline.state import VerificationMode
+from app.pipeline.state import GraphState, VerificationMode
+from app.pipeline.utils import compute_grounding_contract
 from app.services.retrieval.filters import RetrievalFilters
 from app.services.workspaces import audit
 
@@ -174,6 +175,10 @@ def _format_a2a_task(task: A2ATask) -> dict[str, Any]:
                         "kind": "data",
                         "data": {
                             "retrieval_mode": result.get("retrieval_mode", "grounded"),
+                            "grounded": result.get("grounded", False),
+                            "abstained": result.get("abstained", False),
+                            "verification_mode": result.get("verification_mode", "balanced"),
+                            "confidence": result.get("confidence", 0.0),
                             "citations": citations,
                             "bin_ids_used": result.get("bin_ids_used", []),
                         },
@@ -433,10 +438,21 @@ async def a2a_endpoint(
                         if raw_mode is not None and hasattr(raw_mode, "value")
                         else str(raw_mode or "grounded")
                     )
+                    try:
+                        validated_state = GraphState.model_validate(final_state)
+                        contract = compute_grounding_contract(validated_state)
+                    except Exception:  # noqa: BLE001
+                        contract = {
+                            "grounded": mode_str == "grounded" and not bool(final_state.get("abstained", False)),
+                            "abstained": bool(final_state.get("abstained", False)),
+                            "verification_mode": str(final_state.get("verification_mode") or verification_mode or "balanced"),
+                            "confidence": 0.5,
+                            "citations": final_state.get("citations") or [],
+                        }
                     search_result = {
                         "answer": str(final_state.get("final_answer") or ""),
                         "retrieval_mode": mode_str,
-                        "citations": final_state.get("citations") or [],
+                        **contract,
                         "bin_ids_used": [str(b.id) for b in selected_bins],
                         "error": final_state.get("error"),
                     }

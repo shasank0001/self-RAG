@@ -26,6 +26,7 @@ from app.models.user import User
 from app.observability.events import LogEvent
 from app.pipeline.graph import stream_self_rag_graph
 from app.pipeline.state import GraphState, NodeOutcome, VerificationMode
+from app.pipeline.utils import compute_grounding_contract
 from app.services.authorization import require_session_owner, validate_session_bins
 from app.services.chat_service import persist_chat_turn_result, prepare_chat_turn, run_chat_turn
 from app.services.retrieval.filters import RetrievalFilters
@@ -75,6 +76,10 @@ class ChatTurnResponse(BaseModel):
     session_id: UUID
     content: str
     retrieval_mode: str
+    grounded: bool = False
+    abstained: bool = False
+    verification_mode: str = "balanced"
+    confidence: float = 0.0
     citations: list[dict]
     bin_ids_used: list[UUID]
     provider_metadata: dict
@@ -116,14 +121,21 @@ def _build_provider_metadata(
     *,
     thinking_steps: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    metadata = {
+    contract = compute_grounding_contract(graph_state)
+    metadata: dict[str, Any] = {
         "chosen_provider": graph_state.chosen_provider,
         "chosen_model": graph_state.chosen_model,
-        "verification_mode": graph_state.verification_mode,
-        "abstained": graph_state.abstained,
+        "grounded": contract["grounded"],
+        "abstained": contract["abstained"],
+        "verification_mode": contract["verification_mode"],
+        "confidence": contract["confidence"],
+        "citation_pruned": graph_state.citation_pruned,
+        "used_citation_indices": list(graph_state.used_citation_indices),
         "provider_trace": [item.model_dump(mode="json") for item in graph_state.provider_trace],
         "edge_transitions": graph_state.edge_transitions,
     }
+    if "hallucination_grader:retry_cap_reached" in graph_state.edge_transitions:
+        metadata["grounding_unverified"] = True
     if thinking_steps:
         metadata["thinking_steps"] = [dict(item) for item in thinking_steps]
     return metadata
@@ -137,12 +149,17 @@ def _done_payload(
     thinking_steps: list[dict[str, Any]],
 ) -> dict[str, Any]:
     retrieval_mode = graph_state.retrieval_mode or RetrievalMode.PARAMETRIC
+    contract = compute_grounding_contract(graph_state)
     return {
         "message_id": str(assistant_message_id),
         "session_id": str(session_id),
         "content": graph_state.final_answer or "",
         "retrieval_mode": retrieval_mode.value if hasattr(retrieval_mode, "value") else str(retrieval_mode),
-        "citations": [item.model_dump(mode="json") for item in graph_state.citations],
+        "grounded": contract["grounded"],
+        "abstained": contract["abstained"],
+        "verification_mode": contract["verification_mode"],
+        "confidence": contract["confidence"],
+        "citations": contract["citations"],
         "bin_ids_used": [str(item) for item in graph_state.bin_ids_used],
         "provider_metadata": _build_provider_metadata(graph_state, thinking_steps=thinking_steps),
         "prompt_versions": {str(key): str(value) for key, value in graph_state.prompt_versions.items()},
@@ -195,11 +212,26 @@ def _legacy_chat_turn_response(assistant: ChatMessage) -> ChatTurnResponse:
     provider_metadata = assistant.provider_metadata if isinstance(assistant.provider_metadata, dict) else {}
     prompt_versions = assistant.prompt_versions if isinstance(assistant.prompt_versions, dict) else {}
 
+    grounded = bool(
+        provider_metadata.get(
+            "grounded",
+            retrieval_mode == RetrievalMode.GROUNDED.value and not provider_metadata.get("grounding_unverified"),
+        )
+    )
+    abstained = bool(provider_metadata.get("abstained", False))
+    verification_mode = str(provider_metadata.get("verification_mode") or "balanced")
+    raw_conf = provider_metadata.get("confidence")
+    confidence = float(raw_conf) if isinstance(raw_conf, (int, float)) else (0.0 if abstained else 0.5)
+
     return ChatTurnResponse(
         message_id=assistant.id,
         session_id=assistant.session_id,
         content=assistant.content,
         retrieval_mode=retrieval_mode,
+        grounded=grounded,
+        abstained=abstained,
+        verification_mode=verification_mode,
+        confidence=confidence,
         citations=[dict(item) for item in citations_payload if isinstance(item, dict)],
         bin_ids_used=assistant.bin_ids_used,
         provider_metadata=provider_metadata,

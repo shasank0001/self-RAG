@@ -25,6 +25,7 @@ from app.pipeline.state import (
     SelectedBin,
     VerificationMode,
 )
+from app.pipeline.utils import compute_grounding_contract
 from app.services.authorization import list_accessible_bin_ids, require_session_owner, validate_session_bins
 from app.services.usage_rollups import upsert_usage_rollup
 
@@ -87,14 +88,21 @@ def _provider_metadata(
     *,
     thinking_steps: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    metadata = {
+    contract = compute_grounding_contract(graph_state)
+    metadata: dict[str, Any] = {
         "chosen_provider": graph_state.chosen_provider,
         "chosen_model": graph_state.chosen_model,
-        "verification_mode": graph_state.verification_mode,
-        "abstained": graph_state.abstained,
+        "grounded": contract["grounded"],
+        "abstained": contract["abstained"],
+        "verification_mode": contract["verification_mode"],
+        "confidence": contract["confidence"],
+        "citation_pruned": graph_state.citation_pruned,
+        "used_citation_indices": list(graph_state.used_citation_indices),
         "provider_trace": [item.model_dump(mode="json") for item in graph_state.provider_trace],
         "edge_transitions": graph_state.edge_transitions,
     }
+    if "hallucination_grader:retry_cap_reached" in graph_state.edge_transitions:
+        metadata["grounding_unverified"] = True
     if thinking_steps:
         metadata["thinking_steps"] = [dict(item) for item in thinking_steps]
     return metadata

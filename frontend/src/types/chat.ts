@@ -1,5 +1,7 @@
 export type RetrievalMode = "grounded" | "parametric";
 
+export type VerificationMode = "fast" | "balanced" | "strict";
+
 export type RetrievalSourceType = "upload" | "text" | "web" | "notion" | "gdrive";
 
 export type RetrievalFilters = {
@@ -52,6 +54,7 @@ export type Citation = {
   chunk_excerpt: string;
   bin_title: string;
   chunk_id: string;
+  citation_index?: number | null;
   score?: number | null;
   bin_id?: string | null;
   item_id?: string | null;
@@ -152,6 +155,10 @@ export type StreamDonePayload = {
   session_id: string;
   content: string;
   retrieval_mode: RetrievalMode;
+  grounded?: boolean;
+  abstained?: boolean;
+  verification_mode?: VerificationMode;
+  confidence?: number;
   citations: Citation[];
   bin_ids_used: string[];
   provider_metadata: Record<string, unknown>;

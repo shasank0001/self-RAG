@@ -366,6 +366,7 @@ async def execute_mcp_tool(
                 "verification_mode": verification_mode or "balanced",
                 "grounded": False,
                 "abstained": verification_mode == "strict",
+                "confidence": 0.0,
                 "citations": [],
                 "bin_ids_used": [],
                 "error": None,

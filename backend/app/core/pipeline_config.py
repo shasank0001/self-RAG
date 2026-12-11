@@ -138,8 +138,8 @@ class PromptConfig(BaseModel):
             ),
             "answer_generator": PromptNodeConfig(
                 id="answer_generator",
-                version="v1",
-                path="templates/answer_generator/v1.txt",
+                version="v2",
+                path="templates/answer_generator/v2.txt",
             ),
             "answer_generator_parametric": PromptNodeConfig(
                 id="answer_generator_parametric",

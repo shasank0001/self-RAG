@@ -17,7 +17,8 @@ export function CitationPanel({
     <section className="citation-panel">
       <h4>Sources</h4>
       <div className="citation-list">
-        {citations.map((citation) => {
+        {citations.map((citation, index) => {
+          const displayIndex = citation.citation_index ?? index + 1;
           const canInspect = Boolean(
             onInspectCitation && citation.bin_id && citation.item_id,
           );
@@ -28,6 +29,7 @@ export function CitationPanel({
             >
               <div className="citation-item-header">
                 <p className="citation-meta">
+                  <span className="citation-index-badge">[{displayIndex}]</span>{" "}
                   {citation.bin_title} · {citation.item_name}
                   {citation.version ? ` · v${citation.version}` : ""}
                 </p>

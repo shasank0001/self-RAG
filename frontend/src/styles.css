@@ -572,6 +572,109 @@ body {
   color: #374151;
 }
 
+.verification-badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0.22rem 0.58rem;
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+
+.verification-badge.is-verified {
+  background: #e3f5ec;
+  color: #166534;
+}
+
+.verification-badge.is-unverified {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.verification-badge.is-abstained {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.inline-citation-wrap {
+  vertical-align: super;
+  font-size: 0.72em;
+  line-height: 1;
+  margin-left: 0.14rem;
+}
+
+.inline-citation {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.08rem 0.34rem;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  background: color-mix(in srgb, var(--accent-soft) 65%, #ffffff 35%);
+  color: var(--accent);
+  font-size: 0.85em;
+  font-weight: 700;
+  cursor: pointer;
+  line-height: 1.25;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.inline-citation:hover,
+.inline-citation:focus-visible {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  outline: none;
+}
+
+.inline-citation.is-static {
+  cursor: default;
+}
+
+.citation-index-badge {
+  display: inline-block;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.verification-mode-selector {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.15rem;
+  background: #f5f7f9;
+  margin-right: auto;
+  gap: 0.15rem;
+}
+
+.verification-mode-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.3rem 0.62rem;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.verification-mode-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.verification-mode-btn.is-active {
+  background: #ffffff;
+  color: var(--accent);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.verification-mode-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .citation-panel {
   margin-top: 1rem;
   border-top: 1px dashed var(--border);

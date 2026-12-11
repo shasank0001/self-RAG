@@ -11,7 +11,7 @@ def test_prompt_registry_loads_versions_and_templates() -> None:
 
     assert decision_prompt.version == "v2"
     assert "decision" in decision_prompt.template
-    assert answer_prompt.version == "v1"
+    assert answer_prompt.version == "v2"
     assert "grounded answer generator" in answer_prompt.template
 
 
