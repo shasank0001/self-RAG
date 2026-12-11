@@ -221,7 +221,7 @@ async def check_and_record_api_key_usage(
     api_key = await session.scalar(
         select(ApiKey).where(ApiKey.id == principal.api_key_id).with_for_update()
     )
-    if api_key is None:
+    if not isinstance(api_key, ApiKey):
         return
 
     window_date = today or datetime.now(UTC).date()

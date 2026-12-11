@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.a2a.chat_delegation import execute_chat_peer_delegation, load_accessible_peer_for_chat
 from app.auth.principal import (
     Principal,
     check_and_record_api_key_usage,
@@ -16,6 +17,7 @@ from app.auth.principal import (
     resolve_principal_bins,
 )
 from app.core.errors import BadRequestError, ForbiddenError, UpstreamError
+from app.models.a2a import A2APeer
 from app.models.bin import Bin
 from app.models.item import Item
 from app.models.user import User
@@ -24,6 +26,7 @@ from app.pipeline.nodes.retrieval import retrieval_node
 from app.pipeline.state import GraphState, SelectedBin, VerificationMode
 from app.router.embedding_router import EmbeddingAlignmentError
 from app.router.llm_router import RouterCallError
+from app.services.authorization import require_workspace_member
 from app.services.documents import get_document_preview, update_document_text_version
 from app.services.ingestion.errors import ExternalDependencyError
 from app.services.ingestion.service import queue_text_ingestion
@@ -200,6 +203,57 @@ MCP_WRITE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+MCP_A2A_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "list_agents",
+        "description": "List accessible registered A2A peer agents available for delegation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_disabled": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include disabled A2A peers in the listing.",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+        },
+    },
+    {
+        "name": "delegate_to_agent",
+        "description": "Delegate a prompt to a registered A2A peer agent with policy, approval, RBAC, and SSRF guardrails.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "peer_id": {"type": "string", "description": "Registered A2A peer UUID."},
+                "prompt": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 8000,
+                    "description": "Task prompt to send to the remote A2A agent.",
+                },
+                "approved": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Explicit approval flag required when the peer enforces human/caller approval.",
+                },
+            },
+            "required": ["peer_id", "prompt"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+        },
+    },
+]
+
 MCP_RESOURCE_TEMPLATES: list[dict[str, Any]] = [
     {
         "uriTemplate": "atlas://bins/{bin_id}/docs/{item_id}",
@@ -243,6 +297,8 @@ def get_mcp_tools_for_principal(principal: Principal) -> list[dict[str, Any]]:
         tools.extend(MCP_TOOL_DEFINITIONS)
     if principal.has_scope("write"):
         tools.extend(MCP_WRITE_TOOL_DEFINITIONS)
+    if principal.has_scope("a2a:delegate"):
+        tools.extend(MCP_A2A_TOOL_DEFINITIONS)
     return tools
 
 
@@ -558,6 +614,12 @@ async def execute_mcp_tool(
     elif tool_name in {"ingest_text", "append_document"}:
         if not principal.has_scope("write"):
             raise ForbiddenError(code="scope_denied", message="Principal lacks 'write' scope for mutating MCP tools")
+    elif tool_name in {"list_agents", "delegate_to_agent"}:
+        if not principal.has_scope("a2a:delegate"):
+            raise ForbiddenError(
+                code="scope_denied",
+                message="Principal lacks 'a2a:delegate' scope for A2A peer delegation tools",
+            )
     else:
         raise BadRequestError(code="unknown_mcp_tool", message=f"Unknown MCP tool: {tool_name}")
 
@@ -820,6 +882,108 @@ async def execute_mcp_tool(
             "version": queued.item.current_version or 1,
             "mode": mode,
             "change_note": queued.item.change_note,
+        }
+
+    if tool_name == "list_agents":
+        include_disabled = bool(args.get("include_disabled", False))
+        if principal.workspace_id is not None:
+            await require_workspace_member(session, principal.workspace_id, principal.user_id)
+            stmt = select(A2APeer).where(A2APeer.workspace_id == principal.workspace_id)
+        else:
+            stmt = select(A2APeer).where(
+                A2APeer.workspace_id.is_(None),
+                A2APeer.created_by == principal.user_id,
+            )
+        if not include_disabled:
+            stmt = stmt.where(A2APeer.enabled.is_(True))
+        peers = list(await session.scalars(stmt.order_by(A2APeer.created_at.desc()).limit(100)))
+        _record_mcp_audit(
+            session,
+            principal=principal,
+            tool_name=tool_name,
+            bin_count=0,
+            action="mcp.list_agents",
+            peer_count=len(peers),
+        )
+        if principal.workspace_id is not None:
+            await session.commit()
+        return {
+            "agents": [
+                {
+                    "id": str(peer.id),
+                    "name": peer.name,
+                    "enabled": peer.enabled,
+                    "require_approval": peer.require_approval,
+                    "capabilities": dict(peer.capabilities_json or {}),
+                    "skills": list(peer.skills_json or []),
+                }
+                for peer in peers
+            ]
+        }
+
+    if tool_name == "delegate_to_agent":
+        peer_id = _parse_uuid(args.get("peer_id"), field_name="peer_id")
+        prompt = str(args.get("prompt") or "").strip()
+        if not prompt:
+            raise BadRequestError(code="invalid_mcp_argument", message="'prompt' is required and must not be empty")
+        if len(prompt) > 8000:
+            raise BadRequestError(code="invalid_mcp_argument", message="'prompt' must be 8000 characters or fewer")
+        approved = bool(args.get("approved", False))
+
+        peer = await load_accessible_peer_for_chat(
+            session,
+            peer_id=peer_id,
+            user_id=principal.user_id,
+            workspace_id=principal.workspace_id,
+        )
+        if peer.require_approval and not approved:
+            _record_mcp_audit(
+                session,
+                principal=principal,
+                tool_name=tool_name,
+                bin_count=0,
+                action="mcp.delegate_to_agent_blocked",
+                peer_id=str(peer.id),
+                peer_name=peer.name,
+                reason="approval_required",
+            )
+            if principal.workspace_id is not None:
+                await session.commit()
+            return {
+                "peer_id": str(peer.id),
+                "peer_name": peer.name,
+                "status": "approval_required",
+                "code": "approval_required",
+                "require_approval": True,
+                "error": f"Delegation to A2A peer '{peer.name}' requires explicit approval (pass approved=true).",
+            }
+
+        outcome = await execute_chat_peer_delegation(
+            session,
+            peer=peer,
+            user_id=principal.user_id,
+            workspace_id=principal.workspace_id,
+            prompt=prompt,
+        )
+        _record_mcp_audit(
+            session,
+            principal=principal,
+            tool_name=tool_name,
+            bin_count=0,
+            action="mcp.delegate_to_agent",
+            peer_id=str(peer.id),
+            peer_name=peer.name,
+            status=outcome.status,
+        )
+        if principal.workspace_id is not None:
+            await session.commit()
+        return {
+            "peer_id": str(outcome.peer_id),
+            "peer_name": outcome.peer_name,
+            "status": outcome.status,
+            "text": outcome.text,
+            "summary": outcome.summary,
+            "error": outcome.error_message,
         }
 
     raise BadRequestError(code="unknown_mcp_tool", message=f"Unknown MCP tool: {tool_name}")

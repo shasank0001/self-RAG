@@ -1,27 +1,36 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import UTC, datetime
 from typing import Any, AsyncIterator
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Depends, Header, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.principal import Principal, get_current_principal, resolve_principal_bins
+from app.auth.principal import (
+    Principal,
+    check_and_record_api_key_usage,
+    get_current_principal,
+    resolve_principal_bins,
+    resolve_principal_from_bearer,
+)
 from app.core.config import get_settings
-from app.core.errors import AppError, BadRequestError, ForbiddenError
+from app.core.errors import AppError, BadRequestError, ForbiddenError, UnauthorizedError
 from app.db.session import get_db_session
 from app.mcp.tools import _to_selected_bins
 from app.models.a2a import A2ATask
+from app.models.bin import Bin
 from app.pipeline.graph import build_graph_runtime, invoke_knowledge_search, stream_self_rag_graph
 from app.pipeline.state import GraphState, VerificationMode
 from app.pipeline.utils import compute_grounding_contract
+from app.router.llm_router import ProviderMessage
 from app.services.retrieval.filters import RetrievalFilters
 from app.services.workspaces import audit
 
@@ -29,15 +38,110 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["a2a"])
 
+# Track live in-flight A2A task coroutines so `tasks/cancel` cancels execution immediately
+# and prevents race conditions where a finished coroutine overwrites `canceled` -> `completed`.
+_ACTIVE_A2A_TASKS: dict[UUID, asyncio.Task[Any]] = {}
+_CANCELED_A2A_TASKS: set[UUID] = set()
+_MAX_CANCELED_TOMBSTONES = 4096
+_CONTEXT_HISTORY_TURNS = 4
 
-def build_agent_card() -> dict[str, Any]:
+
+def _mark_task_canceled(task_id: UUID) -> bool:
+    if len(_CANCELED_A2A_TASKS) >= _MAX_CANCELED_TOMBSTONES:
+        _CANCELED_A2A_TASKS.clear()
+    _CANCELED_A2A_TASKS.add(task_id)
+    active = _ACTIVE_A2A_TASKS.get(task_id)
+    if active is not None and not active.done():
+        active.cancel()
+        return True
+    return False
+
+
+async def _is_task_canceled(session: AsyncSession, task_id: UUID) -> bool:
+    if task_id in _CANCELED_A2A_TASKS:
+        return True
+    if hasattr(session, "scalar"):
+        state = await session.scalar(select(A2ATask.state).where(A2ATask.id == task_id))
+        if isinstance(state, str) and state == "canceled":
+            return True
+    return False
+
+
+async def _load_context_history(
+    session: AsyncSession,
+    *,
+    principal: Principal,
+    context_id: str,
+    limit: int = _CONTEXT_HISTORY_TURNS,
+) -> list[ProviderMessage]:
+    if not hasattr(session, "scalars"):
+        return []
+    ws_clause = (
+        A2ATask.workspace_id == principal.workspace_id
+        if principal.workspace_id is not None
+        else A2ATask.workspace_id.is_(None)
+    )
+    rows = list(
+        await session.scalars(
+            select(A2ATask)
+            .where(
+                A2ATask.user_id == principal.user_id,
+                ws_clause,
+                A2ATask.context_id == context_id,
+                A2ATask.state == "completed",
+            )
+            .order_by(A2ATask.created_at.desc())
+            .limit(limit)
+        )
+    )
+    history: list[ProviderMessage] = []
+    for prior in reversed(rows):
+        if prior.input_text:
+            history.append(ProviderMessage(role="user", content=prior.input_text))
+        answer = str((prior.result_json or {}).get("answer") or "").strip()
+        if answer:
+            history.append(ProviderMessage(role="assistant", content=answer))
+    return history
+
+
+def build_agent_card(accessible_bins: list[Bin] | None = None) -> dict[str, Any]:
     settings = get_settings()
     base = settings.api_base_url.rstrip("/")
     a2a_url = f"{base}/a2a"
+    skills: list[dict[str, Any]] = [
+        {
+            "id": "knowledge_qa",
+            "name": "Grounded Knowledge Q&A",
+            "description": "Answer engineering and documentation questions grounded in authorized bins with source citations.",
+            "tags": ["rag", "citations", "knowledge-base"],
+            "inputModes": ["text/plain"],
+            "outputModes": ["text/plain", "application/json"],
+        },
+        {
+            "id": "knowledge_search",
+            "name": "Hybrid Knowledge Search",
+            "description": "Search authorized bins using dense + BM25 hybrid retrieval and cross-reranking.",
+            "tags": ["search", "hybrid", "pgvector"],
+            "inputModes": ["text/plain"],
+            "outputModes": ["application/json"],
+        },
+    ]
+    if accessible_bins:
+        for b in accessible_bins:
+            skills.append(
+                {
+                    "id": f"bin:{b.id}",
+                    "name": b.title,
+                    "description": (b.description or f"Query grounded knowledge in bin '{b.title}'."),
+                    "tags": ["bin", "rag", "grounded"],
+                    "inputModes": ["text/plain"],
+                    "outputModes": ["text/plain", "application/json"],
+                }
+            )
     return {
         "name": "Self-RAG Knowledge OS",
         "description": "Grounded, citation-backed engineering knowledge agent with hybrid search and bin-level RBAC.",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "url": a2a_url,
         "supportedInterfaces": [
             {
@@ -57,35 +161,36 @@ def build_agent_card() -> dict[str, Any]:
             "bearerAuth": {
                 "type": "http",
                 "scheme": "bearer",
-                "bearerFormat": "API Key (srk_...) or Clerk JWT",
+                "bearerFormat": "API Key (srk_...) or JWT",
             }
         },
         "security": [{"bearerAuth": []}],
-        "skills": [
-            {
-                "id": "knowledge_qa",
-                "name": "Grounded Knowledge Q&A",
-                "description": "Answer engineering and documentation questions grounded in authorized bins with source citations.",
-                "tags": ["rag", "citations", "knowledge-base"],
-                "inputModes": ["text/plain"],
-                "outputModes": ["text/plain", "application/json"],
-            },
-            {
-                "id": "knowledge_search",
-                "name": "Hybrid Knowledge Search",
-                "description": "Search authorized bins using dense + BM25 hybrid retrieval and cross-reranking.",
-                "tags": ["search", "hybrid", "pgvector"],
-                "inputModes": ["text/plain"],
-                "outputModes": ["application/json"],
-            },
-        ],
+        "skills": skills,
     }
 
 
 @router.get("/.well-known/agent.json")
 @router.get("/.well-known/agent-card.json")
-async def get_agent_card() -> JSONResponse:
-    return JSONResponse(content=build_agent_card())
+async def get_agent_card(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+    workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
+) -> JSONResponse:
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if not auth_header:
+        return JSONResponse(content=build_agent_card())
+
+    parts = auth_header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise UnauthorizedError(code="invalid_auth_header", message="Expected Bearer authorization header")
+
+    principal = await resolve_principal_from_bearer(
+        session,
+        raw_token=parts[1].strip(),
+        workspace_id_header=workspace_id,
+    )
+    bins = await resolve_principal_bins(session, principal) if principal.has_scope("read") else []
+    return JSONResponse(content=build_agent_card(accessible_bins=bins))
 
 
 def _jsonrpc_ok(req_id: Any, result: dict[str, Any]) -> JSONResponse:
@@ -220,10 +325,17 @@ async def _execute_a2a_message(
     requested_bin_ids = _extract_optional_bin_ids(metadata)
     filters = _extract_optional_filters(metadata)
     verification_mode = _extract_optional_verification_mode(metadata)
-    context_id = str(params.get("contextId") or metadata.get("context_id") or uuid4().hex)[:128]
+    explicit_context = params.get("contextId") or metadata.get("context_id")
+    context_id = str(explicit_context or uuid4().hex)[:128]
 
+    await check_and_record_api_key_usage(session, principal)
     bins = await resolve_principal_bins(session, principal, requested_bin_ids=requested_bin_ids)
     selected_bins = _to_selected_bins(bins)
+    history = (
+        await _load_context_history(session, principal=principal, context_id=context_id)
+        if explicit_context
+        else []
+    )
 
     task = A2ATask(
         id=uuid4(),
@@ -239,6 +351,7 @@ async def _execute_a2a_message(
     # across network I/O and in-flight tasks are visible to tasks/get and tasks/cancel.
     await session.commit()
 
+    estimated_cost = 0.0
     try:
         if not selected_bins:
             search_result: dict[str, Any] = {
@@ -262,24 +375,43 @@ async def _execute_a2a_message(
             }
             if verification_mode is not None:
                 invoke_kwargs["verification_mode"] = verification_mode
-            search_result = await invoke_knowledge_search(**invoke_kwargs)
+            if history:
+                invoke_kwargs["conversation_history"] = history
 
-        if search_result.get("error"):
+            exec_task = asyncio.create_task(invoke_knowledge_search(**invoke_kwargs))
+            _ACTIVE_A2A_TASKS[task.id] = exec_task
+            search_result = await exec_task
+            estimated_cost = float(search_result.get("estimated_cost_usd") or 0.0)
+
+        if await _is_task_canceled(session, task.id):
+            task.state = "canceled"
+        elif search_result.get("error"):
             task.state = "failed"
             task.error_message = str(search_result["error"].get("message") or "Self-RAG execution failed.")
             task.result_json = jsonable_encoder(search_result)
         else:
             task.state = "completed"
             task.result_json = jsonable_encoder(search_result)
+    except asyncio.CancelledError:
+        task.state = "canceled"
     except AppError as exc:
-        task.state = "failed"
-        task.error_message = exc.message
+        if await _is_task_canceled(session, task.id):
+            task.state = "canceled"
+        else:
+            task.state = "failed"
+            task.error_message = exc.message
     except Exception:  # noqa: BLE001
-        logger.exception("Unexpected error during inbound A2A execution")
-        task.state = "failed"
-        task.error_message = "Internal error executing A2A task."
+        if await _is_task_canceled(session, task.id):
+            task.state = "canceled"
+        else:
+            logger.exception("Unexpected error during inbound A2A execution")
+            task.state = "failed"
+            task.error_message = "Internal error executing A2A task."
+    finally:
+        _ACTIVE_A2A_TASKS.pop(task.id, None)
+        _CANCELED_A2A_TASKS.discard(task.id)
 
-    if principal.workspace_id is not None:
+    if principal.workspace_id is not None and task.state != "canceled":
         audit(
             session,
             principal.workspace_id,
@@ -292,6 +424,13 @@ async def _execute_a2a_message(
             bin_count=len(selected_bins),
         )
     await session.commit()
+    if estimated_cost > 0:
+        await check_and_record_api_key_usage(
+            session,
+            principal,
+            increment_request=False,
+            estimated_cost_usd=estimated_cost,
+        )
     return task
 
 
@@ -324,6 +463,8 @@ async def a2a_endpoint(
             task = await _execute_a2a_message(session, principal=principal, params=params)
             return _jsonrpc_ok(req_id, _format_a2a_task(task))
         except AppError as exc:
+            if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                return _jsonrpc_err(req_id, code=-32029, message=exc.message, http_status=429)
             code = -32602 if exc.code == "invalid_a2a_params" else -32000
             return _jsonrpc_err(req_id, code=code, message=exc.message)
 
@@ -337,9 +478,18 @@ async def a2a_endpoint(
             requested_bin_ids = _extract_optional_bin_ids(metadata)
             filters = _extract_optional_filters(metadata)
             verification_mode = _extract_optional_verification_mode(metadata)
-            context_id = str(params.get("contextId") or metadata.get("context_id") or uuid4().hex)[:128]
+            explicit_context = params.get("contextId") or metadata.get("context_id")
+            context_id = str(explicit_context or uuid4().hex)[:128]
+            await check_and_record_api_key_usage(session, principal)
             bins = await resolve_principal_bins(session, principal, requested_bin_ids=requested_bin_ids)
+            history = (
+                await _load_context_history(session, principal=principal, context_id=context_id)
+                if explicit_context
+                else []
+            )
         except AppError as exc:
+            if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                return _jsonrpc_err(req_id, code=-32029, message=exc.message, http_status=429)
             code = -32602 if exc.code == "invalid_a2a_params" else -32000
             return _jsonrpc_err(req_id, code=code, message=exc.message)
 
@@ -358,6 +508,10 @@ async def a2a_endpoint(
 
         async def event_stream() -> AsyncIterator[str]:
             task_id_str = str(task.id)
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                _ACTIVE_A2A_TASKS[task.id] = current_task
+
             working_evt = {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -372,6 +526,7 @@ async def a2a_endpoint(
             yield f"data: {json.dumps(working_evt)}\n\n"
 
             live_streamed_tokens = False
+            estimated_cost = 0.0
 
             try:
                 if not selected_bins:
@@ -398,8 +553,12 @@ async def a2a_endpoint(
                         stream_kwargs["retrieval_filters"] = filters
                     if verification_mode is not None:
                         stream_kwargs["verification_mode"] = verification_mode
+                    if history:
+                        stream_kwargs["conversation_history"] = history
 
                     async for mode, data in stream_self_rag_graph(**stream_kwargs):
+                        if task.id in _CANCELED_A2A_TASKS:
+                            raise asyncio.CancelledError()
                         if mode == "values" and isinstance(data, dict):
                             last_values = data
                         elif mode == "custom" and isinstance(data, dict) and data.get("type") == "draft_reset":
@@ -449,6 +608,7 @@ async def a2a_endpoint(
                     try:
                         validated_state = GraphState.model_validate(final_state)
                         contract = compute_grounding_contract(validated_state)
+                        estimated_cost = validated_state.total_estimated_cost_usd
                     except Exception:  # noqa: BLE001
                         logger.warning(
                             "Failed validating streamed A2A graph state for grounding contract; using conservative fallback",
@@ -471,22 +631,35 @@ async def a2a_endpoint(
                         "error": final_state.get("error"),
                     }
 
-                if search_result.get("error"):
+                if await _is_task_canceled(session, task.id):
+                    task.state = "canceled"
+                elif search_result.get("error"):
                     task.state = "failed"
                     task.error_message = str(search_result["error"].get("message") or "Self-RAG execution failed.")
                     task.result_json = jsonable_encoder(search_result)
                 else:
                     task.state = "completed"
                     task.result_json = jsonable_encoder(search_result)
+            except asyncio.CancelledError:
+                task.state = "canceled"
             except AppError as exc:
-                task.state = "failed"
-                task.error_message = exc.message
+                if await _is_task_canceled(session, task.id):
+                    task.state = "canceled"
+                else:
+                    task.state = "failed"
+                    task.error_message = exc.message
             except Exception:  # noqa: BLE001
-                logger.exception("Unexpected error during streaming A2A execution")
-                task.state = "failed"
-                task.error_message = "Internal error executing A2A task."
+                if await _is_task_canceled(session, task.id):
+                    task.state = "canceled"
+                else:
+                    logger.exception("Unexpected error during streaming A2A execution")
+                    task.state = "failed"
+                    task.error_message = "Internal error executing A2A task."
+            finally:
+                _ACTIVE_A2A_TASKS.pop(task.id, None)
+                _CANCELED_A2A_TASKS.discard(task.id)
 
-            if principal.workspace_id is not None:
+            if principal.workspace_id is not None and task.state != "canceled":
                 audit(
                     session,
                     principal.workspace_id,
@@ -499,26 +672,34 @@ async def a2a_endpoint(
                     bin_count=len(selected_bins),
                 )
             await session.commit()
+            if estimated_cost > 0:
+                await check_and_record_api_key_usage(
+                    session,
+                    principal,
+                    increment_request=False,
+                    estimated_cost_usd=estimated_cost,
+                )
 
             formatted = jsonable_encoder(_format_a2a_task(task))
-            for artifact in formatted.get("artifacts", []):
-                if live_streamed_tokens:
-                    # Text answer was already streamed as token deltas; still emit structured data/citations.
-                    data_parts = [p for p in artifact.get("parts", []) if isinstance(p, dict) and p.get("kind") != "text"]
-                    if not data_parts:
-                        continue
-                    artifact = {**artifact, "parts": data_parts}
-                art_evt = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "kind": "artifact-update",
-                        "taskId": formatted["id"],
-                        "contextId": formatted["contextId"],
-                        "artifact": artifact,
-                    },
-                }
-                yield f"data: {json.dumps(art_evt)}\n\n"
+            if task.state != "canceled":
+                for artifact in formatted.get("artifacts", []):
+                    if live_streamed_tokens:
+                        # Text answer was already streamed as token deltas; still emit structured data/citations.
+                        data_parts = [p for p in artifact.get("parts", []) if isinstance(p, dict) and p.get("kind") != "text"]
+                        if not data_parts:
+                            continue
+                        artifact = {**artifact, "parts": data_parts}
+                    art_evt = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "kind": "artifact-update",
+                            "taskId": formatted["id"],
+                            "contextId": formatted["contextId"],
+                            "artifact": artifact,
+                        },
+                    }
+                    yield f"data: {json.dumps(art_evt)}\n\n"
 
             final_evt = {
                 "jsonrpc": "2.0",
@@ -585,6 +766,7 @@ async def a2a_endpoint(
                 return _jsonrpc_err(req_id, code=-32001, message="Task not found.")
 
         if method == "tasks/cancel" and task.state not in {"completed", "failed", "canceled"}:
+            _mark_task_canceled(task.id)
             task.state = "canceled"
             if principal.workspace_id is not None:
                 audit(
