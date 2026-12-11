@@ -333,6 +333,23 @@ async def update_document_text_version(
     if item is None:
         raise NotFoundError(message="Document not found")
 
+    if (
+        item.source_type == ItemSourceType.UPLOAD
+        and item.storage_path
+        and not (item.media_type or "").lower().startswith("text/")
+    ):
+        raise BadRequestError(
+            code="append_unsupported_for_binary",
+            message="Appending text is only supported for text/markdown documents, not binary uploaded files.",
+        )
+
+    max_text_bytes = max(512_000, int(resolved.upload_max_mb) * 1024 * 1024)
+    if len(cleaned.encode("utf-8")) > max_text_bytes:
+        raise BadRequestError(
+            code="text_too_large",
+            message=f"Text payload exceeds maximum size limit ({max_text_bytes} bytes).",
+        )
+
     if mode == "append":
         existing = (item.raw_text or "").strip()
         if not existing:
@@ -351,6 +368,12 @@ async def update_document_text_version(
         combined_text = f"{existing}\n\n{cleaned}" if existing else cleaned
     else:
         combined_text = cleaned
+
+    if len(combined_text.encode("utf-8")) > max_text_bytes:
+        raise BadRequestError(
+            code="text_too_large",
+            message=f"Combined document text exceeds maximum size limit ({max_text_bytes} bytes).",
+        )
 
     next_version = (item.current_version or 1) + 1
     normalized_note = change_note.strip()[:500] if change_note and change_note.strip() else None

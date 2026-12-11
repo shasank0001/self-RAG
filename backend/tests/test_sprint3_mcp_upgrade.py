@@ -478,3 +478,7 @@ def test_mcp_write_tools_scope_gate_and_budget_enforcement(monkeypatch) -> None:
 
         assert [a.action for a in audits] == ["mcp.ingest_text", "mcp.append_document", "mcp.tool_called"]
         assert len(dispatched) == 2
+
+        # DELETE /mcp enforces Origin validation just like POST / GET.
+        bad_origin_delete = client.delete("/mcp", headers={"Origin": "https://evil.example.com"})
+        assert bad_origin_delete.status_code == 403

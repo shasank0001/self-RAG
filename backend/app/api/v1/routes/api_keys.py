@@ -190,11 +190,14 @@ async def create_api_key(
 ) -> ApiKeyCreatedResponse:
     unique_scopes = sorted(set(payload.scopes)) or ["read"]
     requests_write_scope = "write" in unique_scopes
+    requests_delegate_scope = "a2a:delegate" in unique_scopes
 
     if workspace_id is not None:
         member = await require_workspace_member(session, workspace_id, current_user.id)
-        if requests_write_scope and member.role == "viewer":
-            raise ForbiddenError(message="Workspace viewers cannot create API keys with write scope")
+        if member.role == "viewer" and (requests_write_scope or requests_delegate_scope):
+            raise ForbiddenError(
+                message="Workspace viewers cannot create API keys with write or a2a:delegate scopes"
+            )
 
     normalized_bin_ids: list[str] | None = None
     if payload.allowed_bin_ids is not None:

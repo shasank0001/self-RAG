@@ -73,6 +73,8 @@ async def execute_chat_peer_delegation(
     workspace_id: UUID | None,
     prompt: str,
     settings: Settings | None = None,
+    source: str = "chat",
+    record_audit: bool = True,
 ) -> ChatDelegationOutcome:
     resolved = settings or get_settings()
     try:
@@ -90,10 +92,10 @@ async def execute_chat_peer_delegation(
             endpoint_url=endpoint,
             message=prompt,
             auth_header=auth_val,
-            metadata={"workspace_id": str(workspace_id) if workspace_id else None, "source": "chat"},
+            metadata={"workspace_id": str(workspace_id) if workspace_id else None, "source": source},
             settings=resolved,
         )
-        if workspace_id is not None:
+        if record_audit and workspace_id is not None:
             audit(
                 session,
                 workspace_id,
@@ -102,7 +104,7 @@ async def execute_chat_peer_delegation(
                 "a2a_peer",
                 peer.id,
                 remote_state=result["state"],
-                via="chat",
+                via=source,
             )
         await session.commit()
         text = str(result.get("text") or "").strip()

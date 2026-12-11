@@ -15,10 +15,10 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.principal import Principal, get_current_principal
+from app.auth.principal import Principal, get_current_principal, resolve_principal_from_bearer
 from app.core.config import get_settings
-from app.core.errors import AppError
-from app.db.session import get_db_session
+from app.core.errors import AppError, UnauthorizedError
+from app.db.session import SessionLocal, get_db_session
 from app.mcp.tools import (
     MCP_PROMPT_DEFINITIONS,
     MCP_RESOURCE_TEMPLATES,
@@ -58,6 +58,20 @@ _MCP_SESSIONS: OrderedDict[str, _McpSessionState] = OrderedDict()
 router = APIRouter(prefix="/mcp", tags=["mcp"])
 
 
+def _close_mcp_session_state(state: _McpSessionState) -> None:
+    """Close an MCP session and guarantee delivery of the None sentinel to any active SSE listener."""
+    state.closed = True
+    if state.queue.full():
+        try:
+            state.queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        state.queue.put_nowait(None)
+    except asyncio.QueueFull:
+        logger.debug("MCP session %s queue remained full while delivering close sentinel", state.session_id)
+
+
 def _evict_expired_sessions(now: float) -> None:
     expired = [
         sid
@@ -67,11 +81,7 @@ def _evict_expired_sessions(now: float) -> None:
     for sid in expired:
         state = _MCP_SESSIONS.pop(sid, None)
         if state is not None:
-            state.closed = True
-            try:
-                state.queue.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
+            _close_mcp_session_state(state)
 
 
 def _create_mcp_session(principal: Principal) -> _McpSessionState:
@@ -79,11 +89,7 @@ def _create_mcp_session(principal: Principal) -> _McpSessionState:
     _evict_expired_sessions(now)
     while len(_MCP_SESSIONS) >= _MAX_MCP_SESSIONS:
         _, oldest = _MCP_SESSIONS.popitem(last=False)
-        oldest.closed = True
-        try:
-            oldest.queue.put_nowait(None)
-        except asyncio.QueueFull:
-            pass
+        _close_mcp_session_state(oldest)
     session_id = uuid4().hex
     state = _McpSessionState(
         session_id=session_id,
@@ -173,15 +179,42 @@ def _is_allowed_mcp_origin(origin: str | None) -> bool:
     return normalized in allowed
 
 
+async def _resolve_short_lived_principal(
+    request: Request,
+    workspace_id_header: UUID | None,
+) -> Principal:
+    """Authenticate principal using a short-lived DB session so SSE streams never pin a pooled connection."""
+    override = request.app.dependency_overrides.get(get_current_principal)
+    if override is not None:
+        resolved = override()
+        return await resolved if asyncio.iscoroutine(resolved) else resolved
+
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if not auth_header.lower().startswith("bearer "):
+        raise UnauthorizedError(message="Missing bearer token or API key")
+    token = auth_header[7:].strip()
+    if not token:
+        raise UnauthorizedError(message="Missing bearer token or API key")
+
+    async with SessionLocal() as short_session:
+        return await resolve_principal_from_bearer(
+            short_session,
+            raw_token=token,
+            workspace_id_header=workspace_id_header,
+        )
+
+
 @router.get("")
 async def mcp_get_sse_stream(
     request: Request,
-    principal: Principal = Depends(get_current_principal),
     mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id"),
-    max_heartbeats: int | None = Query(default=None, ge=0, le=100),
+    workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
+    max_heartbeats: int | None = Query(default=None, ge=0, le=100, include_in_schema=False),
 ) -> Response:
     if not _is_allowed_mcp_origin(request.headers.get("origin")):
         return _jsonrpc_error(None, code=-32000, message="Forbidden: invalid Origin header", http_status=403)
+
+    principal = await _resolve_short_lived_principal(request, workspace_id)
 
     accept_header = (request.headers.get("accept") or "").lower()
     if "text/event-stream" not in accept_header:
@@ -232,20 +265,19 @@ async def mcp_get_sse_stream(
 
 @router.delete("", status_code=status.HTTP_204_NO_CONTENT)
 async def mcp_delete_session(
+    request: Request,
     principal: Principal = Depends(get_current_principal),
     mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id"),
 ) -> Response:
+    if not _is_allowed_mcp_origin(request.headers.get("origin")):
+        return _jsonrpc_error(None, code=-32000, message="Forbidden: invalid Origin header", http_status=403)
     if mcp_session_id is not None:
         state, error_response = _validate_mcp_session(mcp_session_id, principal)
         if error_response is not None:
             return error_response
         if state is not None:
-            state.closed = True
             _MCP_SESSIONS.pop(mcp_session_id, None)
-            try:
-                state.queue.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
+            _close_mcp_session_state(state)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

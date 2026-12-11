@@ -450,6 +450,8 @@ async def list_activity(
     agent_clause = or_(
         WorkspaceAuditEvent.action.like("mcp.%"),
         WorkspaceAuditEvent.action.like("a2a.%"),
+        WorkspaceAuditEvent.action.like("a2a_peer.%"),
+        WorkspaceAuditEvent.action.like("api_key.%"),
     )
     if actor_type == "agent":
         stmt = stmt.where(agent_clause)

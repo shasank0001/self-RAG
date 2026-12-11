@@ -102,7 +102,7 @@ async def test_a2a_real_task_cancellation_and_no_overwrite_race(monkeypatch) -> 
     # Even if coroutine finishes cleanly AFTER cancel tombstone is set, state stays "canceled".
     async def fast_invoke_that_finishes_during_cancel(**_kwargs):
         active_id = stored_tasks[-1].id
-        a2a_server._CANCELED_A2A_TASKS.add(active_id)
+        a2a_server._CANCELED_A2A_TASKS[active_id] = None
         return {"answer": "Late answer", "error": None}
 
     monkeypatch.setattr(a2a_server, "invoke_knowledge_search", fast_invoke_that_finishes_during_cancel)
@@ -362,7 +362,19 @@ def test_mcp_to_a2a_bridge_scope_gate_approval_and_delegation(monkeypatch) -> No
         assert peer_id == peer.id
         return peer
 
-    async def fake_execute_delegation(_session, *, peer, user_id, workspace_id, prompt, settings=None):
+    async def fake_execute_delegation(
+        _session,
+        *,
+        peer,
+        user_id,
+        workspace_id,
+        prompt,
+        settings=None,
+        source="chat",
+        record_audit=True,
+    ):
+        assert source == "mcp"
+        assert record_audit is False
         delegated_calls.append(prompt)
         return chat_delegation.ChatDelegationOutcome(
             peer_id=peer.id,
@@ -417,8 +429,8 @@ def test_mcp_to_a2a_bridge_scope_gate_approval_and_delegation(monkeypatch) -> No
         assert agents_data["agents"][0]["name"] == "Security Reviewer Agent"
         assert agents_data["agents"][0]["require_approval"] is True
 
-        # 4. delegate_to_agent without approved=True returns structured policy block (never forwards data).
-        blocked = client.post(
+        # 4. Autonomous API key CANNOT self-approve a peer with require_approval=True (even with approved=True).
+        blocked_self_approve = client.post(
             "/mcp",
             json={
                 "jsonrpc": "2.0",
@@ -426,15 +438,16 @@ def test_mcp_to_a2a_bridge_scope_gate_approval_and_delegation(monkeypatch) -> No
                 "method": "tools/call",
                 "params": {
                     "name": "delegate_to_agent",
-                    "arguments": {"peer_id": str(peer_id), "prompt": "Audit auth"},
+                    "arguments": {"peer_id": str(peer_id), "prompt": "Audit auth", "approved": True},
                 },
             },
         )
-        assert blocked.json()["result"]["isError"] is True
-        assert blocked.json()["result"]["structuredContent"]["code"] == "approval_required"
+        assert blocked_self_approve.json()["result"]["isError"] is True
+        assert blocked_self_approve.json()["result"]["structuredContent"]["code"] == "approval_required"
         assert delegated_calls == []
 
-        # 5. delegate_to_agent with approved=True executes delegation and audits.
+        # 5. Once peer is configured for autonomous delegation (require_approval=False), API key executes and audits.
+        peer.require_approval = False
         ok = client.post(
             "/mcp",
             json={
@@ -443,7 +456,7 @@ def test_mcp_to_a2a_bridge_scope_gate_approval_and_delegation(monkeypatch) -> No
                 "method": "tools/call",
                 "params": {
                     "name": "delegate_to_agent",
-                    "arguments": {"peer_id": str(peer_id), "prompt": "Audit auth", "approved": True},
+                    "arguments": {"peer_id": str(peer_id), "prompt": "Audit auth"},
                 },
             },
         )
@@ -457,3 +470,61 @@ def test_mcp_to_a2a_bridge_scope_gate_approval_and_delegation(monkeypatch) -> No
             "mcp.delegate_to_agent_blocked",
             "mcp.delegate_to_agent",
         ]
+
+
+@pytest.mark.asyncio
+async def test_a2a_context_history_filters_out_inaccessible_or_out_of_scope_bins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_id = uuid4()
+    allowed_bin = uuid4()
+    secret_bin = uuid4()
+    principal = Principal(
+        kind="api_key",
+        user_id=user_id,
+        workspace_id=None,
+        scopes=frozenset({"read"}),
+        allowed_bin_ids=frozenset({allowed_bin}),
+        api_key_id=uuid4(),
+        actor_label="api_key:srk_scoped",
+    )
+
+    t_allowed = A2ATask(
+        id=uuid4(),
+        user_id=user_id,
+        workspace_id=None,
+        context_id="ctx-shared",
+        state="completed",
+        input_text="Public question",
+        result_json={"answer": "Public answer", "bin_ids_used": [str(allowed_bin)]},
+        created_at=datetime.now(UTC),
+    )
+    t_secret = A2ATask(
+        id=uuid4(),
+        user_id=user_id,
+        workspace_id=None,
+        context_id="ctx-shared",
+        state="completed",
+        input_text="Secret HR question",
+        result_json={"answer": "Top secret salary data", "bin_ids_used": [str(secret_bin)]},
+        created_at=datetime.now(UTC),
+    )
+
+    class _FakeSession:
+        async def scalars(self, _stmt):
+            return [t_secret, t_allowed]
+
+    async def fake_accessible(_session, *, user_id, bin_ids, workspace_id=None):
+        return {allowed_bin, secret_bin}
+
+    monkeypatch.setattr(a2a_server, "list_accessible_bin_ids", fake_accessible)
+    history = await a2a_server._load_context_history(
+        _FakeSession(),  # type: ignore[arg-type]
+        principal=principal,
+        context_id="ctx-shared",
+    )
+    contents = [m.content for m in history]
+    assert "Public question" in contents
+    assert "Public answer" in contents
+    assert "Secret HR question" not in contents
+    assert "Top secret salary data" not in contents

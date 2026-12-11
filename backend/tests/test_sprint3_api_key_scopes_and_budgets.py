@@ -48,7 +48,7 @@ async def test_viewer_cannot_mint_write_api_key_and_readonly_bin_denied(monkeypa
 
     monkeypatch.setattr(api_key_routes, "require_workspace_member", viewer_member)
 
-    with pytest.raises(ForbiddenError, match="viewers cannot create API keys with write scope"):
+    with pytest.raises(ForbiddenError, match="viewers cannot create API keys with write"):
         await api_key_routes.create_api_key(
             payload=api_key_routes.ApiKeyCreateRequest(name="Write Attempt", scopes=["read", "write"]),
             current_user=user,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import json
 import logging
 from datetime import UTC, datetime
@@ -11,7 +12,7 @@ from fastapi import APIRouter, Depends, Header, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.principal import (
@@ -31,6 +32,7 @@ from app.pipeline.graph import build_graph_runtime, invoke_knowledge_search, str
 from app.pipeline.state import GraphState, VerificationMode
 from app.pipeline.utils import compute_grounding_contract
 from app.router.llm_router import ProviderMessage
+from app.services.authorization import list_accessible_bin_ids
 from app.services.retrieval.filters import RetrievalFilters
 from app.services.workspaces import audit
 
@@ -41,15 +43,16 @@ router = APIRouter(tags=["a2a"])
 # Track live in-flight A2A task coroutines so `tasks/cancel` cancels execution immediately
 # and prevents race conditions where a finished coroutine overwrites `canceled` -> `completed`.
 _ACTIVE_A2A_TASKS: dict[UUID, asyncio.Task[Any]] = {}
-_CANCELED_A2A_TASKS: set[UUID] = set()
+_CANCELED_A2A_TASKS: OrderedDict[UUID, None] = OrderedDict()
 _MAX_CANCELED_TOMBSTONES = 4096
 _CONTEXT_HISTORY_TURNS = 4
 
 
 def _mark_task_canceled(task_id: UUID) -> bool:
-    if len(_CANCELED_A2A_TASKS) >= _MAX_CANCELED_TOMBSTONES:
-        _CANCELED_A2A_TASKS.clear()
-    _CANCELED_A2A_TASKS.add(task_id)
+    while len(_CANCELED_A2A_TASKS) >= _MAX_CANCELED_TOMBSTONES:
+        _CANCELED_A2A_TASKS.popitem(last=False)
+    _CANCELED_A2A_TASKS[task_id] = None
+    _CANCELED_A2A_TASKS.move_to_end(task_id)
     active = _ACTIVE_A2A_TASKS.get(task_id)
     if active is not None and not active.done():
         active.cancel()
@@ -65,6 +68,42 @@ async def _is_task_canceled(session: AsyncSession, task_id: UUID) -> bool:
         if isinstance(state, str) and state == "canceled":
             return True
     return False
+
+
+async def _persist_a2a_terminal_state(
+    session: AsyncSession,
+    task: A2ATask,
+    *,
+    desired_state: str,
+    result_json: dict[str, Any] | None = None,
+    error_message: str | None = None,
+) -> str:
+    """Atomically persist terminal task state without overwriting a concurrent `canceled` status."""
+    if desired_state == "canceled" or await _is_task_canceled(session, task.id):
+        task.state = "canceled"
+        return "canceled"
+
+    if isinstance(session, AsyncSession):
+        update_values: dict[str, Any] = {"state": desired_state}
+        if result_json is not None:
+            update_values["result_json"] = result_json
+        if error_message is not None:
+            update_values["error_message"] = error_message
+        res = await session.execute(
+            update(A2ATask)
+            .where(A2ATask.id == task.id, A2ATask.state != "canceled")
+            .values(**update_values)
+        )
+        if getattr(res, "rowcount", 1) == 0:
+            task.state = "canceled"
+            return "canceled"
+
+    task.state = desired_state
+    if result_json is not None:
+        task.result_json = result_json
+    if error_message is not None:
+        task.error_message = error_message
+    return desired_state
 
 
 async def _load_context_history(
@@ -90,12 +129,55 @@ async def _load_context_history(
                 A2ATask.context_id == context_id,
                 A2ATask.state == "completed",
             )
-            .order_by(A2ATask.created_at.desc())
-            .limit(limit)
+            .order_by(A2ATask.created_at.desc(), A2ATask.id.desc())
+            .limit(limit * 2)
         )
     )
+    if not rows:
+        return []
+
+    # Collect all referenced bin UUIDs across candidate turns and verify live RBAC + API key scope
+    # so a bin-scoped key or revoked user can never pull prior answers from inaccessible bins.
+    referenced_bins: set[UUID] = set()
+    parsed_task_bins: dict[UUID, list[UUID]] = {}
+    for prior in rows:
+        raw_bins = (prior.result_json or {}).get("bin_ids_used") or []
+        task_bins: list[UUID] = []
+        valid_ids = True
+        for raw_bid in raw_bins:
+            try:
+                task_bins.append(UUID(str(raw_bid)))
+            except (ValueError, TypeError):
+                valid_ids = False
+                break
+        if not valid_ids:
+            parsed_task_bins[prior.id] = []
+            continue
+        parsed_task_bins[prior.id] = task_bins
+        referenced_bins.update(task_bins)
+
+    accessible_bins: set[UUID] = set()
+    if referenced_bins:
+        accessible_bins = await list_accessible_bin_ids(
+            session,
+            user_id=principal.user_id,
+            bin_ids=referenced_bins,
+            workspace_id=principal.workspace_id,
+        )
+
+    authorized_rows: list[A2ATask] = []
+    for prior in rows:
+        task_bins = parsed_task_bins.get(prior.id, [])
+        if principal.allowed_bin_ids is not None and any(bid not in principal.allowed_bin_ids for bid in task_bins):
+            continue
+        if any(bid not in accessible_bins for bid in task_bins):
+            continue
+        authorized_rows.append(prior)
+        if len(authorized_rows) >= limit:
+            break
+
     history: list[ProviderMessage] = []
-    for prior in reversed(rows):
+    for prior in reversed(authorized_rows):
         if prior.input_text:
             history.append(ProviderMessage(role="user", content=prior.input_text))
         answer = str((prior.result_json or {}).get("answer") or "").strip()
@@ -384,32 +466,48 @@ async def _execute_a2a_message(
             estimated_cost = float(search_result.get("estimated_cost_usd") or 0.0)
 
         if await _is_task_canceled(session, task.id):
-            task.state = "canceled"
+            await _persist_a2a_terminal_state(session, task, desired_state="canceled")
         elif search_result.get("error"):
-            task.state = "failed"
-            task.error_message = str(search_result["error"].get("message") or "Self-RAG execution failed.")
-            task.result_json = jsonable_encoder(search_result)
+            await _persist_a2a_terminal_state(
+                session,
+                task,
+                desired_state="failed",
+                result_json=jsonable_encoder(search_result),
+                error_message=str(search_result["error"].get("message") or "Self-RAG execution failed."),
+            )
         else:
-            task.state = "completed"
-            task.result_json = jsonable_encoder(search_result)
+            await _persist_a2a_terminal_state(
+                session,
+                task,
+                desired_state="completed",
+                result_json=jsonable_encoder(search_result),
+            )
     except asyncio.CancelledError:
         task.state = "canceled"
     except AppError as exc:
         if await _is_task_canceled(session, task.id):
             task.state = "canceled"
         else:
-            task.state = "failed"
-            task.error_message = exc.message
+            await _persist_a2a_terminal_state(
+                session,
+                task,
+                desired_state="failed",
+                error_message=exc.message,
+            )
     except Exception:  # noqa: BLE001
         if await _is_task_canceled(session, task.id):
             task.state = "canceled"
         else:
             logger.exception("Unexpected error during inbound A2A execution")
-            task.state = "failed"
-            task.error_message = "Internal error executing A2A task."
+            await _persist_a2a_terminal_state(
+                session,
+                task,
+                desired_state="failed",
+                error_message="Internal error executing A2A task.",
+            )
     finally:
         _ACTIVE_A2A_TASKS.pop(task.id, None)
-        _CANCELED_A2A_TASKS.discard(task.id)
+        _CANCELED_A2A_TASKS.pop(task.id, None)
 
     if principal.workspace_id is not None and task.state != "canceled":
         audit(
@@ -632,32 +730,48 @@ async def a2a_endpoint(
                     }
 
                 if await _is_task_canceled(session, task.id):
-                    task.state = "canceled"
+                    await _persist_a2a_terminal_state(session, task, desired_state="canceled")
                 elif search_result.get("error"):
-                    task.state = "failed"
-                    task.error_message = str(search_result["error"].get("message") or "Self-RAG execution failed.")
-                    task.result_json = jsonable_encoder(search_result)
+                    await _persist_a2a_terminal_state(
+                        session,
+                        task,
+                        desired_state="failed",
+                        result_json=jsonable_encoder(search_result),
+                        error_message=str(search_result["error"].get("message") or "Self-RAG execution failed."),
+                    )
                 else:
-                    task.state = "completed"
-                    task.result_json = jsonable_encoder(search_result)
+                    await _persist_a2a_terminal_state(
+                        session,
+                        task,
+                        desired_state="completed",
+                        result_json=jsonable_encoder(search_result),
+                    )
             except asyncio.CancelledError:
                 task.state = "canceled"
             except AppError as exc:
                 if await _is_task_canceled(session, task.id):
                     task.state = "canceled"
                 else:
-                    task.state = "failed"
-                    task.error_message = exc.message
+                    await _persist_a2a_terminal_state(
+                        session,
+                        task,
+                        desired_state="failed",
+                        error_message=exc.message,
+                    )
             except Exception:  # noqa: BLE001
                 if await _is_task_canceled(session, task.id):
                     task.state = "canceled"
                 else:
                     logger.exception("Unexpected error during streaming A2A execution")
-                    task.state = "failed"
-                    task.error_message = "Internal error executing A2A task."
+                    await _persist_a2a_terminal_state(
+                        session,
+                        task,
+                        desired_state="failed",
+                        error_message="Internal error executing A2A task.",
+                    )
             finally:
                 _ACTIVE_A2A_TASKS.pop(task.id, None)
-                _CANCELED_A2A_TASKS.discard(task.id)
+                _CANCELED_A2A_TASKS.pop(task.id, None)
 
             if principal.workspace_id is not None and task.state != "canceled":
                 audit(

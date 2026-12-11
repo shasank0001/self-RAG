@@ -802,8 +802,12 @@ async def execute_mcp_tool(
         text = str(args.get("text") or "").strip()
         if not text:
             raise BadRequestError(code="invalid_mcp_argument", message="'text' is required and must not be empty")
+        if len(text.encode("utf-8")) > 512_000:
+            raise BadRequestError(code="invalid_mcp_argument", message="'text' exceeds 512 KB limit")
         raw_name = args.get("source_name")
         source_name = str(raw_name).strip() if raw_name and str(raw_name).strip() else f"note-{uuid4().hex[:8]}.md"
+        if len(source_name) > 255:
+            raise BadRequestError(code="invalid_mcp_argument", message="'source_name' must be 255 characters or fewer")
 
         target_bin = await resolve_principal_bin_write_access(session, principal, bin_id=bin_id)
         actor_user = User(id=principal.user_id, clerk_user_id=principal.actor_label or str(principal.user_id))
@@ -887,7 +891,9 @@ async def execute_mcp_tool(
     if tool_name == "list_agents":
         include_disabled = bool(args.get("include_disabled", False))
         if principal.workspace_id is not None:
-            await require_workspace_member(session, principal.workspace_id, principal.user_id)
+            member = await require_workspace_member(session, principal.workspace_id, principal.user_id)
+            if member.role == "viewer":
+                raise ForbiddenError(message="Workspace viewers cannot list or delegate to external A2A agents")
             stmt = select(A2APeer).where(A2APeer.workspace_id == principal.workspace_id)
         else:
             stmt = select(A2APeer).where(
@@ -936,7 +942,8 @@ async def execute_mcp_tool(
             user_id=principal.user_id,
             workspace_id=principal.workspace_id,
         )
-        if peer.require_approval and not approved:
+        if peer.require_approval and (principal.kind == "api_key" or not approved):
+            reason = "autonomous_approval_blocked" if principal.kind == "api_key" else "approval_required"
             _record_mcp_audit(
                 session,
                 principal=principal,
@@ -945,17 +952,23 @@ async def execute_mcp_tool(
                 action="mcp.delegate_to_agent_blocked",
                 peer_id=str(peer.id),
                 peer_name=peer.name,
-                reason="approval_required",
+                reason=reason,
             )
             if principal.workspace_id is not None:
                 await session.commit()
+            error_msg = (
+                f"A2A peer '{peer.name}' requires human approval and cannot be delegated autonomously via an API key. "
+                "Disable require_approval on this peer for autonomous MCP delegation, or delegate interactively in Chat."
+                if principal.kind == "api_key"
+                else f"Delegation to A2A peer '{peer.name}' requires explicit approval (pass approved=true)."
+            )
             return {
                 "peer_id": str(peer.id),
                 "peer_name": peer.name,
                 "status": "approval_required",
                 "code": "approval_required",
                 "require_approval": True,
-                "error": f"Delegation to A2A peer '{peer.name}' requires explicit approval (pass approved=true).",
+                "error": error_msg,
             }
 
         outcome = await execute_chat_peer_delegation(
@@ -964,6 +977,8 @@ async def execute_mcp_tool(
             user_id=principal.user_id,
             workspace_id=principal.workspace_id,
             prompt=prompt,
+            source="mcp",
+            record_audit=False,
         )
         _record_mcp_audit(
             session,

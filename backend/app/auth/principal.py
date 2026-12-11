@@ -6,6 +6,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
+import math
 from typing import Literal
 from uuid import UUID
 
@@ -95,11 +96,13 @@ async def resolve_principal_from_bearer(
         if api_key.allowed_bin_ids is not None:
             allowed_bins = frozenset(UUID(str(bid)) for bid in api_key.allowed_bin_ids)
 
+        raw_scopes = api_key.scopes
+        resolved_scopes = frozenset(raw_scopes) if raw_scopes is not None else frozenset({"read"})
         return Principal(
             kind="api_key",
             user_id=api_key.created_by,
             workspace_id=api_key.workspace_id,
-            scopes=frozenset(api_key.scopes or ["read"]),
+            scopes=resolved_scopes,
             allowed_bin_ids=allowed_bins,
             api_key_id=api_key.id,
             actor_label=f"api_key:{api_key.key_prefix}",
@@ -232,7 +235,10 @@ async def check_and_record_api_key_usage(
 
     current_requests = int(api_key.requests_today or 0)
     current_cost = Decimal(str(api_key.cost_usd_today or 0))
-    delta_cost = Decimal(str(max(0.0, float(estimated_cost_usd))))
+    raw_cost = float(estimated_cost_usd)
+    if not math.isfinite(raw_cost) or raw_cost < 0.0:
+        raw_cost = 0.0
+    delta_cost = Decimal(f"{min(raw_cost, 999999.0):.6f}")
 
     if increment_request:
         if api_key.max_requests_per_day is not None and current_requests >= api_key.max_requests_per_day:
@@ -260,6 +266,7 @@ async def check_and_record_api_key_usage(
         api_key.requests_today = current_requests + 1
 
     if delta_cost > 0:
-        api_key.cost_usd_today = (current_cost + delta_cost).quantize(Decimal("0.000001"))
+        max_numeric_cost = Decimal("999999.999999")
+        api_key.cost_usd_today = min(max_numeric_cost, (current_cost + delta_cost).quantize(Decimal("0.000001")))
 
     await session.commit()
