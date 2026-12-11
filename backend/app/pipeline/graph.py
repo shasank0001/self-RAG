@@ -638,5 +638,6 @@ async def invoke_knowledge_search(
         "retrieval_mode": state.retrieval_mode.value if state.retrieval_mode else "parametric",
         **contract,
         "bin_ids_used": [str(item) for item in state.bin_ids_used],
+        "estimated_cost_usd": round(state.total_estimated_cost_usd, 6),
         "error": state.error.model_dump(mode="json") if state.error else None,
     }

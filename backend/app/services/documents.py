@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import select
@@ -306,6 +306,92 @@ async def replace_document_upload(
     except Exception:
         await build_object_store(resolved).delete_async(storage_path)
         raise
+
+
+async def update_document_text_version(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    bin_id: UUID,
+    item_id: UUID,
+    text: str,
+    mode: Literal["append", "replace"] = "append",
+    change_note: str | None = None,
+    settings: Settings | None = None,
+) -> QueuedIngestionResult:
+    """Append to or replace a document's text as a new version (v{n+1}) and queue re-ingestion."""
+    resolved = settings or get_settings()
+    cleaned = text.strip()
+    if not cleaned:
+        raise BadRequestError(code="invalid_text", message="Text payload must not be empty")
+
+    item = await session.scalar(
+        select(Item)
+        .where(Item.id == item_id, Item.bin_id == bin_id, Item.deleted_at.is_(None))
+        .with_for_update()
+    )
+    if item is None:
+        raise NotFoundError(message="Document not found")
+
+    if mode == "append":
+        existing = (item.raw_text or "").strip()
+        if not existing:
+            chunk_rows = list(
+                await session.scalars(
+                    select(DocumentChunk)
+                    .where(DocumentChunk.item_id == item.id)
+                    .order_by(DocumentChunk.chunk_index.asc())
+                    .limit(500)
+                )
+            )
+            if chunk_rows:
+                existing = "\n\n".join(row.chunk_text for row in chunk_rows if row.chunk_text).strip()
+            else:
+                existing = (await asyncio.to_thread(_extract_fallback_preview_text, item, resolved)).strip()
+        combined_text = f"{existing}\n\n{cleaned}" if existing else cleaned
+    else:
+        combined_text = cleaned
+
+    next_version = (item.current_version or 1) + 1
+    normalized_note = change_note.strip()[:500] if change_note and change_note.strip() else None
+    media_type = "text/markdown" if item.source_name.lower().endswith(".md") else "text/plain"
+
+    item.source_type = ItemSourceType.TEXT
+    item.media_type = media_type
+    item.raw_text = combined_text
+    item.storage_path = None
+    item.content_hash = None
+    item.last_ingested_at = None
+    item.current_version = next_version
+    item.change_note = normalized_note
+    item.updated_at = datetime.now(UTC)
+
+    session.add(
+        ItemVersion(
+            item_id=item.id,
+            version_number=next_version,
+            uploaded_by=user_id,
+            source_name=item.source_name,
+            media_type=media_type,
+            raw_text=combined_text,
+            change_note=normalized_note,
+            status="queued",
+        )
+    )
+
+    job = _create_job(
+        user_id=user_id,
+        bin_id=bin_id,
+        item_id=item.id,
+        source_name=item.source_name,
+        max_attempts=resolved.ingestion_max_attempts,
+    )
+    session.add(job)
+
+    await session.commit()
+    await session.refresh(item)
+    await session.refresh(job)
+    return QueuedIngestionResult(item=item, job=job)
 
 
 async def delete_document(

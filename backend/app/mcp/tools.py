@@ -1,26 +1,39 @@
 from __future__ import annotations
 
-from typing import Any, Callable
-from uuid import UUID
+import re
+from typing import Any, Callable, Literal
+from uuid import UUID, uuid4
 
 from fastapi.encoders import jsonable_encoder
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.principal import Principal, resolve_principal_bins
+from app.auth.principal import (
+    Principal,
+    check_and_record_api_key_usage,
+    resolve_principal_bin_write_access,
+    resolve_principal_bins,
+)
 from app.core.errors import BadRequestError, ForbiddenError, UpstreamError
 from app.models.bin import Bin
 from app.models.item import Item
+from app.models.user import User
 from app.pipeline.graph import GraphRuntime, build_graph_runtime, invoke_knowledge_search
 from app.pipeline.nodes.retrieval import retrieval_node
 from app.pipeline.state import GraphState, SelectedBin, VerificationMode
 from app.router.embedding_router import EmbeddingAlignmentError
 from app.router.llm_router import RouterCallError
-from app.services.documents import get_document_preview
+from app.services.documents import get_document_preview, update_document_text_version
 from app.services.ingestion.errors import ExternalDependencyError
+from app.services.ingestion.service import queue_text_ingestion
+from app.services.ingestion.worker import dispatch_ingestion_job, schedule_ingestion_worker
 from app.services.retrieval.filters import RetrievalFilters
 from app.services.workspaces import audit
+
+_RESOURCE_URI_RE = re.compile(
+    r"^atlas://bins/(?P<bin_id>[0-9a-fA-F-]{36})/docs/(?P<item_id>[0-9a-fA-F-]{36})$"
+)
 
 MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -133,6 +146,176 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+MCP_WRITE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "ingest_text",
+        "description": "Ingest a new text or Markdown document into an authorized writable knowledge bin.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bin_id": {"type": "string", "description": "Target bin UUID."},
+                "text": {"type": "string", "minLength": 1, "description": "Markdown or plain text content to ingest."},
+                "source_name": {
+                    "type": "string",
+                    "description": "Optional filename/title (e.g. 'architecture-notes.md').",
+                },
+            },
+            "required": ["bin_id", "text"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+        },
+    },
+    {
+        "name": "append_document",
+        "description": "Append to or replace an existing document as a new version (v{n+1}) in an authorized writable bin.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bin_id": {"type": "string", "description": "Target bin UUID."},
+                "item_id": {"type": "string", "description": "Existing document item UUID."},
+                "text": {"type": "string", "minLength": 1, "description": "Text/Markdown to append or replace with."},
+                "mode": {
+                    "type": "string",
+                    "enum": ["append", "replace"],
+                    "default": "append",
+                    "description": "Whether to append to existing document text or replace it completely.",
+                },
+                "change_note": {
+                    "type": "string",
+                    "description": "Optional version history change note.",
+                },
+            },
+            "required": ["bin_id", "item_id", "text"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+        },
+    },
+]
+
+MCP_RESOURCE_TEMPLATES: list[dict[str, Any]] = [
+    {
+        "uriTemplate": "atlas://bins/{bin_id}/docs/{item_id}",
+        "name": "Knowledge Bin Document",
+        "description": "Read normalized Markdown/text content and metadata for a document inside an authorized knowledge bin.",
+        "mimeType": "text/markdown",
+    }
+]
+
+MCP_PROMPT_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "grounded_qa",
+        "description": "Answer a question strictly from authorized Self-RAG Atlas bins with inline source citations.",
+        "arguments": [
+            {"name": "question", "description": "The question to answer.", "required": True},
+            {"name": "bin_ids", "description": "Optional comma-separated bin UUIDs to scope retrieval.", "required": False},
+        ],
+    },
+    {
+        "name": "strict_verification",
+        "description": "Verify a factual claim in strict Self-RAG mode with mandatory abstention if unsupported.",
+        "arguments": [
+            {"name": "claim", "description": "The claim or policy statement to verify.", "required": True},
+            {"name": "bin_ids", "description": "Optional comma-separated bin UUIDs to scope verification.", "required": False},
+        ],
+    },
+    {
+        "name": "compare_sources",
+        "description": "Compare how multiple documents across authorized bins address a topic, highlighting agreements and contradictions.",
+        "arguments": [
+            {"name": "topic", "description": "The topic or design decision to compare across sources.", "required": True},
+            {"name": "bin_ids", "description": "Optional comma-separated bin UUIDs to compare within.", "required": False},
+        ],
+    },
+]
+
+
+def get_mcp_tools_for_principal(principal: Principal) -> list[dict[str, Any]]:
+    tools: list[dict[str, Any]] = []
+    if principal.has_scope("read"):
+        tools.extend(MCP_TOOL_DEFINITIONS)
+    if principal.has_scope("write"):
+        tools.extend(MCP_WRITE_TOOL_DEFINITIONS)
+    return tools
+
+
+def get_mcp_prompt(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    args = arguments or {}
+    bin_ids_raw = str(args.get("bin_ids") or "").strip()
+    scope_hint = f" Restrict your tool calls to bin_ids=[{bin_ids_raw}]." if bin_ids_raw else ""
+
+    if name == "grounded_qa":
+        question = str(args.get("question") or "").strip()
+        if not question:
+            raise BadRequestError(code="invalid_mcp_argument", message="Prompt 'grounded_qa' requires 'question'")
+        return {
+            "description": "Grounded Q&A workflow with inline citations.",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"Answer the following question using the Self-RAG Atlas `ask_bins` tool "
+                            f"(verification_mode='balanced'). Cite every factual claim with inline [1], [2] "
+                            f"references tied to returned citations.{scope_hint}\n\nQuestion: {question}"
+                        ),
+                    },
+                }
+            ],
+        }
+
+    if name == "strict_verification":
+        claim = str(args.get("claim") or "").strip()
+        if not claim:
+            raise BadRequestError(code="invalid_mcp_argument", message="Prompt 'strict_verification' requires 'claim'")
+        return {
+            "description": "Strict compliance verification workflow with mandatory abstention.",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"Verify the following claim using `ask_bins` with verification_mode='strict'. "
+                            f"Report whether `grounded` is true or `abstained` is true, quote supporting passages, "
+                            f"and explicitly abstain if the evidence is insufficient.{scope_hint}\n\nClaim: {claim}"
+                        ),
+                    },
+                }
+            ],
+        }
+
+    if name == "compare_sources":
+        topic = str(args.get("topic") or "").strip()
+        if not topic:
+            raise BadRequestError(code="invalid_mcp_argument", message="Prompt 'compare_sources' requires 'topic'")
+        return {
+            "description": "Cross-document comparison workflow.",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"Use `search_bins` and `resources/read` to inspect relevant documents on the topic below. "
+                            f"Summarize points of consensus, highlight contradictions or version differences, "
+                            f"and cite exact document names and versions.{scope_hint}\n\nTopic: {topic}"
+                        ),
+                    },
+                }
+            ],
+        }
+
+    raise BadRequestError(code="unknown_mcp_prompt", message=f"Unknown MCP prompt: {name}")
+
 
 def _parse_uuid_list(raw: Any, *, field_name: str) -> list[UUID] | None:
     if raw is None:
@@ -222,6 +405,8 @@ def _record_mcp_audit(
     principal: Principal,
     tool_name: str,
     bin_count: int,
+    action: str = "mcp.tool_called",
+    **extra: Any,
 ) -> None:
     if principal.workspace_id is None:
         return
@@ -229,13 +414,132 @@ def _record_mcp_audit(
         session,
         principal.workspace_id,
         principal.user_id,
-        "mcp.tool_called",
+        action,
         "mcp_tool",
         principal.api_key_id or principal.user_id,
         tool=tool_name,
         actor=principal.actor_label,
         bin_count=bin_count,
+        **extra,
     )
+
+
+async def list_mcp_resources(
+    session: AsyncSession,
+    *,
+    principal: Principal,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    if not principal.has_scope("read"):
+        raise ForbiddenError(code="scope_denied", message="Principal lacks read scope for MCP resources")
+
+    await check_and_record_api_key_usage(session, principal)
+    bins = await resolve_principal_bins(session, principal)
+    if not bins:
+        return []
+
+    bin_by_id = {b.id: b for b in bins}
+    items = list(
+        await session.scalars(
+            select(Item)
+            .where(Item.bin_id.in_(list(bin_by_id.keys())), Item.deleted_at.is_(None))
+            .order_by(Item.updated_at.desc(), Item.id.desc())
+            .limit(limit)
+        )
+    )
+    _record_mcp_audit(
+        session,
+        principal=principal,
+        tool_name="resources/list",
+        bin_count=len(bins),
+        action="mcp.resources_list",
+    )
+    if principal.workspace_id is not None:
+        await session.commit()
+
+    return [
+        {
+            "uri": f"atlas://bins/{item.bin_id}/docs/{item.id}",
+            "name": item.source_name,
+            "description": f"Bin: {bin_by_id[item.bin_id].title} (v{item.current_version or 1})",
+            "mimeType": "text/markdown",
+        }
+        for item in items
+        if item.bin_id in bin_by_id
+    ]
+
+
+async def read_mcp_resource(
+    session: AsyncSession,
+    *,
+    principal: Principal,
+    uri: str,
+) -> dict[str, Any]:
+    if not principal.has_scope("read"):
+        raise ForbiddenError(code="scope_denied", message="Principal lacks read scope for MCP resources")
+
+    match = _RESOURCE_URI_RE.match((uri or "").strip())
+    if not match:
+        raise BadRequestError(
+            code="invalid_mcp_argument",
+            message="Invalid resource URI. Expected 'atlas://bins/{bin_id}/docs/{item_id}'.",
+        )
+    try:
+        bin_id = UUID(match.group("bin_id"))
+        item_id = UUID(match.group("item_id"))
+    except ValueError as exc:
+        raise BadRequestError(code="invalid_mcp_argument", message="Invalid UUID in resource URI") from exc
+
+    await check_and_record_api_key_usage(session, principal)
+    authorized_bins = await resolve_principal_bins(session, principal, requested_bin_ids=[bin_id])
+    if not authorized_bins:
+        raise ForbiddenError(message="Requested resource bin is outside your authorized scope")
+    target_bin = authorized_bins[0]
+
+    preview = await get_document_preview(session, bin_id=bin_id, item_id=item_id)
+    _record_mcp_audit(
+        session,
+        principal=principal,
+        tool_name="resources/read",
+        bin_count=1,
+        action="mcp.resources_read",
+        bin_id=str(bin_id),
+        item_id=str(item_id),
+    )
+    if principal.workspace_id is not None:
+        await session.commit()
+
+    updated_at = preview.get("updated_at") or preview.get("created_at")
+    updated_iso = (
+        updated_at.isoformat() if updated_at is not None and hasattr(updated_at, "isoformat") else str(updated_at or "")
+    )
+    source_name = str(preview.get("name") or "")
+    version = int(preview.get("version") or 1)
+    chunks = preview.get("chunks") or []
+    body_text = "\n\n".join(str(chunk.get("text") or "") for chunk in chunks if chunk.get("text"))
+    header = (
+        f"# {source_name}\n"
+        f"- Bin: {target_bin.title} ({bin_id})\n"
+        f"- Version: v{version}\n"
+        f"- Updated: {updated_iso}\n\n"
+    )
+    return {
+        "contents": [
+            {
+                "uri": f"atlas://bins/{bin_id}/docs/{item_id}",
+                "mimeType": "text/markdown",
+                "text": header + body_text,
+                "_meta": {
+                    "bin_id": str(bin_id),
+                    "bin_title": target_bin.title,
+                    "item_id": str(item_id),
+                    "source_name": source_name,
+                    "version": version,
+                    "updated_at": updated_iso,
+                },
+            }
+        ]
+    }
 
 
 async def execute_mcp_tool(
@@ -246,10 +550,18 @@ async def execute_mcp_tool(
     arguments: dict[str, Any] | None = None,
     runtime_factory: Callable[[], GraphRuntime] | None = None,
 ) -> dict[str, Any]:
-    if not principal.has_scope("read"):
-        raise ForbiddenError(message="Principal lacks read scope for MCP tools")
-
     args = arguments or {}
+
+    if tool_name in {"list_bins", "search_bins", "ask_bins", "get_document"}:
+        if not principal.has_scope("read"):
+            raise ForbiddenError(code="scope_denied", message="Principal lacks 'read' scope for MCP tools")
+    elif tool_name in {"ingest_text", "append_document"}:
+        if not principal.has_scope("write"):
+            raise ForbiddenError(code="scope_denied", message="Principal lacks 'write' scope for mutating MCP tools")
+    else:
+        raise BadRequestError(code="unknown_mcp_tool", message=f"Unknown MCP tool: {tool_name}")
+
+    await check_and_record_api_key_usage(session, principal)
 
     if tool_name == "list_bins":
         bins = await resolve_principal_bins(session, principal)
@@ -387,7 +699,29 @@ async def execute_mcp_tool(
             raise BadRequestError(code="embedding_alignment_mismatch", message=str(exc)) from exc
         except (ExternalDependencyError, RouterCallError) as exc:
             raise UpstreamError(message=str(exc)) from exc
-        return jsonable_encoder(result)
+
+        estimated_cost = float(result.get("estimated_cost_usd") or 0.0)
+        if estimated_cost > 0:
+            await check_and_record_api_key_usage(
+                session,
+                principal,
+                increment_request=False,
+                estimated_cost_usd=estimated_cost,
+            )
+
+        encoded = jsonable_encoder(result)
+        citations = encoded.get("citations") or []
+        return {
+            "answer": encoded.get("answer", ""),
+            "retrieval_mode": encoded.get("retrieval_mode", "grounded"),
+            "grounded": bool(encoded.get("grounded", bool(citations))),
+            "abstained": bool(encoded.get("abstained", False)),
+            "verification_mode": encoded.get("verification_mode") or verification_mode or "balanced",
+            "confidence": float(encoded.get("confidence", 0.0)),
+            "citations": citations,
+            "bin_ids_used": encoded.get("bin_ids_used") or [str(b.id) for b in selected_bins],
+            "error": encoded.get("error"),
+        }
 
     if tool_name == "get_document":
         bin_id = _parse_uuid(args.get("bin_id"), field_name="bin_id")
@@ -400,5 +734,92 @@ async def execute_mcp_tool(
         if principal.workspace_id is not None:
             await session.commit()
         return jsonable_encoder(preview)
+
+    if tool_name == "ingest_text":
+        bin_id = _parse_uuid(args.get("bin_id"), field_name="bin_id")
+        text = str(args.get("text") or "").strip()
+        if not text:
+            raise BadRequestError(code="invalid_mcp_argument", message="'text' is required and must not be empty")
+        raw_name = args.get("source_name")
+        source_name = str(raw_name).strip() if raw_name and str(raw_name).strip() else f"note-{uuid4().hex[:8]}.md"
+
+        target_bin = await resolve_principal_bin_write_access(session, principal, bin_id=bin_id)
+        actor_user = User(id=principal.user_id, clerk_user_id=principal.actor_label or str(principal.user_id))
+        queued = await queue_text_ingestion(
+            session,
+            user=actor_user,
+            bin_record=target_bin,
+            text=text,
+            source_name=source_name,
+        )
+        if not await dispatch_ingestion_job(queued.job.id):
+            await schedule_ingestion_worker()
+        _record_mcp_audit(
+            session,
+            principal=principal,
+            tool_name=tool_name,
+            bin_count=1,
+            action="mcp.ingest_text",
+            bin_id=str(bin_id),
+            item_id=str(queued.item.id),
+            source_name=queued.item.source_name,
+        )
+        if principal.workspace_id is not None:
+            await session.commit()
+        return {
+            "item_id": str(queued.item.id),
+            "job_id": str(queued.job.id),
+            "status": queued.job.status.value if hasattr(queued.job.status, "value") else str(queued.job.status),
+            "bin_id": str(bin_id),
+            "source_name": queued.item.source_name,
+            "version": queued.item.current_version or 1,
+        }
+
+    if tool_name == "append_document":
+        bin_id = _parse_uuid(args.get("bin_id"), field_name="bin_id")
+        item_id = _parse_uuid(args.get("item_id"), field_name="item_id")
+        text = str(args.get("text") or "").strip()
+        if not text:
+            raise BadRequestError(code="invalid_mcp_argument", message="'text' is required and must not be empty")
+        raw_mode = str(args.get("mode") or "append").strip().lower()
+        if raw_mode not in {"append", "replace"}:
+            raise BadRequestError(code="invalid_mcp_argument", message="'mode' must be 'append' or 'replace'")
+        mode: Literal["append", "replace"] = raw_mode  # type: ignore[assignment]
+        change_note = str(args.get("change_note")).strip() if args.get("change_note") else None
+
+        await resolve_principal_bin_write_access(session, principal, bin_id=bin_id)
+        queued = await update_document_text_version(
+            session,
+            user_id=principal.user_id,
+            bin_id=bin_id,
+            item_id=item_id,
+            text=text,
+            mode=mode,
+            change_note=change_note,
+        )
+        if not await dispatch_ingestion_job(queued.job.id):
+            await schedule_ingestion_worker()
+        _record_mcp_audit(
+            session,
+            principal=principal,
+            tool_name=tool_name,
+            bin_count=1,
+            action="mcp.append_document",
+            bin_id=str(bin_id),
+            item_id=str(item_id),
+            version=queued.item.current_version or 1,
+            mode=mode,
+        )
+        if principal.workspace_id is not None:
+            await session.commit()
+        return {
+            "item_id": str(queued.item.id),
+            "job_id": str(queued.job.id),
+            "status": queued.job.status.value if hasattr(queued.job.status, "value") else str(queued.job.status),
+            "bin_id": str(bin_id),
+            "version": queued.item.current_version or 1,
+            "mode": mode,
+            "change_note": queued.item.change_note,
+        }
 
     raise BadRequestError(code="unknown_mcp_tool", message=f"Unknown MCP tool: {tool_name}")
