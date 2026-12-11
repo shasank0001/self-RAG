@@ -1,4 +1,4 @@
-.PHONY: setup setup-backend setup-frontend dev-backend dev-worker dev-beat dev-frontend test lint typecheck db-revision db-upgrade db-downgrade
+.PHONY: setup setup-backend setup-frontend dev-backend dev-worker dev-beat dev-frontend headless-up headless-down test lint typecheck db-revision db-upgrade db-downgrade
 
 setup: setup-backend setup-frontend
 
@@ -19,6 +19,12 @@ dev-beat:
 
 dev-frontend:
 	cd frontend && if command -v pnpm >/dev/null 2>&1; then pnpm dev; else npm run dev; fi
+
+headless-up:
+	docker compose -f docker-compose.headless.yml up -d --build
+
+headless-down:
+	docker compose -f docker-compose.headless.yml down
 
 db-revision:
 	cd backend && if command -v uv >/dev/null 2>&1; then uv run alembic revision --autogenerate -m "$(m)"; else python3 -m alembic revision --autogenerate -m "$(m)"; fi

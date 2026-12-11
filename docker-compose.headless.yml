@@ -1,0 +1,204 @@
+# Headless Self-RAG Atlas stack (zero frontend overhead) for autonomous agents, MCP, A2A, and `atlas` CLI.
+# Usage: docker compose -f docker-compose.headless.yml up -d --build
+# Optional profiles: --profile ollama, --profile companion
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: selfrag-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: selfrag
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d selfrag"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: selfrag-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: infra/docker/backend.Dockerfile
+    container_name: selfrag-backend
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      APP_NAME: ${APP_NAME:-self-rag-knowledge-chat}
+      HEADLESS_MODE: "true"
+      API_BASE_URL: ${API_BASE_URL:-http://localhost:8000}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173}
+      RUN_MIGRATIONS_ON_STARTUP: "true"
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/selfrag
+      ALEMBIC_DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/selfrag
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      INGESTION_WORKER_MODE: celery
+      VECTOR_INDEX_BACKEND: ${VECTOR_INDEX_BACKEND:-pgvector}
+      AUTH_PROVIDER: ${AUTH_PROVIDER:-local}
+      LOCAL_AUTH_JWT_SECRET: ${LOCAL_AUTH_JWT_SECRET:-}
+      LOCAL_AUTH_JWT_TTL_SECONDS: ${LOCAL_AUTH_JWT_TTL_SECONDS:-604800}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
+      CLERK_ISSUER: ${CLERK_ISSUER:-}
+      CLERK_JWKS_URL: ${CLERK_JWKS_URL:-}
+      CLERK_AUDIENCE: ${CLERK_AUDIENCE:-}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
+      CLERK_PUBLISHABLE_KEY: ${CLERK_PUBLISHABLE_KEY:-}
+      CLERK_WEBHOOK_SECRET: ${CLERK_WEBHOOK_SECRET:-}
+      PINECONE_API_KEY: ${PINECONE_API_KEY:-}
+      PINECONE_INDEX_NAME: ${PINECONE_INDEX_NAME:-self-rag-knowledge-chat}
+      PINECONE_REGION: ${PINECONE_REGION:-us-east-1}
+      PINECONE_HOST: ${PINECONE_HOST:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      CEREBRAS_API_KEY: ${CEREBRAS_API_KEY:-}
+      CEREBRAS_BASE_URL: ${CEREBRAS_BASE_URL:-https://api.cerebras.ai/v1}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://localhost:11434}
+      COHERE_API_KEY: ${COHERE_API_KEY:-}
+      CONNECTOR_ENCRYPTION_KEY: ${CONNECTOR_ENCRYPTION_KEY:-}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - uploads_data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8000/api/v1/ready\")'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  celery-worker:
+    build:
+      context: .
+      dockerfile: infra/docker/backend.Dockerfile
+    container_name: selfrag-celery-worker
+    restart: unless-stopped
+    command: ["celery", "-A", "app.worker.celery_app:celery_app", "worker", "--loglevel=info", "-Q", "default,ingestion,connectors,digests"]
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      APP_NAME: ${APP_NAME:-self-rag-knowledge-chat}
+      RUN_MIGRATIONS_ON_STARTUP: "false"
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/selfrag
+      ALEMBIC_DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/selfrag
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      INGESTION_WORKER_MODE: celery
+      VECTOR_INDEX_BACKEND: ${VECTOR_INDEX_BACKEND:-pgvector}
+      AUTH_PROVIDER: ${AUTH_PROVIDER:-local}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      CEREBRAS_API_KEY: ${CEREBRAS_API_KEY:-}
+      CEREBRAS_BASE_URL: ${CEREBRAS_BASE_URL:-https://api.cerebras.ai/v1}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://localhost:11434}
+      COHERE_API_KEY: ${COHERE_API_KEY:-}
+      CONNECTOR_ENCRYPTION_KEY: ${CONNECTOR_ENCRYPTION_KEY:-}
+    volumes:
+      - uploads_data:/app/data
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  celery-beat:
+    build:
+      context: .
+      dockerfile: infra/docker/backend.Dockerfile
+    container_name: selfrag-celery-beat
+    restart: unless-stopped
+    command: ["celery", "-A", "app.worker.celery_app:celery_app", "beat", "--loglevel=info"]
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      APP_NAME: ${APP_NAME:-self-rag-knowledge-chat}
+      RUN_MIGRATIONS_ON_STARTUP: "false"
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/selfrag
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  companion-agent:
+    build:
+      context: ./companion-agent
+      dockerfile: Dockerfile
+    container_name: selfrag-companion-agent
+    restart: unless-stopped
+    environment:
+      COMPANION_PUBLIC_URL: ${COMPANION_PUBLIC_URL:-http://companion-agent:8010}
+      COMPANION_LLM_PROVIDER: ${COMPANION_LLM_PROVIDER:-}
+      COMPANION_LLM_MODEL: ${COMPANION_LLM_MODEL:-}
+      COMPANION_AUTH_TOKEN: ${COMPANION_AUTH_TOKEN:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
+    ports:
+      - "127.0.0.1:8010:8010"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8010/health\")'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    profiles: ["companion"]
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: selfrag-ollama
+    restart: unless-stopped
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    profiles: ["ollama"]
+
+volumes:
+  postgres_data:
+  redis_data:
+  uploads_data:
+  ollama_data:

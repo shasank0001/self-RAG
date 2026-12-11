@@ -107,6 +107,26 @@ make dev-beat       # Scheduler for hourly/daily syncs and digests
 
 > **Tip:** If port `5432` is already in use, start Postgres on another port with `POSTGRES_PORT=5433 docker compose up -d postgres` and update `DATABASE_URL` / `ALEMBIC_DATABASE_URL` in `backend/.env`.
 
+### Option C: Headless Mode & `atlas` CLI (Zero Frontend Overhead)
+
+For autonomous coding agents, CI pipelines, and MCP/A2A servers that don't need the web UI:
+
+```bash
+# Start only postgres + redis + backend + Celery workers
+make headless-up
+# Equivalent: docker compose -f docker-compose.headless.yml up -d --build
+
+# Bootstrap with the bundled `atlas` CLI (from backend/)
+cd backend
+uv run atlas init --url http://localhost:8000
+uv run atlas login --email dev@example.com --register
+uv run atlas bin create "Engineering Docs" --description "RFCs and runbooks"
+uv run atlas ingest ../docs --bin <BIN_ID> --wait
+uv run atlas ask "How does auth work?" --bin <BIN_ID> --mode strict --json
+uv run atlas key create --name "Cursor Agent" --bins <BIN_ID> --scope read,write --max-requests-per-day 500 --max-cost-usd 5.0
+uv run atlas mcp config --client cursor --key srk_...
+```
+
 ---
 
 ## 🔌 Connect to Cursor or Claude Desktop
@@ -133,7 +153,7 @@ You can give Cursor, Claude Desktop, or any MCP-compatible client read-only acce
 
 *(When running bare-metal local dev without Docker Nginx, use `http://localhost:8000/mcp`.)*
 
-Available tools: `list_bins`, `search_bins`, `ask_bins`, and `get_document`.
+Available tools: `list_bins`, `search_bins`, `ask_bins`, `get_document`, `ingest_text` (`write` scope), `append_document` (`write` scope), `list_agents`, and `delegate_to_agent` (`a2a:delegate` scope), plus MCP `resources/*` (`atlas://bins/{bin_id}/docs/{item_id}`) and `prompts/*`.
 
 ---
 

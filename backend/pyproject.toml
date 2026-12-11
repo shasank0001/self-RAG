@@ -37,6 +37,9 @@ dependencies = [
   "uvicorn[standard]>=0.32.0",
 ]
 
+[project.scripts]
+atlas = "app.cli.main:main"
+
 [project.optional-dependencies]
 dev = [
   "mypy>=1.14.0",
