@@ -7,12 +7,12 @@ import re
 from typing import Any
 from uuid import UUID
 
-from pgvector.sqlalchemy import Vector
-from sqlalchemy import cast as sa_cast, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.models.memory_and_digest import MemoryKind, UserMemory
+from app.services.ingestion.vector_index import hnsw_cast_embedding
 
 logger = logging.getLogger(__name__)
 _BACKGROUND_MEMORY_TASKS: set[asyncio.Task[object]] = set()
@@ -216,11 +216,7 @@ async def recall_relevant_memories(
     # Leverage pgvector cosine-distance ANN index when query embedding is available on a live AsyncSession.
     if query_vec is not None and isinstance(session, AsyncSession):
         try:
-            emb_expr = (
-                sa_cast(UserMemory.embedding, Vector(1536))
-                if len(query_vec) == 1536
-                else UserMemory.embedding
-            )
+            emb_expr = hnsw_cast_embedding(UserMemory.embedding, len(query_vec))
             vec_rows = list(
                 await session.scalars(
                     select(UserMemory)

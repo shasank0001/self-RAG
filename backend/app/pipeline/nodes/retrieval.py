@@ -197,11 +197,11 @@ async def retrieval_node(
         ) -> tuple[str, list[RetrievedDocument]]:
             namespace = bin_item.vector_namespace
             hybrid_fn = getattr(vector_index, "query_hybrid", None)
-            if hybrid_enabled and callable(hybrid_fn) and state.active_query.strip():
+            if hybrid_enabled and callable(hybrid_fn) and retrieval_query.strip():
                 matches = await hybrid_fn(
                     namespace=namespace,
                     vector=query_vector,
-                    query_text=state.active_query,
+                    query_text=retrieval_query,
                     top_k=top_k,
                     metadata_filter=metadata_filter,
                     rrf_k=rrf_k,
@@ -242,7 +242,7 @@ async def retrieval_node(
         if merged and reranker_enabled:
             active_reranker = reranker or build_reranker(pipeline_config)
             merged = await active_reranker.rerank(
-                query=state.active_query,
+                query=retrieval_query,
                 documents=merged,
                 top_n=reranker_top_n,
             )
@@ -264,12 +264,15 @@ async def retrieval_node(
             extra={"retrieval_mode": retrieval_mode.value, "document_count": len(merged)},
         )
 
+    preserved_relevant = merged if merged else list(state.relevant_documents)
+    preserved_scores = relevance_scores if merged else dict(state.relevance_scores)
+
     return {
         "next_step": next_step,
         "retrieval_mode": retrieval_mode,
         "retrieved_documents": merged if merged else [],
-        "relevant_documents": merged if merged else [],
-        "relevance_scores": relevance_scores if merged else {},
+        "relevant_documents": preserved_relevant,
+        "relevance_scores": preserved_scores,
         "bin_ids_used": used_bins,
         "edge_transitions": [*state.edge_transitions, edge_label],
         "prompt_versions": {

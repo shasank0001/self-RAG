@@ -8,7 +8,7 @@ import re
 from typing import Any
 from uuid import UUID
 
-from pgvector.sqlalchemy import Vector
+from pgvector.sqlalchemy import HALFVEC, Vector
 from sqlalchemy import cast as sa_cast, delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -255,6 +255,19 @@ class InMemoryVectorIndex(VectorIndex):
         )
 
 
+INDEXED_VECTOR_DIMS: frozenset[int] = frozenset({384, 768, 1024, 1536})
+INDEXED_HALFVEC_DIMS: frozenset[int] = frozenset({3072})
+
+
+def hnsw_cast_embedding(column: Any, dim: int) -> Any:
+    """Cast an untyped pgvector column to match the partial HNSW expression index for `dim`."""
+    if dim in INDEXED_VECTOR_DIMS:
+        return sa_cast(column, Vector(dim))
+    if dim in INDEXED_HALFVEC_DIMS:
+        return sa_cast(column, HALFVEC(dim))
+    return column
+
+
 class PgVectorIndex(VectorIndex):
     """Postgres + pgvector default vector index with JSONB metadata filtering."""
 
@@ -339,11 +352,7 @@ class PgVectorIndex(VectorIndex):
     ) -> list[VectorSearchMatch]:
         if not vector or top_k <= 0:
             return []
-        embedding_expr = (
-            sa_cast(DocumentChunk.embedding, Vector(1536))
-            if len(vector) == 1536
-            else DocumentChunk.embedding
-        )
+        embedding_expr = hnsw_cast_embedding(DocumentChunk.embedding, len(vector))
         distance = embedding_expr.cosine_distance(vector)
         stmt = select(DocumentChunk.id, DocumentChunk.metadata_json, (1.0 - distance).label("score")).where(
             DocumentChunk.namespace == namespace,

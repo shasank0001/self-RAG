@@ -531,6 +531,13 @@ class OllamaAdapter:
             "stream": stream,
             "options": {"temperature": request.temperature},
         }
+        if request.response_format is not None:
+            fmt_type = str(request.response_format.get("type") or "").strip().lower()
+            if fmt_type == "json_schema" and isinstance(request.response_format.get("json_schema"), dict):
+                schema = request.response_format["json_schema"].get("schema")
+                payload["format"] = schema if isinstance(schema, dict) else "json"
+            elif fmt_type in {"json_object", "json"}:
+                payload["format"] = "json"
         serialized_tools = _serialize_openai_tools(request.tools)
         if serialized_tools:
             payload["tools"] = serialized_tools
