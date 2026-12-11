@@ -457,7 +457,7 @@ async def _load_resume_events(
             _, cursor_max_seq = _cursor_parts(cursor_max_raw)
             max_sequence = max(max_sequence, cursor_max_seq)
         except (ValueError, TypeError):
-            pass
+            logger.warning("Ignoring malformed stream cursor_max %r", cursor_max_raw)
     running = stream_payload.get("status") == "running"
     if running and assistant_message.updated_at is not None and (datetime.now(UTC) - assistant_message.updated_at).total_seconds() >= 120:
         max_sequence += 1
@@ -527,15 +527,29 @@ async def _persist_stream_checkpoint(
         await session.commit()
 
 
-async def _persist_stream_error(message_id: UUID, event: StreamEvent) -> StreamEvent:
+async def _persist_stream_error(
+    message_id: UUID,
+    event: StreamEvent,
+    *,
+    min_sequence: int = 1,
+) -> StreamEvent:
     try:
         async with SessionLocal() as session:
             record = await _load_assistant_message(session, message_id)
             if record is not None:
                 existing_meta = getattr(record, "provider_metadata", None)
                 base_meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
-                events = list(base_meta.get("stream", {}).get("events", []))
-                next_seq = max((_event_sequence(item) for item in events), default=0) + 1
+                stream_meta = base_meta.get("stream", {})
+                events = list(stream_meta.get("events", []))
+                cursor_max_seq = 0
+                cursor_max_raw = stream_meta.get("cursor_max")
+                if isinstance(cursor_max_raw, str):
+                    try:
+                        _, cursor_max_seq = _cursor_parts(cursor_max_raw)
+                    except (ValueError, TypeError):
+                        logger.warning("Ignoring malformed stream cursor_max %r", cursor_max_raw)
+                persisted_max = max((_event_sequence(item) for item in events), default=0)
+                next_seq = max(persisted_max + 1, cursor_max_seq + 1, min_sequence)
                 event = event.model_copy(update={"id": f"{message_id}:{next_seq}"})
                 record.provider_metadata = {
                     **base_meta,
@@ -574,6 +588,8 @@ async def create_chat_turn(
     async def produce() -> AsyncIterator[str]:
         nonlocal company_stream
         assistant_created = False
+        persisted_terminal = False
+        next_sequence = 1
         try:
             with bind_request_context(chat_id=str(session_id)):
                 logger.info(LogEvent.SSE_STREAM_STARTED, extra={"chat_id": str(session_id)})
@@ -771,9 +787,17 @@ async def create_chat_turn(
                     yield _encode_sse(handoff_start)
 
                     async with SessionLocal() as delegation_session:
+                        from app.a2a.chat_delegation import load_accessible_peer_for_chat
+
+                        attached_peer = await load_accessible_peer_for_chat(
+                            delegation_session,
+                            peer_id=peer.id,
+                            user_id=current_user_id,
+                            workspace_id=turn_workspace_id,
+                        )
                         outcome = await execute_chat_peer_delegation(
                             delegation_session,
-                            peer=peer,
+                            peer=attached_peer,
                             user_id=current_user_id,
                             workspace_id=turn_workspace_id,
                             prompt=payload.message,
@@ -919,12 +943,7 @@ async def create_chat_turn(
 
                 # Short-lived final session: persist final assistant message, citations, and usage.
                 async with SessionLocal() as final_session:
-                    attached_assistant: ChatMessage | None = None
-                    if hasattr(final_session, "execute"):
-                        res = await final_session.execute(
-                            select(ChatMessage).where(ChatMessage.id == assistant_message_id)
-                        )
-                        attached_assistant = res.scalar_one_or_none()
+                    attached_assistant = await _load_assistant_message(final_session, assistant_message_id)
                     await persist_chat_turn_result(
                         final_session,
                         current_user=stream_user,
@@ -936,6 +955,7 @@ async def create_chat_turn(
                         stream_events=[item.model_dump(mode="json") for item in compact_persisted_events],
                         assistant_record=attached_assistant,
                     )
+                    persisted_terminal = True
 
                 for item in post_graph_events:
                     await asyncio.sleep(0)
@@ -946,8 +966,12 @@ async def create_chat_turn(
                             extra={"chat_id": str(session_id), "assistant_message_id": item.id.split(":", 1)[0]},
                         )
         except asyncio.CancelledError:
-            if assistant_created:
-                await _persist_stream_error(assistant_message_id, _error_event(event_id="", code="stream_interrupted", message="The server stopped before this turn finished"))
+            if assistant_created and not persisted_terminal:
+                await _persist_stream_error(
+                    assistant_message_id,
+                    _error_event(event_id="", code="stream_interrupted", message="The server stopped before this turn finished"),
+                    min_sequence=next_sequence,
+                )
             return
         except AppError as exc:
             logger.warning(
@@ -956,15 +980,15 @@ async def create_chat_turn(
             )
             event_id = payload.cursor or last_event_id or "error:0"
             event = _error_event(event_id=event_id, code=exc.code, message=exc.message, details=exc.details)
-            if assistant_created:
-                event = await _persist_stream_error(assistant_message_id, event)
+            if assistant_created and not persisted_terminal:
+                event = await _persist_stream_error(assistant_message_id, event, min_sequence=next_sequence)
             yield _encode_sse(event)
         except Exception:  # noqa: BLE001
             logger.exception(LogEvent.SSE_STREAM_ERROR, extra={"chat_id": str(session_id)})
             event_id = payload.cursor or last_event_id or "error:0"
             event = _error_event(event_id=event_id, code="stream_unexpected_error", message="Unexpected stream failure")
-            if assistant_created:
-                event = await _persist_stream_error(assistant_message_id, event)
+            if assistant_created and not persisted_terminal:
+                event = await _persist_stream_error(assistant_message_id, event, min_sequence=next_sequence)
             yield _encode_sse(event)
 
     async def check_delivery_access(*, force: bool = False) -> None:
@@ -993,13 +1017,19 @@ async def create_chat_turn(
 
     async def generate() -> AsyncIterator[str]:
         queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=256)
+        client_disconnected = False
 
         async def pump() -> None:
             try:
                 async for frame in produce():
-                    await queue.put(frame)
+                    if not client_disconnected:
+                        await queue.put(frame)
             finally:
-                await queue.put(None)
+                if not client_disconnected:
+                    try:
+                        queue.put_nowait(None)
+                    except asyncio.QueueFull:
+                        pass
 
         task = asyncio.create_task(pump(), name=f"chat-turn-{assistant_message_id}")
         _background_stream_tasks.add(task)
@@ -1035,6 +1065,13 @@ async def create_chat_turn(
                     return
                 yield frame
         finally:
+            client_disconnected = True
+            # Drain buffered frames so an already-blocked pump() wakes immediately and finishes persisting.
+            while not queue.empty():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
             # Replay is disposable; the original producer survives client disconnects.
             if payload.cursor or last_event_id:
                 task.cancel()

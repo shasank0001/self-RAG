@@ -7,7 +7,6 @@ from contextvars import ContextVar, Token
 from typing import Any
 from uuid import uuid4
 
-from fastapi import Request
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -65,20 +64,6 @@ def bind_request_context(**updates: Any):
         yield
     finally:
         _REQUEST_CONTEXT.reset(token)
-
-
-def _context_from_request(request: Request) -> dict[str, Any]:
-    path_params = request.path_params
-    context: dict[str, Any] = {
-        "request_id": request.headers.get("x-request-id") or str(uuid4()),
-        "chat_id": request.headers.get("x-chat-id") or path_params.get("session_id"),
-        "job_id": request.headers.get("x-job-id") or path_params.get("job_id"),
-        "bin_id": request.headers.get("x-bin-id") or path_params.get("bin_id"),
-        "provider": request.headers.get("x-provider"),
-        "model": request.headers.get("x-model"),
-        "fallback_attempt": request.headers.get("x-fallback-attempt"),
-    }
-    return _normalize_context(context)
 
 
 def _context_from_scope(scope: Scope) -> dict[str, Any]:

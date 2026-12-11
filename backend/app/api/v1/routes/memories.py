@@ -65,7 +65,11 @@ async def list_memories(
     stmt = select(UserMemory).where(UserMemory.user_id == current_user.id, ws_clause)
     if kind is not None:
         stmt = stmt.where(UserMemory.kind == kind)
-    rows = list(await session.scalars(stmt.order_by(UserMemory.updated_at.desc()).offset(offset).limit(limit)))
+    rows = list(
+        await session.scalars(
+            stmt.order_by(UserMemory.updated_at.desc(), UserMemory.id.desc()).offset(offset).limit(limit)
+        )
+    )
     return [MemoryResponse.model_validate(row) for row in rows]
 
 

@@ -25,8 +25,8 @@ pipeline:
     hybrid_enabled: true
     rrf_k: 60
     reranker_enabled: true
-    reranker_provider: lexical
-    reranker_model: rerank-english-v3.0
+    reranker_provider: onnx
+    reranker_model: ms-marco-MiniLM-L-12-v2
     reranker_top_n: 8
 
 embedding:

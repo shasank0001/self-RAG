@@ -224,7 +224,7 @@ async def list_connectors(
             .join(Bin, Bin.id == Connector.bin_id)
             .where(bin_filter, bin_access_clause(current_user.id))
             .options(selectinload(Connector.credential), selectinload(Connector.bin))
-            .order_by(Connector.created_at.desc())
+            .order_by(Connector.created_at.desc(), Connector.id.desc())
             .offset(offset)
             .limit(limit)
         )

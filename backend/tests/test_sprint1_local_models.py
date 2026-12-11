@@ -70,7 +70,10 @@ def test_reranker_factory_and_env_overrides() -> None:
     assert isinstance(build_reranker(none_cfg), NoOpReranker)
 
     default_cfg = SelfRagConfig()
-    assert isinstance(build_reranker(default_cfg), LexicalCrossReranker)
+    assert isinstance(build_reranker(default_cfg), LocalOnnxReranker)
+
+    lexical_cfg = load_pipeline_config(Settings(RERANKER_PROVIDER="lexical"))
+    assert isinstance(build_reranker(lexical_cfg), LexicalCrossReranker)
 
 
 @pytest.mark.asyncio
@@ -211,3 +214,42 @@ async def test_fastembed_provider_and_deterministic_test_cleanup(monkeypatch: py
     assert isinstance(provider, FastEmbedEmbeddingProvider)
     vecs = await provider.embed(["hello world", "second chunk"])
     assert vecs == [[0.25, 0.5, 0.75, 1.0], [0.25, 0.5, 0.75, 1.0]]
+
+
+def test_fastembed_reranker_maps_flashrank_short_model_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+    from types import SimpleNamespace
+
+    from app.services.retrieval import reranker as reranker_mod
+
+    reranker_mod._ONNX_MODEL_CACHE.clear()
+    captured_models: list[str] = []
+
+    class _FakeFastEmbedCE:
+        def __init__(self, model_name: str) -> None:
+            captured_models.append(model_name)
+
+        def rerank(self, query: str, documents: list[str]) -> list[float]:
+            return [0.9 for _ in documents]
+
+    real_import = importlib.import_module
+
+    def fake_import(name: str, package: str | None = None) -> Any:
+        if name == "flashrank":
+            raise ImportError("no flashrank")
+        if name == "fastembed.rerank.cross_encoder":
+            return SimpleNamespace(TextCrossEncoder=_FakeFastEmbedCE)
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    loaded = reranker_mod._load_onnx_reranker_backend("ms-marco-MiniLM-L-12-v2", preferred="onnx")
+    assert loaded is not None
+    assert loaded[0] == "fastembed"
+    assert captured_models == ["Xenova/ms-marco-MiniLM-L-12-v2"]
+    reranker_mod._ONNX_MODEL_CACHE.clear()
+
+
+def test_config_yaml_defaults_to_onnx_reranker() -> None:
+    cfg = load_pipeline_config(Settings(RERANKER_PROVIDER="", RERANKER_MODEL=""))
+    assert cfg.pipeline.retrieval.reranker_provider == "onnx"
+    assert cfg.pipeline.retrieval.reranker_model == "ms-marco-MiniLM-L-12-v2"

@@ -95,7 +95,9 @@ async def list_api_keys(
             ApiKey.created_by == current_user.id,
         )
 
-    records = list(await session.scalars(stmt.order_by(ApiKey.created_at.desc()).offset(offset).limit(limit)))
+    records = list(
+        await session.scalars(stmt.order_by(ApiKey.created_at.desc(), ApiKey.id.desc()).offset(offset).limit(limit))
+    )
     return [_serialize_api_key(record) for record in records]
 
 

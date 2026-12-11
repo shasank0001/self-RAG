@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import importlib
 import logging
+import threading
 from typing import Any, Protocol
 import warnings
 
@@ -17,6 +18,7 @@ from app.services.ingestion.errors import ExternalDependencyError
 
 logger = logging.getLogger(__name__)
 _FASTEMBED_MODEL_CACHE: dict[str, Any] = {}
+_FASTEMBED_MODEL_LOCK = threading.Lock()
 _TEST_ENVS = {"test", "testing"}
 _NON_PROD_ENVS = {"test", "testing", "development", "dev", "local"}
 
@@ -52,23 +54,24 @@ DeterministicEmbeddingProvider = DeterministicTestEmbeddingProvider
 
 
 def _load_fastembed_model(model_name: str) -> Any:
-    if model_name in _FASTEMBED_MODEL_CACHE:
-        return _FASTEMBED_MODEL_CACHE[model_name]
-    try:
-        fastembed_mod = importlib.import_module("fastembed")
-        text_embedding_cls = fastembed_mod.TextEmbedding
-    except ImportError as exc:
-        raise ExternalDependencyError(
-            stage="embed",
-            message=(
-                "FastEmbed local embeddings require the optional 'local-models' dependency "
-                "(install with: pip install 'fastembed>=0.5.0' or uv sync --extra local-models)."
-            ),
-            retriable=False,
-        ) from exc
-    instance = text_embedding_cls(model_name=model_name)
-    _FASTEMBED_MODEL_CACHE[model_name] = instance
-    return instance
+    with _FASTEMBED_MODEL_LOCK:
+        if model_name in _FASTEMBED_MODEL_CACHE:
+            return _FASTEMBED_MODEL_CACHE[model_name]
+        try:
+            fastembed_mod = importlib.import_module("fastembed")
+            text_embedding_cls = fastembed_mod.TextEmbedding
+        except ImportError as exc:
+            raise ExternalDependencyError(
+                stage="embed",
+                message=(
+                    "FastEmbed local embeddings require the optional 'local-models' dependency "
+                    "(install with: pip install 'fastembed>=0.5.0' or uv sync --extra local-models)."
+                ),
+                retriable=False,
+            ) from exc
+        instance = text_embedding_cls(model_name=model_name)
+        _FASTEMBED_MODEL_CACHE[model_name] = instance
+        return instance
 
 
 def _is_fastembed_available() -> bool:

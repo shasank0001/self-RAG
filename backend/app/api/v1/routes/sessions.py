@@ -58,7 +58,7 @@ async def list_sessions(
     result = await session.execute(
         select(ChatSession)
         .where(ChatSession.user_id == current_user.id, ChatSession.workspace_id == workspace_id)
-        .order_by(ChatSession.created_at.desc())
+        .order_by(ChatSession.created_at.desc(), ChatSession.id.desc())
         .offset(offset)
         .limit(limit)
     )

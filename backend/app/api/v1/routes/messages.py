@@ -65,7 +65,7 @@ async def list_messages(
     result = await session.execute(
         select(ChatMessage)
         .where(ChatMessage.session_id == session_id, ChatMessage.user_id == current_user.id)
-        .order_by(ChatMessage.created_at.asc())
+        .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
         .offset(offset)
         .limit(limit)
     )

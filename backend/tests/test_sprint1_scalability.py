@@ -151,3 +151,44 @@ def test_request_context_middleware_is_pure_asgi_and_sets_headers() -> None:
         assert sse.headers["x-request-id"]
         assert "data: chunk1" in sse.text
         assert "data: chunk2" in sse.text
+
+
+@pytest.mark.asyncio
+async def test_persist_stream_error_advances_cursor_past_live_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import asynccontextmanager
+
+    from app.api.v1.routes import chat as chat_routes
+    from app.models.chat_message import ChatMessage
+
+    msg_id = uuid4()
+    record = SimpleNamespace(
+        id=msg_id,
+        provider_metadata={
+            "stream": {
+                "status": "running",
+                "cursor_max": f"{msg_id}:2",
+                "events": [
+                    {"id": f"{msg_id}:1", "event": "thinking", "data": {}, "ts": "2026-12-11T00:00:00Z"},
+                    {"id": f"{msg_id}:2", "event": "thinking", "data": {}, "ts": "2026-12-11T00:00:01Z"},
+                ],
+            }
+        },
+        updated_at=None,
+    )
+
+    class _FakeSession:
+        async def get(self, model: Any, pk: Any) -> Any:
+            return record if model is ChatMessage and pk == msg_id else None
+
+        async def commit(self) -> None:
+            return None
+
+    @asynccontextmanager
+    async def _fake_session_local():
+        yield _FakeSession()
+
+    monkeypatch.setattr(chat_routes, "SessionLocal", _fake_session_local)
+    err_event = chat_routes._error_event(event_id="", code="upstream_timeout", message="Timed out")
+    persisted = await chat_routes._persist_stream_error(msg_id, err_event, min_sequence=25)
+    assert persisted.id == f"{msg_id}:25"
+    assert record.provider_metadata["stream"]["cursor_max"] == f"{msg_id}:25"

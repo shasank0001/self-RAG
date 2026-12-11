@@ -5,6 +5,7 @@ import importlib
 import logging
 import math
 import re
+import threading
 from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
@@ -19,6 +20,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _ONNX_MODEL_CACHE: dict[tuple[str, str], tuple[str, Any]] = {}
+_ONNX_MODEL_LOCK = threading.Lock()
+_FASTEMBED_RERANK_MODEL_ALIASES: dict[str, str] = {
+    "ms-marco-MiniLM-L-12-v2": "Xenova/ms-marco-MiniLM-L-12-v2",
+    "ms-marco-TinyBERT-L-2-v2": "Xenova/ms-marco-TinyBERT-L-2-v2",
+}
 
 
 def _tokenize(text: str) -> list[str]:
@@ -130,167 +136,137 @@ class LexicalCrossReranker:
         return reranked
 
 
-class CohereReranker:
+class _HttpApiReranker:
+    """Shared HTTP API reranker base with calibrated [0, 1] scores and lexical fallback."""
+
+    _provider_label: str = "http"
+    _endpoint_url: str = ""
+
+    def __init__(self, *, api_key: str, model: str) -> None:
+        self._api_key = api_key
+        self._model = model
+        self._fallback = LexicalCrossReranker()
+
+    async def rerank(
+        self,
+        *,
+        query: str,
+        documents: list[RetrievedDocument],
+        top_n: int,
+    ) -> list[RetrievedDocument]:
+        if not documents or top_n <= 0:
+            return []
+        if not self._api_key:
+            return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
+
+        payload = {
+            "model": self._model,
+            "query": query,
+            "documents": [doc.chunk_text for doc in documents],
+            "top_n": min(top_n, len(documents)),
+        }
+        try:
+            async with managed_http_client(httpx.AsyncClient, timeout=10.0) as client:
+                response = await client.post(
+                    self._endpoint_url,
+                    headers={
+                        "Authorization": f"Bearer {self._api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+            if response.status_code >= 400:
+                logger.warning(
+                    "%s reranker returned HTTP %s; falling back to lexical reranker",
+                    self._provider_label,
+                    response.status_code,
+                )
+                return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
+            body = response.json()
+            results = body.get("results")
+            if not isinstance(results, list):
+                return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
+
+            reranked: list[RetrievedDocument] = []
+            for entry in results:
+                if not isinstance(entry, dict):
+                    continue
+                doc_index = entry.get("index")
+                relevance = entry.get("relevance_score")
+                if isinstance(doc_index, int) and 0 <= doc_index < len(documents):
+                    raw_score = float(relevance) if relevance is not None else documents[doc_index].score
+                    reranked.append(
+                        documents[doc_index].model_copy(update={"score": normalize_rerank_score(raw_score)})
+                    )
+            return reranked[:top_n] if reranked else await self._fallback.rerank(
+                query=query, documents=documents, top_n=top_n
+            )
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError, KeyError):
+            logger.warning("%s reranker failed; falling back to lexical reranker", self._provider_label, exc_info=True)
+            return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
+
+
+class CohereReranker(_HttpApiReranker):
     """API-backed Cohere cross-encoder reranker with graceful fallback to LexicalCrossReranker."""
 
+    _provider_label = "cohere"
+    _endpoint_url = "https://api.cohere.com/v2/rerank"
+
     def __init__(self, *, api_key: str, model: str = "rerank-english-v3.0") -> None:
-        self._api_key = api_key
-        self._model = model
-        self._fallback = LexicalCrossReranker()
-
-    async def rerank(
-        self,
-        *,
-        query: str,
-        documents: list[RetrievedDocument],
-        top_n: int,
-    ) -> list[RetrievedDocument]:
-        if not documents or top_n <= 0:
-            return []
-        if not self._api_key:
-            return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
-
-        payload = {
-            "model": self._model,
-            "query": query,
-            "documents": [doc.chunk_text for doc in documents],
-            "top_n": min(top_n, len(documents)),
-        }
-        try:
-            async with managed_http_client(httpx.AsyncClient, timeout=10.0) as client:
-                response = await client.post(
-                    "https://api.cohere.com/v2/rerank",
-                    headers={
-                        "Authorization": f"Bearer {self._api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
-            if response.status_code >= 400:
-                logger.warning("cohere reranker returned HTTP %s; falling back to lexical reranker", response.status_code)
-                return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
-            body = response.json()
-            results = body.get("results")
-            if not isinstance(results, list):
-                return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
-
-            reranked: list[RetrievedDocument] = []
-            for entry in results:
-                if not isinstance(entry, dict):
-                    continue
-                doc_index = entry.get("index")
-                relevance = entry.get("relevance_score")
-                if isinstance(doc_index, int) and 0 <= doc_index < len(documents):
-                    raw_score = float(relevance) if relevance is not None else documents[doc_index].score
-                    reranked.append(
-                        documents[doc_index].model_copy(update={"score": normalize_rerank_score(raw_score)})
-                    )
-            return reranked[:top_n] if reranked else await self._fallback.rerank(
-                query=query, documents=documents, top_n=top_n
-            )
-        except (httpx.HTTPError, OSError, TimeoutError, ValueError, KeyError):
-            logger.warning("cohere reranker failed; falling back to lexical reranker", exc_info=True)
-            return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
+        super().__init__(api_key=api_key, model=model)
 
 
-class JinaReranker:
+class JinaReranker(_HttpApiReranker):
     """API-backed Jina AI cross-encoder reranker with calibrated [0, 1] scores and lexical fallback."""
 
+    _provider_label = "jina"
+    _endpoint_url = "https://api.jina.ai/v1/rerank"
+
     def __init__(self, *, api_key: str, model: str = "jina-reranker-v2-base-multilingual") -> None:
-        self._api_key = api_key
-        self._model = model
-        self._fallback = LexicalCrossReranker()
-
-    async def rerank(
-        self,
-        *,
-        query: str,
-        documents: list[RetrievedDocument],
-        top_n: int,
-    ) -> list[RetrievedDocument]:
-        if not documents or top_n <= 0:
-            return []
-        if not self._api_key:
-            return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
-
-        payload = {
-            "model": self._model,
-            "query": query,
-            "documents": [doc.chunk_text for doc in documents],
-            "top_n": min(top_n, len(documents)),
-        }
-        try:
-            async with managed_http_client(httpx.AsyncClient, timeout=10.0) as client:
-                response = await client.post(
-                    "https://api.jina.ai/v1/rerank",
-                    headers={
-                        "Authorization": f"Bearer {self._api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
-            if response.status_code >= 400:
-                logger.warning("jina reranker returned HTTP %s; falling back to lexical reranker", response.status_code)
-                return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
-            body = response.json()
-            results = body.get("results")
-            if not isinstance(results, list):
-                return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
-
-            reranked: list[RetrievedDocument] = []
-            for entry in results:
-                if not isinstance(entry, dict):
-                    continue
-                doc_index = entry.get("index")
-                relevance = entry.get("relevance_score")
-                if isinstance(doc_index, int) and 0 <= doc_index < len(documents):
-                    raw_score = float(relevance) if relevance is not None else documents[doc_index].score
-                    reranked.append(
-                        documents[doc_index].model_copy(update={"score": normalize_rerank_score(raw_score)})
-                    )
-            return reranked[:top_n] if reranked else await self._fallback.rerank(
-                query=query, documents=documents, top_n=top_n
-            )
-        except (httpx.HTTPError, OSError, TimeoutError, ValueError, KeyError):
-            logger.warning("jina reranker failed; falling back to lexical reranker", exc_info=True)
-            return await self._fallback.rerank(query=query, documents=documents, top_n=top_n)
+        super().__init__(api_key=api_key, model=model)
 
 
 def _load_onnx_reranker_backend(model_name: str, preferred: str = "onnx") -> tuple[str, Any] | None:
-    """Load and cache an optional local ONNX cross-encoder (flashrank or fastembed)."""
+    """Load and cache an optional local ONNX cross-encoder (flashrank or fastembed) thread-safely."""
     cache_key = (preferred, model_name)
-    if cache_key in _ONNX_MODEL_CACHE:
-        return _ONNX_MODEL_CACHE[cache_key]
+    with _ONNX_MODEL_LOCK:
+        if cache_key in _ONNX_MODEL_CACHE:
+            return _ONNX_MODEL_CACHE[cache_key]
 
-    order = ("flashrank", "fastembed") if preferred in {"flashrank", "onnx"} else ("fastembed", "flashrank")
-    for backend_name in order:
-        if backend_name == "flashrank":
-            try:
-                flashrank_mod = importlib.import_module("flashrank")
-                ranker_cls = flashrank_mod.Ranker
-                instance = ranker_cls(model_name=model_name)
-                result = ("flashrank", (instance, flashrank_mod.RerankRequest))
-                _ONNX_MODEL_CACHE[cache_key] = result
-                return result
-            except ImportError:
-                continue
-            except Exception:  # noqa: BLE001
-                logger.warning("Failed initializing flashrank model %r; trying next backend", model_name, exc_info=True)
-                continue
-        if backend_name == "fastembed":
-            try:
-                ce_mod = importlib.import_module("fastembed.rerank.cross_encoder")
-                ce_cls = ce_mod.TextCrossEncoder
-                instance = ce_cls(model_name=model_name)
-                result = ("fastembed", instance)
-                _ONNX_MODEL_CACHE[cache_key] = result
-                return result
-            except ImportError:
-                continue
-            except Exception:  # noqa: BLE001
-                logger.warning("Failed initializing fastembed cross-encoder %r", model_name, exc_info=True)
-                continue
-    return None
+        order = ("flashrank", "fastembed") if preferred in {"flashrank", "onnx"} else ("fastembed", "flashrank")
+        for backend_name in order:
+            if backend_name == "flashrank":
+                try:
+                    flashrank_mod = importlib.import_module("flashrank")
+                    ranker_cls = flashrank_mod.Ranker
+                    instance = ranker_cls(model_name=model_name)
+                    result = ("flashrank", (instance, flashrank_mod.RerankRequest))
+                    _ONNX_MODEL_CACHE[cache_key] = result
+                    return result
+                except ImportError:
+                    continue
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "Failed initializing flashrank model %r; trying next backend",
+                        model_name,
+                        exc_info=True,
+                    )
+                    continue
+            if backend_name == "fastembed":
+                try:
+                    ce_mod = importlib.import_module("fastembed.rerank.cross_encoder")
+                    ce_cls = ce_mod.TextCrossEncoder
+                    resolved_model = _FASTEMBED_RERANK_MODEL_ALIASES.get(model_name, model_name)
+                    instance = ce_cls(model_name=resolved_model)
+                    result = ("fastembed", instance)
+                    _ONNX_MODEL_CACHE[cache_key] = result
+                    return result
+                except ImportError:
+                    continue
+                except Exception:  # noqa: BLE001
+                    logger.warning("Failed initializing fastembed cross-encoder %r", model_name, exc_info=True)
+                    continue
+        return None
 
 
 class LocalOnnxReranker:

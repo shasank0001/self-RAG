@@ -77,8 +77,8 @@ class RetrievalConfig(BaseModel):
     hybrid_enabled: bool = True
     rrf_k: int = 60
     reranker_enabled: bool = True
-    reranker_provider: Literal["none", "lexical", "cohere", "jina", "onnx", "flashrank"] = "lexical"
-    reranker_model: str = "rerank-english-v3.0"
+    reranker_provider: Literal["none", "lexical", "cohere", "jina", "onnx", "flashrank"] = "onnx"
+    reranker_model: str = "ms-marco-MiniLM-L-12-v2"
     reranker_top_n: int = 8
 
 
