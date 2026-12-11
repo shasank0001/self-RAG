@@ -157,6 +157,89 @@ class SelfRagConfig(BaseModel):
     prompts: PromptConfig = Field(default_factory=PromptConfig)
 
 
+DEFAULT_LLM_MODELS: dict[str, str] = {
+    "openrouter": "openai/gpt-5.4-mini",
+    "openai": "gpt-4o-mini",
+    "cerebras": "llama-3.3-70b",
+    "ollama": "llama3.2",
+}
+
+DEFAULT_EMBEDDING_SPECS: dict[str, tuple[str, int]] = {
+    "openrouter": ("openai/text-embedding-3-small", 1536),
+    "openai": ("text-embedding-3-small", 1536),
+    "ollama": ("nomic-embed-text", 768),
+    "deterministic": ("deterministic-v1", 1536),
+}
+
+_DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
+
+
+def _has_custom_ollama_url(settings: Settings) -> bool:
+    configured = settings.ollama_base_url.strip().rstrip("/")
+    return bool(configured) and configured != _DEFAULT_OLLAMA_BASE_URL
+
+
+def _apply_env_overrides(config: SelfRagConfig, settings: Settings) -> SelfRagConfig:
+    explicit_llm_provider = settings.llm_provider.strip().lower()
+    explicit_llm_model = settings.llm_model.strip()
+
+    target_llm_provider: str | None = explicit_llm_provider or None
+    if target_llm_provider is None and not settings.openrouter_api_key.strip():
+        if settings.openai_api_key.strip():
+            target_llm_provider = "openai"
+        elif settings.cerebras_api_key.strip():
+            target_llm_provider = "cerebras"
+        elif _has_custom_ollama_url(settings):
+            target_llm_provider = "ollama"
+
+    if target_llm_provider or explicit_llm_model:
+        base_provider = config.llm.fallback_chain[0]
+        provider = target_llm_provider or base_provider
+        if explicit_llm_model:
+            model = explicit_llm_model
+        elif provider == base_provider:
+            model = config.llm.fallback_models.get(provider, DEFAULT_LLM_MODELS.get(provider, "gpt-4o-mini"))
+        else:
+            model = config.llm.fallback_models.get(provider) or DEFAULT_LLM_MODELS.get(provider, "gpt-4o-mini")
+
+        config.llm.nodes = {
+            node_name: LLMNodeConfig(provider=provider, model=model)
+            for node_name in config.llm.nodes
+        }
+        config.llm.fallback_chain = [provider]
+        config.llm.fallback_models = {**config.llm.fallback_models, provider: model}
+
+    explicit_emb_provider = settings.embedding_provider.strip().lower()
+    explicit_emb_model = settings.embedding_model.strip()
+    explicit_emb_dims = settings.embedding_dimensions
+
+    base_emb_provider = config.embedding.active_provider.strip().lower()
+    target_emb_provider: str | None = explicit_emb_provider or None
+    if target_emb_provider is None and not settings.openrouter_api_key.strip():
+        if settings.openai_api_key.strip():
+            target_emb_provider = "openai"
+        elif _has_custom_ollama_url(settings):
+            target_emb_provider = "ollama"
+
+    if target_emb_provider:
+        config.embedding.active_provider = target_emb_provider
+        if not explicit_emb_model and target_emb_provider != base_emb_provider:
+            default_model, default_dims = DEFAULT_EMBEDDING_SPECS.get(
+                target_emb_provider,
+                (config.embedding.active_model, config.embedding.dimensions),
+            )
+            config.embedding.active_model = default_model
+            if explicit_emb_dims is None:
+                config.embedding.dimensions = default_dims
+
+    if explicit_emb_model:
+        config.embedding.active_model = explicit_emb_model
+    if explicit_emb_dims is not None:
+        config.embedding.dimensions = explicit_emb_dims
+
+    return config
+
+
 def _resolve_pipeline_config_path(settings: Settings) -> Path:
     configured_path = Path(settings.pipeline_config_path)
     if configured_path.is_absolute():
@@ -170,7 +253,7 @@ def load_pipeline_config(settings: Settings | None = None) -> SelfRagConfig:
     config_path = _resolve_pipeline_config_path(settings)
 
     if not config_path.exists():
-        return SelfRagConfig()
+        return _apply_env_overrides(SelfRagConfig(), settings)
 
     loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     if loaded is None:
@@ -178,7 +261,8 @@ def load_pipeline_config(settings: Settings | None = None) -> SelfRagConfig:
     if not isinstance(loaded, dict):
         raise ValueError("config.yaml root must be a mapping")
 
-    return SelfRagConfig.model_validate(loaded)
+    config = SelfRagConfig.model_validate(loaded)
+    return _apply_env_overrides(config, settings)
 
 
 @lru_cache

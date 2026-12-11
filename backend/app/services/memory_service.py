@@ -63,14 +63,18 @@ async def compute_memory_embedding(
         return None
     import httpx
 
-    from app.core.pipeline_config import get_pipeline_config
+    from app.core.pipeline_config import get_pipeline_config, load_pipeline_config
     from app.services.ingestion.embeddings import build_embedding_provider_from_values
     from app.services.ingestion.errors import ExternalDependencyError
 
     provider = embedding_provider
     if provider is None:
         resolved = settings or get_settings()
-        emb_cfg = get_pipeline_config().embedding
+        emb_cfg = (
+            load_pipeline_config(resolved).embedding
+            if settings is not None
+            else get_pipeline_config().embedding
+        )
         provider_name = (emb_cfg.active_provider or "").lower()
         if provider_name == "openai" and not resolved.openai_api_key:
             return None

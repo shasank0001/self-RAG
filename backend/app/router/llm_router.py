@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from app.api.middleware.request_context import bind_request_context, update_request_context
 from app.core.config import Settings, get_settings
 from app.core.http_client import managed_http_client
-from app.core.pipeline_config import LLMNodeConfig, SelfRagConfig, get_pipeline_config
+from app.core.pipeline_config import LLMNodeConfig, SelfRagConfig, get_pipeline_config, load_pipeline_config
 from app.core.tracing import start_span
 from app.observability.costs import extract_usage_from_payload, get_cost_calculator
 from app.observability.events import LogEvent
@@ -695,7 +695,10 @@ class LLMRouter:
         adapters: dict[str, ProviderAdapter] | None = None,
     ) -> None:
         self._settings = settings or get_settings()
-        self._pipeline_config = pipeline_config or get_pipeline_config()
+        self._pipeline_config = (
+            pipeline_config
+            or (load_pipeline_config(self._settings) if settings is not None else get_pipeline_config())
+        )
         self._adapters = adapters or _build_default_adapters(self._settings)
 
     def _resolve_node_config(self, node_name: str) -> LLMNodeConfig:

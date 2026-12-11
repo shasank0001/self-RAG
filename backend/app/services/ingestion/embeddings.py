@@ -215,9 +215,12 @@ def build_embedding_provider_from_values(
 
 
 def build_embedding_provider(settings: Settings) -> EmbeddingProvider:
+    from app.core.pipeline_config import load_pipeline_config
+
+    emb_cfg = load_pipeline_config(settings).embedding
     return build_embedding_provider_from_values(
-        provider_name=settings.embedding_provider,
-        model_name=settings.embedding_model,
-        dimensions=settings.embedding_dimensions,
+        provider_name=emb_cfg.active_provider,
+        model_name=emb_cfg.active_model,
+        dimensions=emb_cfg.dimensions,
         settings=settings,
     )

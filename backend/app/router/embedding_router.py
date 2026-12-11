@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from app.core.config import Settings, get_settings
-from app.core.pipeline_config import SelfRagConfig, get_pipeline_config
+from app.core.pipeline_config import SelfRagConfig, get_pipeline_config, load_pipeline_config
 from app.pipeline.state import SelectedBin
 from app.services.ingestion.embeddings import (
     EmbeddingProvider,
@@ -37,7 +37,10 @@ class EmbeddingRouter:
         pipeline_config: SelfRagConfig | None = None,
     ) -> None:
         self._settings = settings or get_settings()
-        self._pipeline_config = pipeline_config or get_pipeline_config()
+        self._pipeline_config = (
+            pipeline_config
+            or (load_pipeline_config(self._settings) if settings is not None else get_pipeline_config())
+        )
         self._provider_cache: dict[tuple[str, str, int], EmbeddingProvider] = {}
 
     def _default_resolution(self) -> EmbeddingResolution:

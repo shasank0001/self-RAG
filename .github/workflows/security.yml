@@ -47,10 +47,20 @@ jobs:
       - name: Build backend image
         run: docker build -f infra/docker/backend.Dockerfile -t self-rag-backend:latest .
 
+      - name: Build frontend image
+        run: docker build -f frontend/Dockerfile -t self-rag-frontend:latest .
+
       - name: Trivy scan backend image
         uses: aquasecurity/trivy-action@0.28.0
         with:
           image-ref: self-rag-backend:latest
+          exit-code: "1"
+          severity: "CRITICAL,HIGH"
+
+      - name: Trivy scan frontend image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: self-rag-frontend:latest
           exit-code: "1"
           severity: "CRITICAL,HIGH"
 
@@ -61,7 +71,11 @@ jobs:
           sudo mv conftest /usr/local/bin/conftest
 
       - name: Export image metadata for policy checks
-        run: docker image inspect self-rag-backend:latest > image_inspect.json
+        run: |
+          docker image inspect self-rag-backend:latest > backend_image_inspect.json
+          docker image inspect self-rag-frontend:latest > frontend_image_inspect.json
 
       - name: Policy check (conftest)
-        run: conftest test image_inspect.json -p ops/policies
+        run: |
+          conftest test backend_image_inspect.json -p ops/policies
+          conftest test frontend_image_inspect.json -p ops/policies
