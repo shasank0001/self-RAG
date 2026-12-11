@@ -3,12 +3,19 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useBins } from "@/hooks/useBins";
-import { API_BASE_URL, apiFetch } from "@/lib/api/client";
+import { apiFetch, getApiBaseUrl } from "@/lib/api/client";
 import { useWorkspace } from "@/lib/workspace/context";
 import type { ApiKeyCreatedRecord, ApiKeyRecord } from "@/types/apiKeys";
 
 function resolveMcpEndpointUrl(): string {
-  return `${API_BASE_URL.trim().replace(/\/$/, "")}/mcp`;
+  const configured = getApiBaseUrl().trim().replace(/\/$/, "");
+  if (configured) {
+    return `${configured}/mcp`;
+  }
+  if (typeof window !== "undefined" && window.location?.origin) {
+    return `${window.location.origin.replace(/\/$/, "")}/mcp`;
+  }
+  return "/mcp";
 }
 
 export function ApiKeysMcpPanel() {
@@ -83,7 +90,7 @@ export function ApiKeysMcpPanel() {
     return JSON.stringify(
       {
         mcpServers: {
-          "self-rag-knowledge": {
+          "self-rag-atlas": {
             url: resolveMcpEndpointUrl(),
             headers,
           },

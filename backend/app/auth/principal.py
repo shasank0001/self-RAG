@@ -13,8 +13,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.clerk import verify_clerk_token
-from app.auth.dependencies import bearer_scheme
+from app.auth.dependencies import bearer_scheme, verify_access_token
 from app.core.errors import ForbiddenError, UnauthorizedError
 from app.db.session import get_db_session
 from app.models.api_key import ApiKey
@@ -104,7 +103,7 @@ async def resolve_principal_from_bearer(
             actor_label=f"api_key:{api_key.key_prefix}",
         )
 
-    claims = await asyncio.to_thread(verify_clerk_token, token)
+    claims = await asyncio.to_thread(verify_access_token, token)
     sync_result = await get_or_create_user_from_claims(session, claims)
     if sync_result.created or session.dirty:
         await session.commit()

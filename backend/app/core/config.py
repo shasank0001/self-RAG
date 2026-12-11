@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Any, Literal
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,6 +27,14 @@ class Settings(BaseSettings):
     )
 
     operator_clerk_user_ids: str = Field(default="", alias="OPERATOR_CLERK_USER_IDS")
+    auth_provider: str = Field(default="", alias="AUTH_PROVIDER")
+    local_auth_jwt_secret: str = Field(default="", alias="LOCAL_AUTH_JWT_SECRET")
+    local_auth_jwt_ttl_seconds: int = Field(default=60 * 60 * 24 * 7, alias="LOCAL_AUTH_JWT_TTL_SECONDS", ge=300)
+
+    oidc_issuer: str = Field(default="", alias="OIDC_ISSUER")
+    oidc_jwks_url: str = Field(default="", alias="OIDC_JWKS_URL")
+    oidc_audience: str = Field(default="", alias="OIDC_AUDIENCE")
+
     clerk_issuer: str = Field(default="", alias="CLERK_ISSUER")
     clerk_jwks_url: str = Field(default="", alias="CLERK_JWKS_URL")
     clerk_audience: str = Field(default="", alias="CLERK_AUDIENCE")
@@ -44,9 +53,11 @@ class Settings(BaseSettings):
     )
     pinecone_host: str = Field(default="", alias="PINECONE_HOST")
 
-    embedding_provider: str = Field(default="openrouter", alias="EMBEDDING_PROVIDER")
-    embedding_model: str = Field(default="openai/text-embedding-3-small", alias="EMBEDDING_MODEL")
-    embedding_dimensions: int = Field(default=1536, alias="EMBEDDING_DIMENSIONS")
+    llm_provider: str = Field(default="", alias="LLM_PROVIDER")
+    llm_model: str = Field(default="", alias="LLM_MODEL")
+    embedding_provider: str = Field(default="", alias="EMBEDDING_PROVIDER")
+    embedding_model: str = Field(default="", alias="EMBEDDING_MODEL")
+    embedding_dimensions: int | None = Field(default=None, alias="EMBEDDING_DIMENSIONS")
     vector_index_backend: str = Field(default="pgvector", alias="VECTOR_INDEX_BACKEND")
 
     redis_url: str = Field(default="", alias="REDIS_URL")
@@ -99,6 +110,32 @@ class Settings(BaseSettings):
     rate_limit_max_buckets: int = Field(default=10_000, alias="RATE_LIMIT_MAX_BUCKETS", ge=100)
     rate_limit_use_redis: bool = Field(default=True, alias="RATE_LIMIT_USE_REDIS")
     request_body_limit_bytes: int = Field(default=2_097_152, alias="REQUEST_BODY_LIMIT_BYTES")
+
+    @property
+    def resolved_auth_provider(self) -> Literal["local", "oidc", "clerk"]:
+        explicit = self.auth_provider.strip().lower()
+        if explicit in {"local", "oidc", "clerk"}:
+            return explicit  # type: ignore[return-value]
+        if self.clerk_issuer.strip() or self.clerk_jwks_url.strip():
+            return "clerk"
+        if self.oidc_issuer.strip() or self.oidc_jwks_url.strip():
+            return "oidc"
+        return "local"
+
+    @field_validator("auth_provider")
+    @classmethod
+    def validate_auth_provider(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized and normalized not in {"local", "oidc", "clerk"}:
+            raise ValueError("AUTH_PROVIDER must be one of: local, oidc, clerk")
+        return normalized
+
+    @field_validator("embedding_dimensions", mode="before")
+    @classmethod
+    def empty_str_to_none_for_embedding_dimensions(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @property
     def resolved_celery_broker_url(self) -> str:

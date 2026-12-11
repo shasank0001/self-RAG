@@ -59,8 +59,11 @@ def _resolve_cors_origins(settings: Settings) -> list[str]:
     if configured:
         return configured
 
-    # Local development defaults for Vite and localhost aliases.
-    origins: list[str] = []
+    # Local development defaults for Docker Compose frontend, Vite, and localhost aliases.
+    origins: list[str] = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
     for port in range(5173, 5181):
         origins.append(f"http://localhost:{port}")
         origins.append(f"http://127.0.0.1:{port}")

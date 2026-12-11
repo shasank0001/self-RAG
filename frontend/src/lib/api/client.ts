@@ -1,4 +1,5 @@
 import { getToken } from "@/lib/auth/token";
+import { getApiBaseUrl } from "@/lib/config";
 
 export type ApiClientOptions = {
   method?: string;
@@ -34,7 +35,8 @@ export class ApiError extends Error {
   }
 }
 
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
+export { getApiBaseUrl };
+export const API_BASE_URL = getApiBaseUrl();
 
 let selectedWorkspaceId: string | null = null;
 let scopeController = new AbortController();
@@ -71,7 +73,7 @@ async function responseError(response: Response): Promise<ApiError> {
 export async function apiDownload(path: string, filename: string): Promise<void> {
   const scope = captureScope();
   const token = await getToken();
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetch(`${getApiBaseUrl()}${path}`, {
     headers: {
       ...scope.headers,
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -94,7 +96,7 @@ export async function apiFetch<T>(path: string, options: ApiClientOptions = {}):
   const scope = captureScope(signal);
   const token = await getToken();
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetch(`${getApiBaseUrl()}${path}`, {
     method,
     headers: {
       "Content-Type": "application/json",
@@ -125,7 +127,7 @@ export async function streamPost(
   const scope = captureScope(signal);
   const token = await getToken();
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetch(`${getApiBaseUrl()}${path}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -154,7 +156,7 @@ export async function apiUpload<T>(
   const scope = captureScope(signal);
   const token = await getToken();
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetch(`${getApiBaseUrl()}${path}`, {
     method: "POST",
     headers: {
       ...scope.headers,

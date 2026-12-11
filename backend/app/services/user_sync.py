@@ -5,6 +5,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.clerk import ClerkClaims
+from app.core.config import get_settings
 from app.core.errors import UnauthorizedError
 from app.models.user import User
 
@@ -22,7 +23,12 @@ async def get_or_create_user_from_claims(session: AsyncSession, claims: ClerkCla
             user = result.scalar_one_or_none()
 
             if user is None:
-                user = User(clerk_user_id=claims.sub, email=claims.email, is_active=True)
+                user = User(
+                    clerk_user_id=claims.sub,
+                    email=claims.email,
+                    auth_provider=get_settings().resolved_auth_provider,
+                    is_active=True,
+                )
                 session.add(user)
                 await session.flush()
                 return UserSyncResult(user=user, created=True)

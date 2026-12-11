@@ -3,14 +3,18 @@ import { createRoot } from "react-dom/client";
 import { RouterProvider } from "react-router-dom";
 import { ClerkProvider } from "@clerk/react";
 import { AppProviders } from "./app/providers";
+import { getAuthProvider, getClerkPublishableKey, isBypassAuth } from "./lib/config";
 import { router } from "./routes";
 import "./styles.css";
 
-const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY;
-const bypassAuth = import.meta.env.VITE_BYPASS_AUTH === "true";
+const authProvider = getAuthProvider();
+const clerkPublishableKey = getClerkPublishableKey();
+const bypassAuth = isBypassAuth();
 
-if (!clerkPublishableKey && !bypassAuth) {
-  throw new Error("Missing VITE_CLERK_PUBLISHABLE_KEY in frontend environment");
+if (authProvider === "clerk" && !clerkPublishableKey && !bypassAuth) {
+  throw new Error(
+    "Missing VITE_CLERK_PUBLISHABLE_KEY in frontend environment while VITE_AUTH_PROVIDER=clerk",
+  );
 }
 
 const appTree = (
@@ -21,7 +25,7 @@ const appTree = (
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    {clerkPublishableKey ? (
+    {authProvider === "clerk" && clerkPublishableKey && !bypassAuth ? (
       <ClerkProvider publishableKey={clerkPublishableKey}>{appTree}</ClerkProvider>
     ) : (
       appTree

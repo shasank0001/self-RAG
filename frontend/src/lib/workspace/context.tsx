@@ -11,6 +11,8 @@ import {
 import { useAuth } from "@clerk/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { setApiWorkspace } from "@/lib/api/client";
+import { useOptionalLocalAuth } from "@/lib/auth/localAuth";
+import { isBypassAuth } from "@/lib/config";
 import { useChatStore } from "@/store/chatStore";
 import type { Workspace } from "@/types/workspace";
 
@@ -124,8 +126,6 @@ function AccountScope({
   );
 }
 
-const bypassAuth = import.meta.env.VITE_BYPASS_AUTH === "true";
-
 function ClerkWorkspaceProvider({ children }: PropsWithChildren) {
   const { userId } = useAuth();
   return (
@@ -136,9 +136,19 @@ function ClerkWorkspaceProvider({ children }: PropsWithChildren) {
 }
 
 export function WorkspaceProvider({ children }: PropsWithChildren) {
-  if (bypassAuth) {
+  const localAuth = useOptionalLocalAuth();
+
+  if (isBypassAuth()) {
     return (
       <AccountScope key="bypass-auth" userId="bypass-auth">
+        {children}
+      </AccountScope>
+    );
+  }
+  if (localAuth !== null) {
+    const localUserId = localAuth.user?.user_id ?? null;
+    return (
+      <AccountScope key={localUserId ?? "signed-out"} userId={localUserId}>
         {children}
       </AccountScope>
     );

@@ -53,7 +53,17 @@ async def lock_workspace(
 
 
 async def verified_emails(user: User) -> set[str]:
-    secret = get_settings().clerk_secret_key
+    settings = get_settings()
+    provider = (
+        settings.resolved_auth_provider
+        if hasattr(settings, "resolved_auth_provider")
+        else (getattr(settings, "auth_provider", "clerk") or "clerk").strip().lower()
+    )
+    if provider != "clerk":
+        email = (user.email or "").strip().casefold()
+        return {email} if email else set()
+
+    secret = settings.clerk_secret_key
     if not secret:
         raise UpstreamError(message="Invitation acceptance requires Clerk server configuration")
     try:

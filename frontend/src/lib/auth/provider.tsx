@@ -1,8 +1,8 @@
 import { useAuth } from "@clerk/react";
 import { type PropsWithChildren, useLayoutEffect } from "react";
+import { LocalAuthProvider } from "@/lib/auth/localAuth";
 import { setTokenGetter } from "@/lib/auth/token";
-
-const bypassAuth = import.meta.env.VITE_BYPASS_AUTH === "true";
+import { getAuthProvider, isBypassAuth } from "@/lib/config";
 
 function ClerkTokenBridge() {
   const { getToken } = useAuth();
@@ -18,10 +18,18 @@ function ClerkTokenBridge() {
 }
 
 export function AuthProvider({ children }: PropsWithChildren) {
-  return (
-    <>
-      {bypassAuth ? null : <ClerkTokenBridge />}
-      {children}
-    </>
-  );
+  if (isBypassAuth()) {
+    return <>{children}</>;
+  }
+
+  if (getAuthProvider() === "clerk") {
+    return (
+      <>
+        <ClerkTokenBridge />
+        {children}
+      </>
+    );
+  }
+
+  return <LocalAuthProvider>{children}</LocalAuthProvider>;
 }

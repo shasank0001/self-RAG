@@ -1,8 +1,10 @@
 import { Show, SignInButton, SignUpButton, UserButton } from "@clerk/react";
-import { NavLink, Outlet, useLocation } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { WorkspaceSwitcher } from "@/components/WorkspaceSwitcher";
+import { useOptionalLocalAuth } from "@/lib/auth/localAuth";
+import { getAuthProvider, isBypassAuth } from "@/lib/config";
 import { useChatStore } from "@/store/chatStore";
 
 const navItems = [
@@ -10,6 +12,62 @@ const navItems = [
   { path: "/history", label: "History" },
   { path: "/settings", label: "Settings" },
 ];
+
+function ClerkAuthControls() {
+  return (
+    <>
+      <Show when="signed-out">
+        <SignInButton />
+        <SignUpButton />
+      </Show>
+      <Show when="signed-in">
+        <UserButton />
+      </Show>
+    </>
+  );
+}
+
+function LocalAuthControls() {
+  const localAuth = useOptionalLocalAuth();
+  const navigate = useNavigate();
+
+  if (!localAuth || !localAuth.isSignedIn) {
+    return (
+      <>
+        <Link to="/sign-in">Sign in</Link>
+        <Link to="/sign-up">Sign up</Link>
+      </>
+    );
+  }
+
+  const handleLogout = () => {
+    localAuth.logout();
+    navigate("/sign-in", { replace: true });
+  };
+
+  return (
+    <>
+      {localAuth.user?.email ? (
+        <span className="auth-user-email" title={localAuth.user.email}>
+          {localAuth.user.email}
+        </span>
+      ) : null}
+      <button type="button" className="auth-logout-button" onClick={handleLogout}>
+        Sign out
+      </button>
+    </>
+  );
+}
+
+function HeaderAuthControls() {
+  if (isBypassAuth()) {
+    return <span className="auth-badge">Preview mode</span>;
+  }
+  if (getAuthProvider() === "clerk") {
+    return <ClerkAuthControls />;
+  }
+  return <LocalAuthControls />;
+}
 
 export default function App() {
   const { pathname } = useLocation();
@@ -48,13 +106,7 @@ export default function App() {
           ))}
         </nav>
         <div className="auth-cta">
-          <Show when="signed-out">
-            <SignInButton />
-            <SignUpButton />
-          </Show>
-          <Show when="signed-in">
-            <UserButton />
-          </Show>
+          <HeaderAuthControls />
         </div>
       </header>
       <main className={isChatRoute ? "content is-chat-route" : "content"}>
