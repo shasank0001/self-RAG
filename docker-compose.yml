@@ -181,7 +181,15 @@ services:
     container_name: selfrag-companion-agent
     restart: unless-stopped
     environment:
-      COMPANION_PUBLIC_URL: http://companion-agent:8010
+      COMPANION_PUBLIC_URL: ${COMPANION_PUBLIC_URL:-http://companion-agent:8010}
+      COMPANION_LLM_PROVIDER: ${COMPANION_LLM_PROVIDER:-}
+      COMPANION_LLM_MODEL: ${COMPANION_LLM_MODEL:-}
+      COMPANION_AUTH_TOKEN: ${COMPANION_AUTH_TOKEN:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
     ports:
       - "127.0.0.1:8010:8010"
     healthcheck:
