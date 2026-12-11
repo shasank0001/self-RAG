@@ -6,6 +6,7 @@
 
 Upload documents, sync Notion, Google Drive, or websites, and ask questions with clickable source citations. Answers are double-checked against your files before you see them, and everything respects your personal and company permissions.
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
@@ -13,7 +14,7 @@ Upload documents, sync Notion, Google Drive, or websites, and ask questions with
 [![MCP Ready](https://img.shields.io/badge/MCP-Supported-6366F1)](https://modelcontextprotocol.io/)
 [![A2A Ready](https://img.shields.io/badge/A2A-Supported-0F766E)](https://google.github.io/A2A/)
 
-[What It Does](#-what-is-self-rag-atlas) • [Features](#-features) • [Quick Start](#-quick-start) • [Cursor & Claude Setup](#-connect-to-cursor-or-claude-desktop) • [Technical Details](#-technical-details) • [Contributing](#-contributing)
+[What It Does](#what-is-self-rag-atlas) • [Features](#-features) • [Quick Start](#-quick-start) • [Cursor & Claude Setup](#-connect-to-cursor-or-claude-desktop) • [Technical Details](#-technical-details) • [Contributing](#-docs--contributing)
 
 </div>
 
@@ -36,6 +37,7 @@ Searching through scattered PDFs, Notion pages, Google Drive folders, and docs w
 
 - **Smart Document Collections (Bins):** Drag and drop PDFs, Word docs, Markdown, and text files. Replace documents in place while keeping full version history and change notes.
 - **Self-Checking Chat:** Streams answers in real time with a live activity timeline showing what the assistant searched and checked. Filter answers by source type, file format, or document name.
+- **Pluggable Auth Out of the Box:** Ships with built-in email/password authentication (`AUTH_PROVIDER=local`) requiring zero external SaaS accounts, plus first-class support for generic **OIDC** (`AUTH_PROVIDER=oidc`) and **Clerk** (`AUTH_PROVIDER=clerk`).
 - **Personal & Company Workspaces:** Keep personal Bins completely private, or collaborate in a company workspace with roles (`owner`, `admin`, `editor`, `viewer`), invitations, departments, projects, and activity logs.
 - **Auto-Syncing Sources:** Connect websites/docs (via built-in crawler or sitemap), Notion workspaces, or Google Drive folders to stay up to date automatically on an hourly or daily schedule.
 - **Long-Term Memory:** Remembers your preferences and working context within each workspace (never shared across workspaces, and automatically blocks secrets or passwords).
@@ -47,64 +49,63 @@ Searching through scattered PDFs, Notion pages, Google Drive folders, and docs w
 
 ## 🚀 Quick Start
 
-### Prerequisites
+### Option A: One-Command Docker Compose (Recommended)
 
-- **Docker & Docker Compose** (runs the database and background services)
-- **Python 3.12+** (with [`uv`](https://docs.astral.sh/uv/) or `pip`)
-- **Node.js 20+** (with `npm` or `pnpm`)
-- An API key for an AI model provider (`OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or local Ollama)
-- A [Clerk](https://clerk.com/) account for sign-in (or set `VITE_BYPASS_AUTH=true` for local preview mode)
-
-### 1. Clone and configure
+No external auth service or YAML editing required — Atlas starts PostgreSQL 17 (`pgvector`), Redis, automatic Alembic migrations, FastAPI backend, Celery worker & beat, and the production React + Nginx frontend in one command.
 
 ```bash
 git clone https://github.com/shasank0001/self-RAG.git
 cd self-RAG
 
+cp .env.example .env
+# Add any one provider key to .env (OPENAI_API_KEY, OPENROUTER_API_KEY, or CEREBRAS_API_KEY)
+# — or skip API keys completely and run with `--profile ollama` below.
+
+docker compose up -d --build
+```
+
+Open **[http://localhost:3000](http://localhost:3000)** and create your local account.
+
+**Optional Docker Compose profiles:**
+
+```bash
+# Run with local Ollama (set OLLAMA_BASE_URL=http://ollama:11434 in .env)
+docker compose --profile ollama up -d --build
+
+# Include the demo A2A companion agent on http://127.0.0.1:8010
+docker compose --profile companion up -d --build
+```
+
+> **Zero-YAML Provider Setup:** Just set `OPENAI_API_KEY` or `OPENROUTER_API_KEY` (or `OLLAMA_BASE_URL=http://ollama:11434`) in `.env` and both LLM and embedding providers auto-align automatically. You can also override explicitly with `LLM_PROVIDER`, `LLM_MODEL`, `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, and `EMBEDDING_DIMENSIONS` without touching `backend/config.yaml`.
+
+### Option B: Local Bare-Metal Development
+
+Prerequisites: **Docker & Docker Compose**, **Python 3.12+** (`uv` or `pip`), and **Node.js 20+** (`npm` or `pnpm`).
+
+```bash
 cp backend/.env.example backend/.env
 cp frontend/.env.example frontend/.env
-```
 
-Generate an encryption key for saving external source tokens safely:
-
-```bash
-python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-```
-
-Paste that key into `CONNECTOR_ENCRYPTION_KEY` in `backend/.env`, along with your AI provider key and Clerk credentials.
-
-### 2. Start the database and install dependencies
-
-```bash
 docker compose up -d postgres redis
 make setup
 make db-upgrade
 ```
 
-> **Tip:** If port `5432` is already in use on your machine, start Postgres on another port with `POSTGRES_PORT=5433 docker compose up -d postgres` and update the database URLs in `backend/.env`.
-
-### 3. Run the app
-
-Start the backend and frontend in separate terminals:
+Start backend and frontend in separate terminals:
 
 ```bash
 make dev-backend    # API server on http://localhost:8000
 make dev-frontend   # Web app on http://localhost:5173
 ```
 
-Optional background services for scheduled syncs, digests, and the demo companion agent:
+Optional background workers for scheduled syncs and digests:
 
 ```bash
 make dev-worker     # Background task worker
 make dev-beat       # Scheduler for hourly/daily syncs and digests
-docker compose --profile dev up -d --build companion-agent
 ```
 
-Or run the entire development stack with Docker Compose:
-
-```bash
-docker compose --profile dev up -d --build
-```
+> **Tip:** If port `5432` is already in use, start Postgres on another port with `POSTGRES_PORT=5433 docker compose up -d postgres` and update `DATABASE_URL` / `ALEMBIC_DATABASE_URL` in `backend/.env`.
 
 ---
 
@@ -113,14 +114,14 @@ docker compose --profile dev up -d --build
 You can give Cursor, Claude Desktop, or any MCP-compatible client read-only access to selected Bins:
 
 1. Open **Settings → Developer & Integrations → API & MCP** in the app.
-2. Click **Create API key**, choose which Bins it can read, and copy the key (`srk_...`).
+2. Click **Generate key**, choose which Bins it can read, and copy the key (`srk_...`).
 3. Add this to your MCP config (for example, `.cursor/mcp.json`):
 
 ```json
 {
   "mcpServers": {
     "self-rag-atlas": {
-      "url": "http://localhost:8000/mcp",
+      "url": "http://localhost:3000/mcp",
       "headers": {
         "Authorization": "Bearer srk_your_scoped_key_here",
         "X-Workspace-ID": "optional-company-workspace-uuid"
@@ -129,6 +130,8 @@ You can give Cursor, Claude Desktop, or any MCP-compatible client read-only acce
   }
 }
 ```
+
+*(When running bare-metal local dev without Docker Nginx, use `http://localhost:8000/mcp`.)*
 
 Available tools: `list_bins`, `search_bins`, `ask_bins`, and `get_document`.
 
@@ -146,54 +149,62 @@ Available tools: `list_bins`, `search_bins`, `ask_bins`, and `get_document`.
 ### Stack
 
 - **Backend:** Python 3.12+, FastAPI, SQLAlchemy 2 (async), Alembic, Celery + Redis
-- **Frontend:** React 19, TypeScript (strict), Vite (code-split routes & panels), TanStack Query, Zustand
+- **Frontend:** React 19, TypeScript (strict), Vite (code-split routes & panels), TanStack Query, Zustand, Nginx reverse proxy
 - **Database:** PostgreSQL 17 with `pgvector` (partial 1536-dim HNSW cosine indexes + GIN `tsvector` full-text search)
-- **Auth & Security:** Clerk JWT auth, SHA-256 hashed scoped API keys (`srk_*`), Fernet encryption for stored credentials, SSRF-hardened outbound HTTP, Redis token-bucket rate limiting, and audit logging
+- **Auth & Security:** Pluggable `local` (scrypt + HS256 JWT), `oidc` (JWKS), and `clerk` authentication; SHA-256 hashed scoped API keys (`srk_*`); Fernet encryption for stored credentials; SSRF-hardened outbound HTTP; Redis token-bucket rate limiting; and audit logging
 
 ### Retrieval & Self-Correction Pipeline
 
 - **Chunking:** Structure-aware splitting that preserves Markdown headings, fenced code blocks, and tables alongside metadata (`source_type`, `file_ext`, `source_name`, `section_heading`).
 - **Search:** Hybrid dense (`pgvector` HNSW) + lexical (`tsvector`) retrieval fused with Reciprocal Rank Fusion (RRF), JSONB metadata filtering, and reranking.
 - **Reflection (LangGraph):** `retrieval_decision` → `retrieval` → `relevance_grader` (with `query_rewriter` loop) → `answer_generator` → `hallucination_grader` (triggers `draft_reset` SSE event and regenerates if unsupported).
-- **Providers:** Multi-provider `LLMRouter` supporting OpenRouter, OpenAI, Cerebras, and Ollama with retries, timeouts, and fallback chains (configured in [backend/config.yaml](backend/config.yaml)).
+- **Providers:** Multi-provider `LLMRouter` supporting OpenRouter, OpenAI, Cerebras, and Ollama with retries, timeouts, and fallback chains (configurable via env vars or [backend/config.yaml](backend/config.yaml)).
 - **Protocols:** Streamable HTTP MCP (`2025-03-26`) at `/mcp`; A2A JSON-RPC 2.0 (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) at `/a2a`.
 
 ### Key Environment Variables
 
-See [backend/.env.example](backend/.env.example) for the full list.
+See [.env.example](.env.example) and [backend/.env.example](backend/.env.example) for the full list.
 
 | Variable | Purpose |
 | --- | --- |
-| `DATABASE_URL` / `ALEMBIC_DATABASE_URL` | PostgreSQL 17 + `pgvector` async and migration URLs |
+| `AUTH_PROVIDER` | `local` (default built-in email/password), `oidc`, or `clerk` |
+| `LOCAL_AUTH_JWT_SECRET` | HS256 signing secret for local JWTs (required outside local dev) |
+| `OPENROUTER_API_KEY` / `OPENAI_API_KEY` | LLM and embedding provider API keys (auto-detected if `LLM_PROVIDER` unset) |
+| `LLM_PROVIDER` / `LLM_MODEL` | Optional zero-YAML override for LLM provider and model |
+| `EMBEDDING_PROVIDER` / `EMBEDDING_MODEL` | Optional zero-YAML override for embedding provider, model, and `EMBEDDING_DIMENSIONS` |
+| `DATABASE_URL` / `ALEMBIC_DATABASE_URL` | PostgreSQL 17 + `pgvector` async (`asyncpg`) and migration (`psycopg`) URLs |
 | `VECTOR_INDEX_BACKEND` | `pgvector` (default), `pinecone`, or `memory` |
-| `OPENROUTER_API_KEY` / `OPENAI_API_KEY` | LLM and embedding provider keys |
 | `REDIS_URL` / `CELERY_BROKER_URL` | Redis broker for background jobs and rate limiting |
-| `CONNECTOR_ENCRYPTION_KEY` | Fernet key for encrypting connector and A2A credentials |
-| `CLERK_ISSUER` / `CLERK_JWKS_URL` | Clerk JWT authentication settings |
+| `CONNECTOR_ENCRYPTION_KEY` | Fernet key for encrypting connector and A2A credentials at rest |
+| `OIDC_ISSUER` / `OIDC_JWKS_URL` | Generic OIDC JWT verification (when `AUTH_PROVIDER=oidc`) |
+| `CLERK_ISSUER` / `CLERK_JWKS_URL` | Clerk JWT authentication (when `AUTH_PROVIDER=clerk`) |
 
 ### Repository Layout
 
 ```text
 self-RAG/
 ├── backend/           # FastAPI API, LangGraph pipeline, MCP & A2A servers, connectors, Celery tasks, Alembic migrations
-├── frontend/          # React 19 + Vite SPA (Bins, Chat, History, Settings)
+├── frontend/          # React 19 + Vite SPA + Nginx production Dockerfile (Bins, Chat, History, Settings)
+├── infra/docker/      # Production backend Dockerfile, Nginx config, and container entrypoints
 ├── companion-agent/   # Standalone demo A2A companion agent service
 ├── docs/              # Design docs, SSE contract, company RBAC policy, runbooks
-├── docker-compose.yml # Postgres 17 + pgvector, Redis, Backend, Workers, Companion Agent
-└── Makefile           # Setup, dev, migration, and test commands
+├── docker-compose.yml # Full stack: Postgres 17 + pgvector, Redis, Backend, Workers, Frontend (+ optional Ollama & A2A peer)
+└── Makefile           # Setup, dev, migration, lint, typecheck, and test commands
 ```
 
 ### Running Tests
 
 ```bash
-# Backend unit tests
+# Backend lint, typecheck, and unit tests
+make lint
+make typecheck
 make test
 
 # Backend full suite including live PostgreSQL 17 + pgvector tests
 cd backend && TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/selfrag uv run --extra dev pytest -q
 
-# Frontend tests and production build
-cd frontend && npm test && npm run build
+# Frontend tests, typecheck, and production build
+cd frontend && npm test && npm run typecheck && npm run build
 ```
 
 ---
@@ -201,11 +212,12 @@ cd frontend && npm test && npm run build
 ## 📚 Docs & Contributing
 
 - [Expansion Blueprint](docs/expansion_blueprint.md) • [Company Collaboration & Access Policy](docs/company_collaboration.md) • [SSE Streaming Contract](docs/phase5_sse_contract.md) • [Runbooks](docs/runbooks/)
+- [Contributing Guide](CONTRIBUTING.md) • [Code of Conduct](CODE_OF_CONDUCT.md) • [Security Policy](SECURITY.md) • [MIT License](LICENSE)
 
-Contributions are welcome! Fork the repo, create a feature branch, add tests for your changes, and run `make test` and `cd frontend && npm test && npm run build` before opening a Pull Request.
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a Pull Request, and report security issues privately per [SECURITY.md](SECURITY.md).
 
 ---
 
 <div align="center">
-<sub>Built on ideas from <a href="https://arxiv.org/abs/2310.11511">Self-RAG (Asai et al.)</a>, powered by LangGraph, pgvector, MCP, and A2A.</sub>
+<sub>Built on ideas from <a href="https://arxiv.org/abs/2310.11511">Self-RAG (Asai et al.)</a>, powered by LangGraph, pgvector, MCP, and A2A. Released under the <a href="LICENSE">MIT License</a>.</sub>
 </div>
