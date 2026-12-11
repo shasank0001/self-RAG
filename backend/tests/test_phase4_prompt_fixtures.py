@@ -11,7 +11,12 @@ def test_prompt_fixture_reproducibility() -> None:
     payload = json.loads(fixture_path.read_text(encoding="utf-8"))
     registry = PromptRegistry()
 
-    retrieval_template = registry.get("retrieval_decision").template.format(query=payload["retrieval_decision"]["query"])
+    _, retrieval_template = registry.render(
+        "retrieval_decision",
+        query=payload["retrieval_decision"]["query"],
+        bins="- Legal",
+        history="(none)",
+    )
     assert payload["retrieval_decision"]["expected_phrase"] in retrieval_template
 
     grounded_template = registry.get("answer_generator").template.format(

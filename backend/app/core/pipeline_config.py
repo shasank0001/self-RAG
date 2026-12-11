@@ -118,8 +118,8 @@ class PromptConfig(BaseModel):
         default_factory=lambda: {
             "retrieval_decision": PromptNodeConfig(
                 id="retrieval_decision",
-                version="v1",
-                path="templates/retrieval_decision/v1.txt",
+                version="v2",
+                path="templates/retrieval_decision/v2.txt",
             ),
             "relevance_grader": PromptNodeConfig(
                 id="relevance_grader",

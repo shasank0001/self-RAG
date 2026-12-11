@@ -56,6 +56,7 @@ def _to_selected_bin(bin_record) -> SelectedBin:
     return SelectedBin(
         id=bin_record.id,
         title=bin_record.title,
+        description=getattr(bin_record, "description", None),
         vector_namespace=bin_record.vector_namespace,
         embedding_provider=bin_record.embedding_provider,
         embedding_model=bin_record.embedding_model,

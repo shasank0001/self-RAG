@@ -279,6 +279,35 @@ async def expand_and_deduplicate_context(
     return expanded_docs
 
 
+def _rrf_fuse_documents(
+    ranked_lists: list[list[RetrievedDocument]],
+    *,
+    top_n: int,
+    rrf_k: int = 60,
+) -> list[RetrievedDocument]:
+    """Fuse ranked RetrievedDocument lists across decomposed sub-queries via Reciprocal Rank Fusion."""
+    if top_n <= 0 or not ranked_lists:
+        return []
+    k = max(rrf_k, 1)
+    scores: dict[str, float] = {}
+    docs_by_id: dict[str, RetrievedDocument] = {}
+
+    for docs in ranked_lists:
+        for rank, doc in enumerate(docs, start=1):
+            scores[doc.chunk_id] = scores.get(doc.chunk_id, 0.0) + (1.0 / (k + rank))
+            if doc.chunk_id not in docs_by_id or doc.score > docs_by_id[doc.chunk_id].score:
+                docs_by_id[doc.chunk_id] = doc
+
+    ordered = sorted(scores.items(), key=lambda entry: (-entry[1], entry[0]))[:top_n]
+    return [
+        docs_by_id[chunk_id].model_copy(update={"score": round(score, 8)})
+        for chunk_id, score in ordered
+    ]
+
+
+_SUB_QUERY_MAX_CONCURRENCY = 4
+
+
 async def retrieval_node(
     state: GraphState,
     *,
@@ -324,7 +353,8 @@ async def retrieval_node(
         },
     ) as span:
         retrieval_query = _contextualize_retrieval_query(state)
-        query_vector, resolution = await embedding_router.embed_query(query=retrieval_query, selected_bins=state.selected_bins)
+        use_sub_queries = (not state.rewritten_query) and len(state.sub_queries) > 1
+        active_sub_queries = list(state.sub_queries) if use_sub_queries else [retrieval_query]
 
         bin_lookup = {str(item.id): item for item in state.selected_bins}
 
@@ -333,22 +363,21 @@ async def retrieval_node(
             if state.retrieval_filters is not None and not state.retrieval_filters.is_empty()
             else {}
         )
-        auto_filter = {} if explicit_filter else extract_auto_filters(retrieval_query).to_metadata_filter()
-        active_filter = explicit_filter or auto_filter
-        using_auto_filter = bool(auto_filter)
 
         async def _query_namespace(
             bin_item: SelectedBin,
             *,
+            query_text: str,
+            query_vector: list[float],
             metadata_filter: dict | None,
         ) -> tuple[str, list[RetrievedDocument]]:
             namespace = bin_item.vector_namespace
             hybrid_fn = getattr(vector_index, "query_hybrid", None)
-            if hybrid_enabled and callable(hybrid_fn) and retrieval_query.strip():
+            if hybrid_enabled and callable(hybrid_fn) and query_text.strip():
                 matches = await hybrid_fn(
                     namespace=namespace,
                     vector=query_vector,
-                    query_text=retrieval_query,
+                    query_text=query_text,
                     top_k=top_k,
                     metadata_filter=metadata_filter,
                     rrf_k=rrf_k,
@@ -372,19 +401,61 @@ async def retrieval_node(
             normalized.sort(key=lambda item: item.score, reverse=True)
             return (f"{namespace}:{bin_item.id}", normalized)
 
-        async def _run_batch(metadata_filter: dict | None) -> list[RetrievedDocument]:
+        async def _run_batch(
+            *,
+            query_text: str,
+            query_vector: list[float],
+            metadata_filter: dict | None,
+        ) -> list[RetrievedDocument]:
             grouped: dict[str, list[RetrievedDocument]] = {}
             queried = await asyncio.gather(
-                *[_query_namespace(item, metadata_filter=metadata_filter) for item in state.selected_bins]
+                *[
+                    _query_namespace(
+                        item,
+                        query_text=query_text,
+                        query_vector=query_vector,
+                        metadata_filter=metadata_filter,
+                    )
+                    for item in state.selected_bins
+                ]
             )
             for group_key, normalized in queried:
                 grouped[group_key] = normalized
             return _round_robin_merge(grouped_matches=grouped, merged_top_n=merged_top_n)
 
-        merged = await _run_batch(active_filter or None)
-        if not merged and using_auto_filter:
-            # Safe fallback: never let an auto-extracted filter hurt recall.
-            merged = await _run_batch(None)
+        semaphore = asyncio.Semaphore(_SUB_QUERY_MAX_CONCURRENCY)
+
+        async def _retrieve_for_query(sub_query: str) -> tuple[list[RetrievedDocument], object]:
+            async with semaphore:
+                q_vec, q_res = await embedding_router.embed_query(
+                    query=sub_query,
+                    selected_bins=state.selected_bins,
+                )
+                auto_filter = {} if explicit_filter else extract_auto_filters(sub_query).to_metadata_filter()
+                active_filter = explicit_filter or auto_filter
+                using_auto = bool(auto_filter)
+                batch_docs = await _run_batch(
+                    query_text=sub_query,
+                    query_vector=q_vec,
+                    metadata_filter=active_filter or None,
+                )
+                if not batch_docs and using_auto:
+                    # Safe fallback: never let an auto-extracted filter hurt recall.
+                    batch_docs = await _run_batch(
+                        query_text=sub_query,
+                        query_vector=q_vec,
+                        metadata_filter=None,
+                    )
+                return batch_docs, q_res
+
+        if use_sub_queries:
+            span.set_attribute("sub_query_count", len(active_sub_queries))
+            sub_results = await asyncio.gather(*[_retrieve_for_query(sq) for sq in active_sub_queries])
+            ranked_lists = [docs for docs, _ in sub_results if docs]
+            resolution = sub_results[0][1]
+            merged = _rrf_fuse_documents(ranked_lists, top_n=merged_top_n, rrf_k=rrf_k)
+        else:
+            merged, resolution = await _retrieve_for_query(retrieval_query)
 
         if merged and retrieval_cfg.parent_expansion_enabled:
             merged = await expand_and_deduplicate_context(
@@ -422,6 +493,12 @@ async def retrieval_node(
     preserved_relevant = merged if merged else list(state.relevant_documents)
     preserved_scores = relevance_scores if merged else dict(state.relevance_scores)
 
+    resolution_tag = (
+        f"{getattr(resolution, 'provider', 'unknown')}:{getattr(resolution, 'model', 'unknown')}:{getattr(resolution, 'dimensions', 0)}"
+        if resolution is not None
+        else "unknown"
+    )
+
     return {
         "next_step": next_step,
         "retrieval_mode": retrieval_mode,
@@ -432,6 +509,6 @@ async def retrieval_node(
         "edge_transitions": [*state.edge_transitions, edge_label],
         "prompt_versions": {
             **state.prompt_versions,
-            "embedding_resolution": f"{resolution.provider}:{resolution.model}:{resolution.dimensions}",
+            "embedding_resolution": resolution_tag,
         },
     }

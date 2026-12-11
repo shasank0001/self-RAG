@@ -188,6 +188,7 @@ def _to_selected_bins(bins: list[Bin]) -> list[SelectedBin]:
             SelectedBin(
                 id=b.id,
                 title=b.title,
+                description=getattr(b, "description", None),
                 vector_namespace=b.vector_namespace,
                 embedding_provider=b.embedding_provider,
                 embedding_model=b.embedding_model,

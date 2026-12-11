@@ -267,7 +267,7 @@ async def test_retrieval_decision_uses_llm_and_records_skip_trace() -> None:
     assert result["retrieval_mode"].value == "parametric"
     assert result["edge_transitions"] == ["retrieval_decision:skip"]
     assert result["provider_trace"][0].node_name == "retrieval_decision"
-    assert result["prompt_versions"]["retrieval_decision"] == "v1"
+    assert result["prompt_versions"]["retrieval_decision"] == "v2"
 
 
 @pytest.mark.asyncio

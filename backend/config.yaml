@@ -41,8 +41,8 @@ prompts:
   nodes:
     retrieval_decision:
       id: retrieval_decision
-      version: v1
-      path: templates/retrieval_decision/v1.txt
+      version: v2
+      path: templates/retrieval_decision/v2.txt
     relevance_grader:
       id: relevance_grader
       version: v1

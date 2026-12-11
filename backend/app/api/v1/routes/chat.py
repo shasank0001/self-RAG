@@ -284,6 +284,14 @@ def _thinking_step_payload(
                 payload["model"] = str(model)
             break
 
+    if isinstance(result, dict):
+        sub_queries = result.get("sub_queries")
+        if isinstance(sub_queries, list) and sub_queries:
+            payload["sub_queries"] = [str(item) for item in sub_queries if str(item).strip()]
+        plan_mode = result.get("query_plan_mode")
+        if isinstance(plan_mode, str) and plan_mode:
+            payload["query_plan_mode"] = plan_mode
+
     return payload
 
 
@@ -306,6 +314,10 @@ def _thinking_started_detail(node_name: str) -> str:
 def _thinking_completed_detail(node_name: str, result: dict[str, Any]) -> str:
     if node_name == "retrieval_decision":
         next_step = result.get("next_step")
+        sub_queries = result.get("sub_queries")
+        if result.get("query_plan_mode") == "decompose" and isinstance(sub_queries, list) and len(sub_queries) > 1:
+            joined = "; ".join(str(item) for item in sub_queries[:3])
+            return f"Decomposed into {len(sub_queries)} sub-queries: {joined}"
         if next_step == NodeOutcome.RETRIEVE:
             return "Selected grounded retrieval."
         return "Selected direct answer generation."

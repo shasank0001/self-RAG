@@ -26,11 +26,15 @@ class RetrievalMode(str, Enum):
     PARAMETRIC = "parametric"
 
 
+QueryPlanMode = Literal["skip", "single", "decompose"]
+
+
 class SelectedBin(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: UUID
     title: str
+    description: str | None = None
     vector_namespace: str
     embedding_provider: str
     embedding_model: str
@@ -119,7 +123,8 @@ class ProviderResponse(BaseModel):
 class RetrievalDecisionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    decision: Literal["retrieve", "skip"]
+    decision: Literal["skip", "single", "decompose", "retrieve"]
+    sub_queries: list[str] = Field(default_factory=list)
     reason: str | None = None
 
 
@@ -202,6 +207,8 @@ class GraphState(BaseModel):
     citations: list[Citation] = Field(default_factory=list)
 
     retrieval_mode: RetrievalMode | None = None
+    query_plan_mode: QueryPlanMode | None = None
+    sub_queries: list[str] = Field(default_factory=list)
     bin_ids_used: list[UUID] = Field(default_factory=list)
 
     generation_attempts: int = 0

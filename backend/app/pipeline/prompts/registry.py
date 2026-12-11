@@ -14,6 +14,11 @@ class PromptTemplateSpec:
     path: Path
 
 
+class _SafeFormatDict(dict[str, object]):
+    def __missing__(self, key: str) -> str:
+        return ""
+
+
 class PromptRegistry:
     def __init__(self, *, pipeline_config: SelfRagConfig | None = None) -> None:
         self._pipeline_config = pipeline_config or get_pipeline_config()
@@ -44,6 +49,11 @@ class PromptRegistry:
         spec = self._load_spec(node_name, node_prompts[node_name])
         self._cache[node_name] = spec
         return spec
+
+    def render(self, node_name: str, **kwargs: object) -> tuple[PromptTemplateSpec, str]:
+        spec = self.get(node_name)
+        rendered = spec.template.format_map(_SafeFormatDict(kwargs))
+        return spec, rendered
 
     def versions_for_nodes(self, node_names: list[str]) -> dict[str, str]:
         return {name: self.get(name).version for name in node_names}
