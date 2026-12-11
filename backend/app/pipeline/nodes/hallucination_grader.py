@@ -85,6 +85,8 @@ async def hallucination_grader_node(
                 "abstained": True,
                 "final_answer": STRICT_ABSTENTION_MESSAGE,
                 "citations": [],
+                "used_citation_indices": [],
+                "citation_pruned": False,
                 "provider_trace": [*state.provider_trace, *response.trace],
                 "prompt_versions": {
                     **state.prompt_versions,

@@ -11,15 +11,17 @@ from app.pipeline.state import (
     NodeOutcome,
     ProviderMessage,
     RetrievalMode,
+    RetrievedDocument,
 )
 from app.router.llm_router import LLMRouter, RouterCallResult
 
-_INLINE_CITATION_RE = re.compile(r"\[(\d+)\](?!\s*[\(:])")
+_CODE_SEGMENT_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
+_INLINE_CITATION_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\](?!\s*[\(:])")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([.,;:!?])")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 
 
-def _build_context(documents) -> str:
+def _build_context(documents: list[RetrievedDocument]) -> str:
     if not documents:
         return ""
     lines = []
@@ -34,30 +36,55 @@ def parse_and_validate_inline_citations(
     *,
     max_index: int,
 ) -> tuple[str, list[int], list[int]]:
-    """Extract 1-based inline [n] citations, stripping any out-of-range hallucinated markers."""
+    """Extract 1-based inline [n] / [1, 2] citations from prose only, preserving code blocks verbatim."""
     valid_indices: list[int] = []
     seen_valid: set[int] = set()
     invalid_indices: list[int] = []
 
     def _replace(match: re.Match[str]) -> str:
-        idx = int(match.group(1))
-        if 1 <= idx <= max_index:
-            if idx not in seen_valid:
-                seen_valid.add(idx)
-                valid_indices.append(idx)
-            return match.group(0)
-        invalid_indices.append(idx)
-        return ""
+        raw_nums = [int(tok.strip()) for tok in match.group(1).split(",") if tok.strip().isdigit()]
+        kept: list[int] = []
+        for idx in raw_nums:
+            if 1 <= idx <= max_index:
+                if idx not in seen_valid:
+                    seen_valid.add(idx)
+                    valid_indices.append(idx)
+                kept.append(idx)
+            else:
+                invalid_indices.append(idx)
+        if not kept:
+            return ""
+        if len(kept) == 1:
+            return f"[{kept[0]}]"
+        return "".join(f"[{idx}]" for idx in kept)
 
-    cleaned = _INLINE_CITATION_RE.sub(_replace, answer)
-    if invalid_indices:
-        cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
-        cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
+    segments = _CODE_SEGMENT_RE.split(answer)
+    rebuilt: list[str] = []
+    for seg_idx, segment in enumerate(segments):
+        if seg_idx % 2 == 1:
+            # Fenced or inline code segment: preserve verbatim without touching brackets or indentation.
+            rebuilt.append(segment)
+            continue
+        had_invalid_before = len(invalid_indices)
+        updated = _INLINE_CITATION_RE.sub(_replace, segment)
+        if len(invalid_indices) > had_invalid_before:
+            # Only clean prose spacing around stripped markers, preserving line breaks and leading indentation.
+            lines = []
+            for line in updated.split("\n"):
+                leading_len = len(line) - len(line.lstrip(" \t"))
+                lead = line[:leading_len]
+                body = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", line[leading_len:])
+                body = _MULTI_SPACE_RE.sub(" ", body).rstrip(" \t")
+                lines.append(f"{lead}{body}")
+            updated = "\n".join(lines)
+        rebuilt.append(updated)
+
+    cleaned = "".join(rebuilt).strip()
     return cleaned, valid_indices, invalid_indices
 
 
 def _build_citations(
-    documents,
+    documents: list[RetrievedDocument],
     *,
     relevance_scores: dict[str, float],
     used_indices: list[int] | None = None,
@@ -208,10 +235,11 @@ async def answer_generator_node(
     skip_hallucination = retrieval_mode == RetrievalMode.PARAMETRIC or state.verification_mode == "fast"
     next_step = NodeOutcome.GENERATE if skip_hallucination else NodeOutcome.REGENERATE
     edge_label = "answer_generator:parametric" if retrieval_mode == RetrievalMode.PARAMETRIC else "answer_generator:grounded"
+    # Fast mode intentionally skips hallucination verification, so it must NOT claim grounded=True ("Verified").
     grounded_flag: bool | None = (
-        True
-        if (state.verification_mode == "fast" and retrieval_mode == RetrievalMode.GROUNDED)
-        else (False if retrieval_mode == RetrievalMode.PARAMETRIC else state.grounded)
+        False
+        if (state.verification_mode == "fast" or retrieval_mode == RetrievalMode.PARAMETRIC)
+        else state.grounded
     )
 
     return {

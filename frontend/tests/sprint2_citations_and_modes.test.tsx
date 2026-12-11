@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
+import { MessageContent } from "@/components/MessageContent";
 import { ChatPage } from "@/pages/ChatPage";
 import { useChatStore } from "@/store/chatStore";
 
@@ -226,4 +227,31 @@ test("verification mode selector sends chosen verification_mode in chat turn pay
     expect(sentPayload).not.toBeNull();
   });
   expect(sentPayload?.verification_mode).toBe("strict");
+});
+
+test("MessageContent does not mis-map pruned citation indices and renders multi-citations", () => {
+  const onInspect = vi.fn();
+  const prunedCitations = [
+    {
+      item_name: "second_doc.md",
+      chunk_excerpt: "Chunk 2 excerpt",
+      bin_title: "Eng",
+      chunk_id: "chunk-2",
+      citation_index: 2,
+      bin_id: BIN_ID,
+      item_id: "item-2",
+    },
+  ];
+  render(
+    <MessageContent
+      content="See [1] and [1, 2] for details."
+      citations={prunedCitations}
+      onInspectCitation={onInspect}
+    />,
+  );
+  // [1] was pruned and must NOT accidentally map to citations[0] (which has citation_index: 2).
+  expect(screen.queryByRole("button", { name: /Inspect citation 1/i })).toBeNull();
+  const btn2 = screen.getByRole("button", { name: /Inspect citation 2: second_doc\.md/i });
+  fireEvent.click(btn2);
+  expect(onInspect).toHaveBeenCalledWith(expect.objectContaining({ chunk_id: "chunk-2", citation_index: 2 }));
 });

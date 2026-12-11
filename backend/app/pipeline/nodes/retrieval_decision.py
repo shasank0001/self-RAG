@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import inspect
+
 from app.pipeline.prompts.registry import PromptRegistry
 from app.pipeline.state import (
     GraphState,
@@ -86,13 +88,19 @@ async def retrieval_decision_node(
         history=_format_history_context(getattr(state, "conversation_history", []) or []),
     )
 
-    response = await router.call_node(
-        node_name="retrieval_decision",
-        messages=[
+    call_kwargs: dict[str, object] = {
+        "node_name": "retrieval_decision",
+        "messages": [
             ProviderMessage(role="system", content=prompt),
             ProviderMessage(role="user", content=state.active_query),
         ],
-    )
+    }
+    call_params = inspect.signature(router.call_node).parameters
+    if "response_format" in call_params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in call_params.values()
+    ):
+        call_kwargs["response_format"] = {"type": "json_object"}
+    response = await router.call_node(**call_kwargs)  # type: ignore[arg-type]
 
     payload = parse_model_from_text(response.content, RetrievalDecisionPayload)
 

@@ -586,6 +586,11 @@ body {
   color: #166534;
 }
 
+.verification-badge.is-fast {
+  background: #e0f2fe;
+  color: #075985;
+}
+
 .verification-badge.is-unverified {
   background: #fef3c7;
   color: #92400e;

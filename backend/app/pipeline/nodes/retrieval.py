@@ -457,14 +457,8 @@ async def retrieval_node(
         else:
             merged, resolution = await _retrieve_for_query(retrieval_query)
 
-        if merged and retrieval_cfg.parent_expansion_enabled:
-            merged = await expand_and_deduplicate_context(
-                merged,
-                vector_index=vector_index,
-                bin_lookup=bin_lookup,
-                sibling_window=retrieval_cfg.sibling_window,
-            )
-
+        # Rerank concise child chunks FIRST so 512-token cross-encoders never truncate the matched child,
+        # then expand top reranked winners into parent sections / sibling windows for LLM context.
         reranker_calibrated = False
         if merged and reranker_enabled:
             active_reranker = reranker or build_reranker(pipeline_config)
@@ -479,6 +473,14 @@ async def retrieval_node(
                 reranker_calibrated = False
             else:
                 reranker_calibrated = bool(getattr(active_reranker, "is_calibrated_neural", False))
+
+        if merged and retrieval_cfg.parent_expansion_enabled:
+            merged = await expand_and_deduplicate_context(
+                merged,
+                vector_index=vector_index,
+                bin_lookup=bin_lookup,
+                sibling_window=retrieval_cfg.sibling_window,
+            )
         relevance_scores = {item.chunk_id: item.score for item in merged}
 
         next_step = NodeOutcome.REWRITE if not merged else NodeOutcome.GENERATE

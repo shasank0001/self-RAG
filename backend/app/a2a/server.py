@@ -244,6 +244,10 @@ async def _execute_a2a_message(
             search_result: dict[str, Any] = {
                 "answer": "No indexed knowledge bins are available in your authorized scope to answer this request.",
                 "retrieval_mode": "grounded",
+                "grounded": False,
+                "abstained": True,
+                "verification_mode": verification_mode or "balanced",
+                "confidence": 0.0,
                 "citations": [],
                 "bin_ids_used": [],
                 "error": None,
@@ -374,6 +378,10 @@ async def a2a_endpoint(
                     search_result: dict[str, Any] = {
                         "answer": "No indexed knowledge bins are available in your authorized scope to answer this request.",
                         "retrieval_mode": "grounded",
+                        "grounded": False,
+                        "abstained": True,
+                        "verification_mode": verification_mode or "balanced",
+                        "confidence": 0.0,
                         "citations": [],
                         "bin_ids_used": [],
                         "error": None,
@@ -442,11 +450,17 @@ async def a2a_endpoint(
                         validated_state = GraphState.model_validate(final_state)
                         contract = compute_grounding_contract(validated_state)
                     except Exception:  # noqa: BLE001
+                        logger.warning(
+                            "Failed validating streamed A2A graph state for grounding contract; using conservative fallback",
+                            exc_info=True,
+                        )
+                        eff_mode = str(final_state.get("verification_mode") or verification_mode or "balanced")
+                        abstained_val = bool(final_state.get("abstained", False))
                         contract = {
-                            "grounded": mode_str == "grounded" and not bool(final_state.get("abstained", False)),
-                            "abstained": bool(final_state.get("abstained", False)),
-                            "verification_mode": str(final_state.get("verification_mode") or verification_mode or "balanced"),
-                            "confidence": 0.5,
+                            "grounded": False,
+                            "abstained": abstained_val,
+                            "verification_mode": eff_mode,
+                            "confidence": 0.0 if abstained_val else 0.35,
                             "citations": final_state.get("citations") or [],
                         }
                     search_result = {

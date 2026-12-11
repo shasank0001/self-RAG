@@ -52,7 +52,7 @@ def compute_grounding_contract(state: GraphState) -> dict[str, Any]:
     unverified_retry_cap = "hallucination_grader:retry_cap_reached" in state.edge_transitions
     retrieval_mode = state.retrieval_mode or RetrievalMode.PARAMETRIC
 
-    if abstained:
+    if abstained or state.verification_mode == "fast":
         grounded = False
     elif state.grounded is not None:
         grounded = bool(state.grounded)
@@ -76,10 +76,10 @@ def compute_grounding_contract(state: GraphState) -> dict[str, Any]:
         confidence = 0.0
     elif retrieval_mode == RetrievalMode.PARAMETRIC:
         confidence = 0.35
+    elif state.verification_mode == "fast":
+        confidence = round(min(0.80, max(0.45, 0.35 + (0.45 * evidence_score))), 4)
     elif unverified_retry_cap or not grounded:
         confidence = round(min(0.35, max(0.1, evidence_score * 0.4)), 4)
-    elif state.verification_mode == "fast":
-        confidence = round(min(0.85, max(0.45, 0.35 + (0.50 * evidence_score))), 4)
     else:
         confidence = round(min(1.0, max(0.55, 0.45 + (0.55 * evidence_score))), 4)
 

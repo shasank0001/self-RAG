@@ -10,8 +10,8 @@ type MessageContentProps = {
   onInspectCitation?: (citation: Citation) => void;
 };
 
-const INLINE_CITATION_SPLIT_RE = /(\[\d+\])/g;
-const INLINE_CITATION_EXACT_RE = /^\[(\d+)\]$/;
+const INLINE_CITATION_SPLIT_RE = /(\[\d+(?:\s*,\s*\d+)*\])/g;
+const INLINE_CITATION_EXACT_RE = /^\[(\d+(?:\s*,\s*\d+)*)\]$/;
 
 function extractPlainText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -23,8 +23,10 @@ function extractPlainText(node: ReactNode): string {
 }
 
 function findCitationForIndex(citations: Citation[], index: number): Citation | undefined {
-  const byExplicit = citations.find((item) => item.citation_index === index);
-  if (byExplicit) return byExplicit;
+  const hasExplicitIndices = citations.some((item) => typeof item.citation_index === "number");
+  if (hasExplicitIndices) {
+    return citations.find((item) => item.citation_index === index);
+  }
   if (index >= 1 && index <= citations.length) {
     return citations[index - 1];
   }
@@ -54,35 +56,43 @@ function renderInlineCitations(
       if (!match) {
         return part;
       }
-      const citationNumber = Number(match[1]);
-      const matched = findCitationForIndex(citations, citationNumber);
-      if (!matched) {
+      const numbers = match[1]
+        .split(",")
+        .map((tok) => Number(tok.trim()))
+        .filter((num) => Number.isInteger(num) && num >= 1);
+      const matchedPairs = numbers.map((num) => ({ num, citation: findCitationForIndex(citations, num) }));
+      if (!matchedPairs.some((entry) => entry.citation !== undefined)) {
         return part;
       }
-      const tooltip = `${matched.bin_title} · ${matched.item_name}`;
-      const canInspect = Boolean(onInspectCitation && matched.bin_id && matched.item_id);
-      if (canInspect) {
+      return matchedPairs.map(({ num: citationNumber, citation: matched }, subIdx) => {
+        if (!matched) {
+          return `[${citationNumber}]`;
+        }
+        const tooltip = `${matched.bin_title} · ${matched.item_name}`;
+        const canInspect = Boolean(onInspectCitation && matched.bin_id && matched.item_id);
+        if (canInspect) {
+          return (
+            <sup key={`${keyPrefix}-${idx}-${subIdx}-${citationNumber}`} className="inline-citation-wrap">
+              <button
+                type="button"
+                className="inline-citation"
+                onClick={() => onInspectCitation?.(matched)}
+                title={tooltip}
+                aria-label={`Inspect citation ${citationNumber}: ${matched.item_name}`}
+              >
+                [{citationNumber}]
+              </button>
+            </sup>
+          );
+        }
         return (
-          <sup key={`${keyPrefix}-${idx}-${citationNumber}`} className="inline-citation-wrap">
-            <button
-              type="button"
-              className="inline-citation"
-              onClick={() => onInspectCitation?.(matched)}
-              title={tooltip}
-              aria-label={`Inspect citation ${citationNumber}: ${matched.item_name}`}
-            >
+          <sup key={`${keyPrefix}-${idx}-${subIdx}-${citationNumber}`} className="inline-citation-wrap">
+            <span className="inline-citation is-static" title={tooltip}>
               [{citationNumber}]
-            </button>
+            </span>
           </sup>
         );
-      }
-      return (
-        <sup key={`${keyPrefix}-${idx}-${citationNumber}`} className="inline-citation-wrap">
-          <span className="inline-citation is-static" title={tooltip}>
-            [{citationNumber}]
-          </span>
-        </sup>
-      );
+      });
     });
   }
 

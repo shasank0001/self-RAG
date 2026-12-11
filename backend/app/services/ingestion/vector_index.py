@@ -583,6 +583,7 @@ class PgVectorIndex(VectorIndex):
             DocumentChunk.item_id,
             DocumentChunk.chunk_index,
             DocumentChunk.chunk_text,
+            DocumentChunk.metadata_json,
         ).where(
             DocumentChunk.namespace == namespace,
             tuple_(DocumentChunk.item_id, DocumentChunk.chunk_index).in_(pairs),
@@ -596,10 +597,30 @@ class PgVectorIndex(VectorIndex):
                 message="Failed to fetch sibling chunks from pgvector",
             ) from exc
 
-        found: dict[tuple[UUID, int], str] = {}
+        row_map: dict[tuple[UUID, int], tuple[str, str]] = {}
         for row in rows:
             if row.item_id is not None and isinstance(row.chunk_text, str) and row.chunk_text.strip():
-                found[(row.item_id, int(row.chunk_index))] = row.chunk_text
+                raw_meta = getattr(row, "metadata_json", None)
+                meta = raw_meta if isinstance(raw_meta, dict) else {}
+                section = str(meta.get("section_path") or meta.get("section_heading") or "")
+                row_map[(row.item_id, int(row.chunk_index))] = (row.chunk_text, section)
+
+        found: dict[tuple[UUID, int], str] = {}
+        for item_id, center_idx in requests:
+            center_entry = row_map.get((item_id, center_idx))
+            center_section = center_entry[1] if center_entry is not None else ""
+            for offset in range(-window, window + 1):
+                target_idx = center_idx + offset
+                if target_idx < 0:
+                    continue
+                candidate = row_map.get((item_id, target_idx))
+                if candidate is None:
+                    continue
+                cand_text, cand_section = candidate
+                # Respect section boundaries when section metadata is present.
+                if offset != 0 and center_section and cand_section and cand_section != center_section:
+                    continue
+                found[(item_id, target_idx)] = cand_text
         return found
 
 

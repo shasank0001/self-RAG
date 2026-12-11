@@ -37,8 +37,10 @@ class _CapturingRouter(LLMRouter):
         messages: list[ProviderMessage],
         temperature: float = 0.0,
         timeout_ms: int | None = None,
+        response_format: dict[str, Any] | None = None,
+        **_kwargs: Any,
     ) -> RouterCallResult:
-        _ = (temperature, timeout_ms)
+        _ = (temperature, timeout_ms, response_format)
         self.captured_messages = list(messages)
         content = json.dumps(self._response_json)
         return RouterCallResult(

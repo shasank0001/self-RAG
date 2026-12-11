@@ -169,7 +169,8 @@ async def test_fast_mode_skips_planner_and_graders_for_single_llm_call() -> None
     assert router.calls == ["answer_generator"]
     assert result.state.verification_mode == "fast"
     assert result.state.abstained is False
-    assert result.state.grounded is True
+    # Fast mode skips hallucination verification so it must NOT claim grounded=True.
+    assert result.state.grounded is False
     assert "20 PTO days" in (result.state.final_answer or "")
 
 

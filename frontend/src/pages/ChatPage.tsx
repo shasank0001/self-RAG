@@ -447,6 +447,7 @@ export function ChatPage() {
             const meta = (message.provider_metadata ?? {}) as {
               grounded?: boolean;
               abstained?: boolean;
+              verification_mode?: VerificationMode;
               grounding_unverified?: boolean;
               a2a_approval_required?: {
                 peer_id?: string;
@@ -455,12 +456,18 @@ export function ChatPage() {
               };
             };
             const isAbstained = Boolean(meta.abstained);
+            const isFastUnverified =
+              !isAbstained &&
+              meta.verification_mode === "fast" &&
+              message.retrieval_mode === "grounded";
             const isUnverified =
               !isAbstained &&
+              !isFastUnverified &&
               (Boolean(meta.grounding_unverified) ||
                 (message.retrieval_mode === "grounded" && meta.grounded === false));
             const isVerified =
               !isAbstained &&
+              !isFastUnverified &&
               !isUnverified &&
               message.retrieval_mode === "grounded" &&
               meta.grounded === true;
@@ -488,6 +495,14 @@ export function ChatPage() {
                         title="Grounded claims verified against retrieved sources."
                       >
                         Verified
+                      </span>
+                    ) : null}
+                    {message.role === "assistant" && isFastUnverified ? (
+                      <span
+                        className="verification-badge is-fast"
+                        title="Fast mode skips hallucination verification for lower latency."
+                      >
+                        Fast (unverified)
                       </span>
                     ) : null}
                     {message.role === "assistant" && isUnverified ? (

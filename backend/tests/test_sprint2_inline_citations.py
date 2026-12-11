@@ -234,11 +234,29 @@ def test_compute_grounding_contract_calibrates_verified_unverified_fast_and_abst
             user_query="q",
             retrieval_mode=RetrievalMode.GROUNDED,
             verification_mode="fast",
-            grounded=True,
+            grounded=False,
             abstained=False,
             citations=[base_citation],
         )
     )
-    assert fast["grounded"] is True
+    assert fast["grounded"] is False
     assert fast["verification_mode"] == "fast"
-    assert 0.45 <= fast["confidence"] <= 0.85
+    assert 0.45 <= fast["confidence"] <= 0.80
+
+
+def test_inline_citations_preserve_code_blocks_and_expand_multi_citations() -> None:
+    raw = (
+        "Summary from both sources [1, 2] and bad ref [1, 99].\n\n"
+        "```python\n"
+        "def pick(items):\n"
+        "    return items[0] + items[99]\n"
+        "```\n\n"
+        "Also keep inline `arr[0]` and `arr[1]` intact."
+    )
+    cleaned, valid, invalid = parse_and_validate_inline_citations(raw, max_index=2)
+    assert valid == [1, 2]
+    assert invalid == [99]
+    assert "[1][2]" in cleaned
+    assert "    return items[0] + items[99]" in cleaned
+    assert "`arr[0]`" in cleaned
+    assert "`arr[1]`" in cleaned
