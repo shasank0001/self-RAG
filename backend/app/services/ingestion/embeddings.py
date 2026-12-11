@@ -4,13 +4,21 @@ import asyncio
 import base64
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Protocol
+import importlib
+import logging
+from typing import Any, Protocol
+import warnings
 
 import httpx
 
 from app.core.config import Settings
 from app.core.http_client import managed_http_client
 from app.services.ingestion.errors import ExternalDependencyError
+
+logger = logging.getLogger(__name__)
+_FASTEMBED_MODEL_CACHE: dict[str, Any] = {}
+_TEST_ENVS = {"test", "testing"}
+_NON_PROD_ENVS = {"test", "testing", "development", "dev", "local"}
 
 
 class EmbeddingProvider(Protocol):
@@ -21,7 +29,9 @@ class EmbeddingProvider(Protocol):
 
 
 @dataclass(slots=True)
-class DeterministicEmbeddingProvider:
+class DeterministicTestEmbeddingProvider:
+    """Test-only SHA-256 deterministic vector generator (NOT semantic embeddings)."""
+
     model_name: str
     dimensions: int = 64
 
@@ -34,6 +44,75 @@ class DeterministicEmbeddingProvider:
                 buffer += sha256(buffer).digest()
             vectors.append([((value / 255.0) * 2.0) - 1.0 for value in buffer[: self.dimensions]])
         await asyncio.sleep(0)
+        return vectors
+
+
+# Backward-compatible class alias for existing tests and imports.
+DeterministicEmbeddingProvider = DeterministicTestEmbeddingProvider
+
+
+def _load_fastembed_model(model_name: str) -> Any:
+    if model_name in _FASTEMBED_MODEL_CACHE:
+        return _FASTEMBED_MODEL_CACHE[model_name]
+    try:
+        fastembed_mod = importlib.import_module("fastembed")
+        text_embedding_cls = fastembed_mod.TextEmbedding
+    except ImportError as exc:
+        raise ExternalDependencyError(
+            stage="embed",
+            message=(
+                "FastEmbed local embeddings require the optional 'local-models' dependency "
+                "(install with: pip install 'fastembed>=0.5.0' or uv sync --extra local-models)."
+            ),
+            retriable=False,
+        ) from exc
+    instance = text_embedding_cls(model_name=model_name)
+    _FASTEMBED_MODEL_CACHE[model_name] = instance
+    return instance
+
+
+def _is_fastembed_available() -> bool:
+    try:
+        importlib.import_module("fastembed")
+        return True
+    except ImportError:
+        return False
+
+
+@dataclass(slots=True)
+class FastEmbedEmbeddingProvider:
+    """Real local ONNX CPU embedding provider backed by fastembed.TextEmbedding."""
+
+    model_name: str = "BAAI/bge-base-en-v1.5"
+    dimensions: int = 768
+
+    def _embed_sync(self, texts: list[str]) -> list[list[float]]:
+        model = _load_fastembed_model(self.model_name)
+        raw_vectors = list(model.embed(texts))
+        vectors: list[list[float]] = []
+        for vec in raw_vectors:
+            values = [float(v) for v in (vec.tolist() if hasattr(vec, "tolist") else vec)]
+            vectors.append(values)
+        return vectors
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        try:
+            vectors = await asyncio.to_thread(self._embed_sync, texts)
+        except ExternalDependencyError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ExternalDependencyError(
+                stage="embed",
+                message=f"FastEmbed inference failed for model {self.model_name!r}: {exc}",
+                retriable=False,
+            ) from exc
+        validate_embedding_dimensions(
+            vectors=vectors,
+            expected_dimensions=self.dimensions,
+            stage="embed",
+        )
         return vectors
 
 
@@ -127,6 +206,8 @@ class OllamaEmbeddingProvider:
 
 @dataclass(slots=True)
 class RouterEmbeddingProvider:
+    """Deprecated test-only hash embedder kept only for legacy test compatibility."""
+
     model_name: str
     dimensions: int = 64
 
@@ -172,7 +253,8 @@ def build_embedding_provider_from_values(
     dimensions: int,
     settings: Settings,
 ) -> EmbeddingProvider:
-    normalized_provider = provider_name.lower()
+    normalized_provider = provider_name.strip().lower()
+    env_name = settings.app_env.strip().lower()
 
     if normalized_provider == "openai":
         return OpenAIEmbeddingProvider(
@@ -201,11 +283,56 @@ def build_embedding_provider_from_values(
             base_url=settings.ollama_base_url,
         )
 
-    if normalized_provider == "router":
-        return RouterEmbeddingProvider(model_name=model_name, dimensions=dimensions)
+    if normalized_provider == "fastembed":
+        return FastEmbedEmbeddingProvider(model_name=model_name, dimensions=dimensions)
 
-    if normalized_provider in {"deterministic", "local", "test"}:
-        return DeterministicEmbeddingProvider(model_name=model_name, dimensions=dimensions)
+    if normalized_provider == "local":
+        if _is_fastembed_available():
+            return FastEmbedEmbeddingProvider(model_name=model_name, dimensions=dimensions)
+        if env_name in _TEST_ENVS:
+            warnings.warn(
+                "Embedding provider 'local' without fastembed is deprecated; use 'fastembed' for real local "
+                "embeddings or 'deterministic_test' in tests.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            logger.warning("Deprecated embedding provider 'local' falling back to DeterministicTestEmbeddingProvider in test env")
+            return DeterministicTestEmbeddingProvider(model_name=model_name, dimensions=dimensions)
+        raise ExternalDependencyError(
+            stage="embed",
+            message=(
+                "Embedding provider 'local' requires the optional 'fastembed' package (install extra 'local-models') "
+                "or switch EMBEDDING_PROVIDER to 'ollama' / 'fastembed'. "
+                "For non-semantic test vectors, explicitly set 'deterministic_test'."
+            ),
+            retriable=False,
+        )
+
+    if normalized_provider == "router":
+        if env_name in _TEST_ENVS:
+            warnings.warn(
+                "Embedding provider 'router' is deprecated; use 'deterministic_test' in tests.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return RouterEmbeddingProvider(model_name=model_name, dimensions=dimensions)
+        raise ExternalDependencyError(
+            stage="embed",
+            message=(
+                "Deprecated hash embedding provider 'router' is only allowed in test environments. "
+                "Use 'openai', 'openrouter', 'ollama', or 'fastembed'."
+            ),
+            retriable=False,
+        )
+
+    if normalized_provider in {"deterministic_test", "deterministic", "test"}:
+        if env_name not in _NON_PROD_ENVS:
+            logger.warning(
+                "DeterministicTestEmbeddingProvider (%r) is non-semantic and should not be used in %r",
+                normalized_provider,
+                env_name,
+            )
+        return DeterministicTestEmbeddingProvider(model_name=model_name, dimensions=dimensions)
 
     raise ExternalDependencyError(
         stage="embed",

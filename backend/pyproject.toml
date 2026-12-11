@@ -45,6 +45,10 @@ dev = [
   "ruff>=0.9.0",
   "types-PyYAML>=6.0.12",
 ]
+local-models = [
+  "fastembed>=0.5.0",
+  "flashrank>=0.2.10",
+]
 
 [tool.ruff]
 target-version = "py312"

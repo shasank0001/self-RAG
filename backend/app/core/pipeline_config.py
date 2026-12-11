@@ -77,7 +77,7 @@ class RetrievalConfig(BaseModel):
     hybrid_enabled: bool = True
     rrf_k: int = 60
     reranker_enabled: bool = True
-    reranker_provider: Literal["none", "lexical", "cohere"] = "lexical"
+    reranker_provider: Literal["none", "lexical", "cohere", "jina", "onnx", "flashrank"] = "lexical"
     reranker_model: str = "rerank-english-v3.0"
     reranker_top_n: int = 8
 
@@ -168,7 +168,18 @@ DEFAULT_EMBEDDING_SPECS: dict[str, tuple[str, int]] = {
     "openrouter": ("openai/text-embedding-3-small", 1536),
     "openai": ("text-embedding-3-small", 1536),
     "ollama": ("nomic-embed-text", 768),
+    "fastembed": ("BAAI/bge-base-en-v1.5", 768),
     "deterministic": ("deterministic-v1", 1536),
+    "deterministic_test": ("deterministic-v1", 1536),
+}
+
+DEFAULT_RERANKER_MODELS: dict[str, str] = {
+    "cohere": "rerank-english-v3.0",
+    "jina": "jina-reranker-v2-base-multilingual",
+    "onnx": "ms-marco-MiniLM-L-12-v2",
+    "flashrank": "ms-marco-MiniLM-L-12-v2",
+    "lexical": "lexical",
+    "none": "none",
 }
 
 _DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
@@ -236,6 +247,25 @@ def _apply_env_overrides(config: SelfRagConfig, settings: Settings) -> SelfRagCo
         config.embedding.active_model = explicit_emb_model
     if explicit_emb_dims is not None:
         config.embedding.dimensions = explicit_emb_dims
+
+    explicit_reranker_provider = settings.reranker_provider.strip().lower()
+    explicit_reranker_model = settings.reranker_model.strip()
+    if explicit_reranker_provider:
+        allowed_rerankers = {"none", "lexical", "cohere", "jina", "onnx", "flashrank"}
+        if explicit_reranker_provider not in allowed_rerankers:
+            raise ValueError(
+                f"RERANKER_PROVIDER must be one of: {', '.join(sorted(allowed_rerankers))}"
+            )
+        prev_provider = config.pipeline.retrieval.reranker_provider
+        config.pipeline.retrieval.reranker_provider = explicit_reranker_provider  # type: ignore[assignment]
+        config.pipeline.retrieval.reranker_enabled = explicit_reranker_provider != "none"
+        if not explicit_reranker_model and explicit_reranker_provider != prev_provider:
+            config.pipeline.retrieval.reranker_model = DEFAULT_RERANKER_MODELS.get(
+                explicit_reranker_provider,
+                config.pipeline.retrieval.reranker_model,
+            )
+    if explicit_reranker_model:
+        config.pipeline.retrieval.reranker_model = explicit_reranker_model
 
     return config
 
