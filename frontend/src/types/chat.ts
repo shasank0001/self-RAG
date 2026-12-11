@@ -19,6 +19,7 @@ export type BinRecord = {
   vector_namespace: string;
   workspace_id?: string | null;
   visibility?: "private" | "workspace" | "restricted";
+  contextual_retrieval_enabled?: boolean;
   can_edit?: boolean;
   can_manage?: boolean;
 };

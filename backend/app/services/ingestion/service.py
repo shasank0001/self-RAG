@@ -21,6 +21,7 @@ from app.models.item import Item, ItemSourceType
 from app.models.item_version import ItemVersion
 from app.models.user import User
 from app.services.ingestion.chunking import build_chunks
+from app.services.ingestion.contextual import generate_chunk_contexts
 from app.services.ingestion.embeddings import EmbeddingProvider, build_embedding_provider_from_values, validate_embedding_dimensions
 from app.services.ingestion.errors import IngestionError, ParserExecutionError
 from app.services.ingestion.metrics import get_ingestion_metrics_registry
@@ -401,7 +402,10 @@ async def process_running_job(
         raw_text=job.item.raw_text,
         file_bytes=file_bytes,
     )
-    parser = ParserFactory.create_parser(payload)
+    try:
+        parser = ParserFactory.create_parser(payload, settings=settings)
+    except TypeError:
+        parser = ParserFactory.create_parser(payload)
     parsed = await asyncio.to_thread(parser.parse, payload)
     _log_stage(job, "parse", (time.perf_counter() - parse_start) * 1000)
 
@@ -454,6 +458,16 @@ async def process_running_job(
             retriable=False,
         )
     _log_stage(job, "chunk", (time.perf_counter() - chunk_start) * 1000)
+
+    if bool(getattr(job.bin, "contextual_retrieval_enabled", False)) or settings.contextual_retrieval_enabled:
+        ctx_start = time.perf_counter()
+        chunk_records = await generate_chunk_contexts(
+            document_text=parsed.normalized_text,
+            source_name=job.item.source_name,
+            chunks=chunk_records,
+            settings=settings,
+        )
+        _log_stage(job, "contextualize", (time.perf_counter() - ctx_start) * 1000)
 
     embed_start = time.perf_counter()
     vector_payloads: list[VectorPayload] = []

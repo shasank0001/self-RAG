@@ -409,16 +409,18 @@ export function BinListPage() {
                   event.preventDefault();
                   setIsDraggingFiles(false);
                   const allDropped = Array.from(event.dataTransfer.files ?? []);
+                  const supportedExtRe = /\.(pdf|docx|pptx|xlsx|csv|html|htm|json|txt|md|markdown)$/i;
                   const supported = allDropped.filter((file) =>
-                    /\.(pdf|docx|txt|md|markdown)$/i.test(file.name),
+                    supportedExtRe.test(file.name),
                   );
                   const rejected = allDropped.filter(
-                    (file) => !/\.(pdf|docx|txt|md|markdown)$/i.test(file.name),
+                    (file) => !supportedExtRe.test(file.name),
                   );
                   if (rejected.length > 0) {
                     setUploadErrors(
                       rejected.map(
-                        (file) => `${file.name}: unsupported file type (use PDF, DOCX, TXT, MD, or MARKDOWN).`,
+                        (file) =>
+                          `${file.name}: unsupported file type (use PDF, DOCX, PPTX, XLSX, CSV, HTML, JSON, TXT, or MD).`,
                       ),
                     );
                   } else {
@@ -433,13 +435,13 @@ export function BinListPage() {
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".pdf,.docx,.txt,.md,.markdown"
+                  accept=".pdf,.docx,.pptx,.xlsx,.csv,.html,.htm,.json,.txt,.md,.markdown"
                   multiple
                   onChange={onPickFiles}
                 />
               </label>
               <p className="bin-upload-hint">
-                PDF, DOCX, TXT, and MD files · up to 15 MB each with the default
+                PDF, DOCX, PPTX, XLSX, CSV, HTML, JSON, TXT, and MD files · up to 15 MB each with the default
                 server configuration.
               </p>
               {pendingFiles.length ? (

@@ -379,6 +379,11 @@ export function ChatPage() {
                   <option value="md">Markdown (.md)</option>
                   <option value="pdf">PDF (.pdf)</option>
                   <option value="docx">Word (.docx)</option>
+                  <option value="pptx">PowerPoint (.pptx)</option>
+                  <option value="xlsx">Excel (.xlsx)</option>
+                  <option value="csv">CSV (.csv)</option>
+                  <option value="html">HTML (.html)</option>
+                  <option value="json">JSON (.json)</option>
                   <option value="txt">Plain text (.txt)</option>
                 </select>
               </label>

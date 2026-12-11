@@ -40,6 +40,13 @@ class BinCreateRequest(BaseModel):
     vector_namespace: str | None = None  # Accepted for legacy clients; the server chooses the namespace.
     user_id: UUID | None = None
     visibility: Visibility = "private"
+    contextual_retrieval_enabled: bool = False
+
+
+class BinUpdateRequest(BaseModel):
+    title: Title | None = None
+    description: str | None = Field(default=None, max_length=2000)
+    contextual_retrieval_enabled: bool | None = None
 
 
 class BinResponse(BaseModel):
@@ -51,6 +58,7 @@ class BinResponse(BaseModel):
     vector_namespace: str
     workspace_id: UUID | None = None
     visibility: Visibility = "private"
+    contextual_retrieval_enabled: bool = False
     can_edit: bool = False
     can_manage: bool = False
 
@@ -128,6 +136,7 @@ async def create_bin(
         embedding_provider=pipeline_config.embedding.active_provider,
         embedding_model=pipeline_config.embedding.active_model,
         embedding_dimensions=pipeline_config.embedding.dimensions,
+        contextual_retrieval_enabled=payload.contextual_retrieval_enabled,
     )
     session.add(bin_record)
     await session.flush()
@@ -145,6 +154,36 @@ async def get_bin(
     bin_id: UUID, session: AsyncSession = Depends(get_db_session), current_user: User = Depends(get_current_user)
 ) -> BinResponse:
     record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id)
+    return await response_for(session, record, current_user)
+
+
+@router.patch("/{bin_id}", response_model=BinResponse)
+async def update_bin(
+    bin_id: UUID,
+    payload: BinUpdateRequest,
+    session: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> BinResponse:
+    record = await require_bin_access(session, bin_id=bin_id, user_id=current_user.id, write=True)
+    fields = payload.model_fields_set
+    if "title" in fields and payload.title is not None:
+        record.title = payload.title
+    if "description" in fields:
+        record.description = payload.description
+    if "contextual_retrieval_enabled" in fields and payload.contextual_retrieval_enabled is not None:
+        record.contextual_retrieval_enabled = payload.contextual_retrieval_enabled
+    if record.workspace_id:
+        audit(
+            session,
+            record.workspace_id,
+            current_user.id,
+            "bin.updated",
+            "bin",
+            record.id,
+            contextual_retrieval_enabled=record.contextual_retrieval_enabled,
+        )
+    await session.commit()
+    await session.refresh(record)
     return await response_for(session, record, current_user)
 
 

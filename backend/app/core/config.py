@@ -98,6 +98,12 @@ class Settings(BaseSettings):
     ingestion_recovery_timeout_seconds: int = Field(default=300, alias="INGESTION_RECOVERY_TIMEOUT_SECONDS", ge=1)
     upload_max_mb: int = Field(default=15, alias="UPLOAD_MAX_MB")
     ingestion_storage_dir: str = Field(default="data/uploads", alias="INGESTION_STORAGE_DIR")
+    document_parser_backend: Literal["auto", "builtin", "docling", "markitdown"] = Field(
+        default="auto",
+        alias="DOCUMENT_PARSER_BACKEND",
+    )
+    pdf_ocr_enabled: bool = Field(default=False, alias="PDF_OCR_ENABLED")
+    contextual_retrieval_enabled: bool = Field(default=False, alias="CONTEXTUAL_RETRIEVAL_ENABLED")
 
     chat_stream_heartbeat_interval_ms: int = Field(default=10000, alias="CHAT_STREAM_HEARTBEAT_INTERVAL_MS")
 

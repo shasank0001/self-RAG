@@ -49,6 +49,10 @@ local-models = [
   "fastembed>=0.5.0",
   "flashrank>=0.2.10",
 ]
+parsing = [
+  "docling>=2.0.0",
+  "markitdown>=0.1.0",
+]
 
 [tool.ruff]
 target-version = "py312"

@@ -482,7 +482,7 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
                 <input
                   key={replacingDoc.id}
                   type="file"
-                  accept=".pdf,.txt,.docx,.md"
+                  accept=".pdf,.docx,.pptx,.xlsx,.csv,.html,.htm,.json,.txt,.md,.markdown"
                   required
                   onChange={(event) =>
                     setReplaceFile(event.target.files?.[0] ?? null)
