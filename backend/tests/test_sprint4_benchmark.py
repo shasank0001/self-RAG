@@ -304,3 +304,65 @@ async def test_smoke_fixture_runs_all_4_configs_and_renders_markdown() -> None:
     parsed_json = json.loads(report.to_json())
     assert len(parsed_json["summaries"]) == 4
     assert len(parsed_json["outcomes"]) == 48
+
+
+@pytest.mark.asyncio
+async def test_benchmark_penalizes_errored_cases_and_survives_judge_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.pipeline.evals.benchmark import BenchmarkCase, BenchmarkCorpusDoc, BenchmarkDataset
+
+    dataset = BenchmarkDataset(
+        dataset_name="error-resilience-test",
+        corpus=[
+            BenchmarkCorpusDoc(
+                doc_id="doc-1",
+                title="Auth",
+                text="Local auth hashes passwords using scrypt.",
+            )
+        ],
+        cases=[
+            BenchmarkCase(
+                case_id="c-ok",
+                slice="ragbench",
+                query="How does local auth hash passwords?",
+                answerable=True,
+                relevant_doc_ids=["doc-1"],
+            ),
+            BenchmarkCase(
+                case_id="c-boom",
+                slice="ragbench",
+                query="TRIGGER_ERROR_CASE",
+                answerable=True,
+                relevant_doc_ids=["doc-1"],
+            ),
+        ],
+    )
+
+    class _FlakyRouter(_NonOraclePipelineRouter):
+        async def call_node(self, *, node_name: str, messages: list[ProviderMessage], **kwargs: Any):
+            if any("TRIGGER_ERROR_CASE" in m.content for m in messages):
+                raise RuntimeError("simulated pipeline error")
+            return await super().call_node(node_name=node_name, messages=messages, **kwargs)
+
+    class _FailingJudgeRouter(LLMRouter):
+        async def call_node(self, *, node_name: str, messages: list[ProviderMessage], **kwargs: Any):
+            raise RuntimeError("judge outage")
+
+    settings = Settings(VECTOR_INDEX_BACKEND="memory", EMBEDDING_DIMENSIONS=64)
+    report = await run_benchmark_async(
+        dataset=dataset,
+        configs=("naive_dense",),
+        router=_FlakyRouter(),
+        embedding_router=_BagOfWordsEmbeddingRouter(dims=64),
+        judge_router=_FailingJudgeRouter(),
+        contextual=False,
+        reranker_provider="none",
+        settings=settings,
+    )
+    assert len(report.summaries) == 1
+    summary = report.summaries[0]
+    assert summary.error_count == 1
+    # 1 succeeded case (recall=1.0) + 1 errored case (penalized as 0.0) -> average 0.5, NOT inflated 1.0
+    assert summary.recall_at_5 == pytest.approx(0.5)
+    assert summary.mrr_at_5 == pytest.approx(0.5)

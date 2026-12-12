@@ -33,18 +33,26 @@ jobs:
         env:
           AUTH_PROVIDER: local
           LOCAL_AUTH_JWT_SECRET: ci-e2e-jwt-secret-key-change-me
-          CONNECTOR_ENCRYPTION_KEY: ci-e2e-fernet-key
+          # Valid 32-byte URL-safe base64 Fernet key for ephemeral CI stack
+          CONNECTOR_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
           EMBEDDING_PROVIDER: deterministic_test
           EMBEDDING_DIMENSIONS: 64
         run: |
-          docker compose up -d --build postgres redis backend frontend
-          for i in $(seq 1 30); do
+          docker compose up -d --build postgres redis backend celery-worker frontend
+          healthy=0
+          for i in $(seq 1 45); do
             if curl -sf http://localhost:3000/api/v1/health >/dev/null 2>&1; then
               echo "Stack is healthy"
+              healthy=1
               break
             fi
             sleep 2
           done
+          if [ "$healthy" -ne 1 ]; then
+            echo "Stack failed to become healthy within 90s"
+            docker compose logs --tail=80 backend celery-worker frontend
+            exit 1
+          fi
 
       - name: Run Playwright smoke spec
         working-directory: frontend

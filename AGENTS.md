@@ -6,7 +6,7 @@ It is based on current code and markdown docs in this repo.
 ## 1) Project Snapshot
 - Monorepo with backend (`backend/`) and frontend (`frontend/`).
 - Backend stack: Python 3.12+, FastAPI, SQLAlchemy 2, Alembic, asyncpg, pytest.
-- Frontend stack: React 19, Vite, TypeScript strict, Tailwind v4, TanStack Query, Zustand.
+- Frontend stack: React 19, Vite, TypeScript strict, CSS custom properties, TanStack Query, Zustand.
 - Local infra: Postgres via root `docker-compose.yml`.
 
 ## 2) Rule Files (Cursor/Copilot)

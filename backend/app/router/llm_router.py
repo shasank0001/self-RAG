@@ -973,6 +973,30 @@ class AnthropicAdapter:
                             usage = event.get("usage")
                             if isinstance(usage, dict) and usage.get("output_tokens") is not None:
                                 completion_tokens = int(usage["output_tokens"] or 0)
+                        elif ev_type == "error":
+                            err_obj = event.get("error")
+                            err_code = str(err_obj.get("type") or "") if isinstance(err_obj, dict) else ""
+                            err_msg = (
+                                str(err_obj.get("message") or err_code or "anthropic stream error")
+                                if isinstance(err_obj, dict)
+                                else "anthropic stream error"
+                            )
+                            retryable = err_code in {"overloaded_error", "rate_limit_error", "api_error"}
+                            if err_code == "rate_limit_error":
+                                error_type = RouterErrorType.RATE_LIMIT
+                            elif err_code in {"authentication_error", "permission_error"}:
+                                error_type = RouterErrorType.AUTH
+                            elif err_code == "invalid_request_error":
+                                error_type = RouterErrorType.BAD_REQUEST
+                            elif retryable:
+                                error_type = RouterErrorType.UPSTREAM_5XX
+                            else:
+                                error_type = RouterErrorType.UNKNOWN
+                            raise RouterCallError(
+                                error_type=error_type,
+                                message=err_msg,
+                                retryable=retryable,
+                            )
         except RouterCallError:
             raise
         except httpx.TimeoutException as exc:

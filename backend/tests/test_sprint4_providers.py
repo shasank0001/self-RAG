@@ -286,3 +286,33 @@ def test_auto_detection_and_pricing_table() -> None:
         tokens_out=1000,
     )
     assert gem_cost == pytest.approx(0.00075)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_error_event_raises_router_call_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.router.llm_router import RouterCallError
+
+    def error_sse_handler(_request: httpx.Request) -> httpx.Response:
+        sse = "\n".join(
+            [
+                'data: {"type":"message_start","message":{"usage":{"input_tokens":5}}}',
+                'data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+            ]
+        )
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    _patch_async_client(monkeypatch, httpx.MockTransport(error_sse_handler))
+    adapter = AnthropicAdapter(api_key="sk-ant-test")
+    req = ProviderRequest(
+        provider="anthropic",
+        model="claude-3-5-haiku-latest",
+        node_name="answer_generator",
+        messages=[ProviderMessage(role="user", content="Hi")],
+        timeout_ms=5000,
+    )
+    with pytest.raises(RouterCallError, match="Overloaded") as exc_info:
+        async for _chunk in adapter.stream_generate(req):
+            pass
+    assert exc_info.value.retryable is True

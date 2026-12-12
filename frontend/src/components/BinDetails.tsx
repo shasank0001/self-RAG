@@ -657,18 +657,21 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
             event.preventDefault();
             if (!pasteText.trim()) return;
             setDocNotice("");
-            void ingestBinText
-              .mutateAsync({
+            ingestBinText.mutate(
+              {
                 binId: bin.id,
                 text: pasteText.trim(),
                 sourceName: pasteSourceName.trim() || undefined,
-              })
-              .then(() => {
-                setPasteSourceName("");
-                setPasteText("");
-                setDocNotice("Pasted text queued for ingestion.");
-                setTab("Documents");
-              });
+              },
+              {
+                onSuccess: () => {
+                  setPasteSourceName("");
+                  setPasteText("");
+                  setDocNotice("Pasted text queued for ingestion.");
+                  setTab("Documents");
+                },
+              },
+            );
           }}
         >
           {ingestBinText.error ? (
@@ -723,16 +726,19 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
               event.preventDefault();
               if (!editTitle.trim()) return;
               setDocNotice("");
-              void updateBin
-                .mutateAsync({
+              updateBin.mutate(
+                {
                   binId: bin.id,
                   title: editTitle.trim(),
                   description: editDescription.trim() || null,
                   contextual_retrieval_enabled: editContextual,
-                })
-                .then(() => {
-                  setDocNotice("Bin settings updated.");
-                });
+                },
+                {
+                  onSuccess: () => {
+                    setDocNotice("Bin settings updated.");
+                  },
+                },
+              );
             }}
           >
             <label>
@@ -818,8 +824,10 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
         pending={deleteBin.isPending}
         onCancel={() => setConfirmDeleteBin(false)}
         onConfirm={() => {
-          void deleteBin.mutateAsync(bin.id).finally(() => {
-            setConfirmDeleteBin(false);
+          deleteBin.mutate(bin.id, {
+            onSettled: () => {
+              setConfirmDeleteBin(false);
+            },
           });
         }}
       />

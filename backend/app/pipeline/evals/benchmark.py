@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
+import logging
 import math
 import re
 import statistics
@@ -29,6 +30,8 @@ from app.router.llm_router import LLMRouter
 from app.services.ingestion.embeddings import build_embedding_provider_from_values
 from app.services.ingestion.vector_index import InMemoryVectorIndex, VectorIndex, VectorPayload
 from app.services.retrieval.reranker import build_reranker
+
+logger = logging.getLogger(__name__)
 
 RerankerProviderLiteral = Literal["none", "lexical", "cohere", "jina", "onnx", "flashrank"]
 
@@ -646,7 +649,8 @@ async def _generate_benchmark_context_prefix(
         )
         cleaned = res.content.strip()
         return cleaned[:300] if cleaned else None
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Skipping contextual prefix for doc %s: %s", doc.doc_id, exc)
         return None
 
 
@@ -873,12 +877,23 @@ async def run_benchmark_async(
                     verification_mode=verification_mode,
                 )
                 state = execution.state
+                if state.error:
+                    raise RuntimeError(str(state.error))
             except Exception as exc:  # noqa: BLE001
                 error_count += 1
                 error_msg = str(exc)
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 latencies.append(elapsed_ms)
                 costs.append(0.0)
+                if case.answerable:
+                    recalls.append(0.0)
+                    mrrs.append(0.0)
+                    cit_precs.append(0.0)
+                    cit_recs.append(0.0)
+                else:
+                    rgb_abstentions.append(0.0)
+                if judge_router is not None:
+                    faithfulness_scores.append(0.0)
                 all_outcomes.append(
                     BenchmarkCaseOutcome(
                         case_id=case.case_id,
@@ -936,14 +951,22 @@ async def run_benchmark_async(
                         (idx, doc.chunk_text)
                         for idx, doc in enumerate(state.relevant_documents or state.retrieved_documents, start=1)
                     ]
-                    judgment, _ = await judge_faithfulness_and_citations(
-                        judge_router=judge_router,
-                        query=case.query,
-                        passages=passages,
-                        answer=final_answer,
-                    )
-                    faithfulness_val = judgment.faithfulness
-                    faithfulness_scores.append(faithfulness_val)
+                    try:
+                        judgment, _ = await judge_faithfulness_and_citations(
+                            judge_router=judge_router,
+                            query=case.query,
+                            passages=passages,
+                            answer=final_answer,
+                        )
+                        faithfulness_val = judgment.faithfulness
+                        faithfulness_scores.append(faithfulness_val)
+                    except Exception as judge_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Judge call failed for case %s (%s): %s",
+                            case.case_id,
+                            config_name,
+                            judge_exc,
+                        )
             else:
                 recall_5 = compute_recall_at_k(retrieved_doc_ids, case.relevant_doc_ids, k=5)
                 mrr_5 = compute_mrr_at_k(retrieved_doc_ids, case.relevant_doc_ids, k=5)
@@ -970,16 +993,24 @@ async def run_benchmark_async(
                             (idx, doc.chunk_text)
                             for idx, doc in enumerate(state.relevant_documents or state.retrieved_documents, start=1)
                         ]
-                    judgment, judge_cit = await judge_faithfulness_and_citations(
-                        judge_router=judge_router,
-                        query=case.query,
-                        passages=passages,
-                        answer=final_answer,
-                    )
-                    faithfulness_val = judgment.faithfulness
-                    faithfulness_scores.append(faithfulness_val)
-                    if judge_cit is not None:
-                        cit_prec, cit_rec = judge_cit
+                    try:
+                        judgment, judge_cit = await judge_faithfulness_and_citations(
+                            judge_router=judge_router,
+                            query=case.query,
+                            passages=passages,
+                            answer=final_answer,
+                        )
+                        faithfulness_val = judgment.faithfulness
+                        faithfulness_scores.append(faithfulness_val)
+                        if judge_cit is not None:
+                            cit_prec, cit_rec = judge_cit
+                    except Exception as judge_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Judge call failed for case %s (%s): %s",
+                            case.case_id,
+                            config_name,
+                            judge_exc,
+                        )
 
                 cit_precs.append(cit_prec)
                 cit_recs.append(cit_rec)
