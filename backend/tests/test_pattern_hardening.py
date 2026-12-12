@@ -113,7 +113,7 @@ def test_unknown_embedding_provider_fails_fast() -> None:
 
 def test_unsupported_storage_backend_fails_fast() -> None:
     with pytest.raises(ValueError, match="Unsupported STORAGE_BACKEND"):
-        build_object_store(Settings(STORAGE_BACKEND="s3"))
+        build_object_store(Settings(STORAGE_BACKEND="gcs"))
 
 
 def test_ssrf_dns_failure_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:

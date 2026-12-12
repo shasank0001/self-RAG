@@ -21,6 +21,8 @@ class ConnectorProvider(str, enum.Enum):
     WEB = "web"
     NOTION = "notion"
     GDRIVE = "gdrive"
+    GITHUB = "github"
+    LOCAL_FOLDER = "local_folder"
 
 
 class ConnectorSchedule(str, enum.Enum):

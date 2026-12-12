@@ -28,6 +28,8 @@ from app.models.connector import (
 from app.models.user import User
 from app.services.authorization import bin_access_clause, require_bin_access, require_workspace_member
 from app.services.connectors.base import ConnectorError
+from app.services.connectors.github import validate_github_repo_slug
+from app.services.connectors.local_folder import parse_allowed_local_roots, resolve_and_validate_local_folder
 from app.services.connectors.sync_engine import dispatch_connector_sync, is_connector_sync_in_flight
 from app.services.connectors.web_crawler import validate_public_http_url
 from app.services.workspaces import audit
@@ -142,6 +144,26 @@ def _validate_connector_inputs(
                     code="missing_connector_credentials",
                     message="Google Drive connector requires an access_token or refresh_token.",
                 )
+
+    elif provider == ConnectorProvider.GITHUB:
+        raw_repo = str(cleaned_config.get("repo") or "").strip()
+        try:
+            cleaned_config["repo"] = validate_github_repo_slug(raw_repo)
+        except ConnectorError as exc:
+            raise BadRequestError(code="invalid_connector_config", message=str(exc)) from exc
+        if "branch" in cleaned_config and cleaned_config["branch"] is not None:
+            cleaned_config["branch"] = str(cleaned_config["branch"]).strip()
+        if "path_prefix" in cleaned_config and cleaned_config["path_prefix"] is not None:
+            cleaned_config["path_prefix"] = str(cleaned_config["path_prefix"]).strip().strip("/")
+
+    elif provider == ConnectorProvider.LOCAL_FOLDER:
+        raw_path = str(cleaned_config.get("path") or "").strip()
+        allowed_roots = parse_allowed_local_roots(get_settings().local_folder_connector_roots)
+        try:
+            resolved_dir, _ = resolve_and_validate_local_folder(raw_path, allowed_roots=allowed_roots)
+        except ConnectorError as exc:
+            raise BadRequestError(code="invalid_connector_config", message=str(exc)) from exc
+        cleaned_config["path"] = str(resolved_dir)
 
     return cleaned_config
 
