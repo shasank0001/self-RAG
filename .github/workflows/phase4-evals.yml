@@ -1,4 +1,4 @@
-name: phase4-evals
+name: pipeline-contract-smoke
 
 on:
   pull_request:
@@ -7,11 +7,15 @@ on:
       - "backend/app/router/**"
       - "backend/app/pipeline/prompts/**"
       - "backend/tests/test_phase4_*.py"
+      - "backend/tests/test_sprint4_benchmark.py"
       - "backend/tests/evals/**"
+      - "backend/scripts/run_benchmark.py"
+      - "backend/scripts/download_eval_datasets.py"
       - "backend/config.yaml"
 
 jobs:
-  evals:
+  pipeline-smoke:
+    name: Pipeline Contract & Benchmark Schema Smoke
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -30,12 +34,15 @@ jobs:
       - name: Install backend dependencies
         run: uv sync --extra dev
 
-      - name: Run Phase 4 eval harness
+      - name: Run offline pipeline contract smoke check (not a live quality benchmark)
         run: uv run python scripts/run_phase4_evals.py
 
-      - name: Upload eval report artifacts
+      - name: Run zero-oracle benchmark harness & schema contract tests
+        run: uv run --extra dev pytest -q tests/test_sprint4_benchmark.py
+
+      - name: Upload contract smoke report artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: phase4-eval-report
+          name: pipeline-contract-smoke-report
           path: backend/tests/evals/phase4_eval_report.json

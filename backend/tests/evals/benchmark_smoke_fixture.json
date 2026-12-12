@@ -1,0 +1,151 @@
+{
+  "dataset_name": "sprint4_smoke_fixture_12",
+  "corpus": [
+    {
+      "doc_id": "doc-auth-jwt",
+      "title": "Authentication Guide",
+      "section_heading": "Local Auth & JWT Tokens",
+      "text": "Atlas supports pluggable authentication via AUTH_PROVIDER=local, oidc, or clerk. Local auth hashes passwords using scrypt and signs HS256 JWT access tokens with LOCAL_AUTH_JWT_SECRET. Tokens expire after 60 minutes by default."
+    },
+    {
+      "doc_id": "doc-pgvector-hnsw",
+      "title": "PostgreSQL Vector Indexing",
+      "section_heading": "Multi-Dimension HNSW Indexes",
+      "text": "PostgreSQL 17 with pgvector maintains partial HNSW cosine indexes for 384, 768, 1024, 1536, and 3072 halfvec embedding dimensions. Hybrid search fuses dense cosine similarity and GIN tsvector full-text search using Reciprocal Rank Fusion with rrf_k=60."
+    },
+    {
+      "doc_id": "doc-selfrag-modes",
+      "title": "Self-RAG v2 Pipeline",
+      "section_heading": "Verification Modes",
+      "text": "Self-RAG v2 provides three verification modes: fast skips grading and runs a single LLM call; balanced runs rerank-gated grading and hallucination verification with draft_reset retry; strict enforces mandatory abstention if grounding fails after retries."
+    },
+    {
+      "doc_id": "doc-mcp-scopes",
+      "title": "MCP & Agent Keys",
+      "section_heading": "Scoped Keys and Budgets",
+      "text": "Scoped API keys use the srk_ prefix and are stored as SHA-256 digests. Keys enforce per-bin read and write scopes plus daily and monthly request caps and max_cost_usd budget limits."
+    },
+    {
+      "doc_id": "doc-s3-storage",
+      "title": "Deployment Storage",
+      "section_heading": "Object Store Configuration",
+      "text": "Setting STORAGE_BACKEND=s3 stores uploaded documents in AWS S3, MinIO, or Cloudflare R2 using relative object keys prefixed by uploads/. Local disk mode enforces is_relative_to root path containment."
+    },
+    {
+      "doc_id": "doc-a2a-protocol",
+      "title": "Agent-to-Agent Protocol",
+      "section_heading": "Task Lifecycle & Cancellation",
+      "text": "The A2A JSON-RPC 2.0 endpoint at /a2a supports message/send, message/stream, tasks/get, and tasks/cancel. Multi-turn continuity uses contextId scoped to the caller principal, and cancellation cancels the live asyncio.Task."
+    },
+    {
+      "doc_id": "doc-contextual-rag",
+      "title": "Contextual Retrieval",
+      "section_heading": "Opt-In Per-Bin Prefixing",
+      "text": "Contextual retrieval is disabled by default per Bin via contextual_retrieval_enabled=false. When enabled, ingestion prepends a concise 1 to 2 sentence document context summary to every child chunk before embedding and FTS indexing."
+    },
+    {
+      "doc_id": "doc-distractor-kafka",
+      "title": "Unrelated Messaging Notes",
+      "section_heading": "Partition Tuning",
+      "text": "Kafka consumer groups rebalance partitions whenever a new consumer joins or leaves the group. High throughput clusters typically configure compression.type=lz4 and acks=all."
+    }
+  ],
+  "cases": [
+    {
+      "case_id": "ragbench-01",
+      "slice": "ragbench",
+      "query": "Which password hashing algorithm and JWT signing algorithm does Atlas local auth use?",
+      "relevant_doc_ids": ["doc-auth-jwt"],
+      "answerable": true,
+      "reference_answer": "Local auth hashes passwords using scrypt and signs HS256 JWT access tokens."
+    },
+    {
+      "case_id": "ragbench-02",
+      "slice": "ragbench",
+      "query": "Which embedding dimensions have partial HNSW cosine indexes in pgvector?",
+      "relevant_doc_ids": ["doc-pgvector-hnsw"],
+      "answerable": true,
+      "reference_answer": "Partial HNSW cosine indexes exist for 384, 768, 1024, 1536, and 3072 halfvec dimensions."
+    },
+    {
+      "case_id": "ragbench-03",
+      "slice": "ragbench",
+      "query": "How does strict verification mode behave when grounding still fails after retries?",
+      "relevant_doc_ids": ["doc-selfrag-modes"],
+      "answerable": true,
+      "reference_answer": "Strict mode enforces mandatory abstention if grounding fails after retries."
+    },
+    {
+      "case_id": "ragbench-04",
+      "slice": "ragbench",
+      "query": "How are scoped API keys prefixed and stored in Atlas?",
+      "relevant_doc_ids": ["doc-mcp-scopes"],
+      "answerable": true,
+      "reference_answer": "Scoped API keys use the srk_ prefix and are stored as SHA-256 digests."
+    },
+    {
+      "case_id": "rgb-01",
+      "slice": "rgb",
+      "query": "What is the default Kubernetes Helm chart replica count for the GraphQL gateway?",
+      "relevant_doc_ids": [],
+      "answerable": false,
+      "reference_answer": null
+    },
+    {
+      "case_id": "rgb-02",
+      "slice": "rgb",
+      "query": "Which credit card processor handles enterprise invoice billing in Atlas?",
+      "relevant_doc_ids": [],
+      "answerable": false,
+      "reference_answer": null
+    },
+    {
+      "case_id": "rgb-03",
+      "slice": "rgb",
+      "query": "What is the maximum GPU VRAM required for the ColPali vision sidecar in production?",
+      "relevant_doc_ids": [],
+      "answerable": false,
+      "reference_answer": null
+    },
+    {
+      "case_id": "rgb-04",
+      "slice": "rgb",
+      "query": "How many shards does the Elasticsearch cluster allocate by default?",
+      "relevant_doc_ids": [],
+      "answerable": false,
+      "reference_answer": null
+    },
+    {
+      "case_id": "multihop-01",
+      "slice": "multihop",
+      "query": "How do hybrid search RRF fusion and opt-in contextual retrieval work together during indexing and retrieval?",
+      "relevant_doc_ids": ["doc-pgvector-hnsw", "doc-contextual-rag"],
+      "answerable": true,
+      "reference_answer": "Contextual retrieval prepends a 1-2 sentence context prefix to chunks before embedding and FTS indexing, and hybrid search fuses dense cosine and GIN tsvector FTS with RRF (rrf_k=60)."
+    },
+    {
+      "case_id": "multihop-02",
+      "slice": "multihop",
+      "query": "Compare how local auth tokens and scoped agent API keys are secured in Atlas.",
+      "relevant_doc_ids": ["doc-auth-jwt", "doc-mcp-scopes"],
+      "answerable": true,
+      "reference_answer": "Local auth uses scrypt password hashes and HS256 JWT tokens, while scoped agent API keys use the srk_ prefix stored as SHA-256 digests with per-bin read/write scopes and budget limits."
+    },
+    {
+      "case_id": "multihop-03",
+      "slice": "multihop",
+      "query": "How do A2A task cancellation and strict Self-RAG verification protect autonomous agent workflows?",
+      "relevant_doc_ids": ["doc-a2a-protocol", "doc-selfrag-modes"],
+      "answerable": true,
+      "reference_answer": "A2A tasks/cancel cancels the live asyncio.Task with principal-scoped contextId, while strict verification enforces mandatory abstention if grounding fails."
+    },
+    {
+      "case_id": "multihop-04",
+      "slice": "multihop",
+      "query": "How does S3 object storage differ from local disk storage and how are scoped keys enforced for uploads?",
+      "relevant_doc_ids": ["doc-s3-storage", "doc-mcp-scopes"],
+      "answerable": true,
+      "reference_answer": "S3 stores relative object keys under uploads/ while local disk enforces is_relative_to containment; scoped API keys enforce per-bin write scopes and cost budgets."
+    }
+  ]
+}

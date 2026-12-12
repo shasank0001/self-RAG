@@ -227,6 +227,31 @@ cd backend && TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost
 cd frontend && npm test && npm run typecheck && npm run build
 ```
 
+### Running Benchmarks (Zero-Oracle Public RAG Suite)
+
+Atlas ships a reproducible 3-slice public benchmark harness covering **RAGBench** (`techqa`/`delucionqa` grounded Q&A), **RGB** (unanswerable negative rejection), and **MultiHopRAG / QASPER** (cross-document synthesis). Scoring is strictly **zero-oracle**: retrieval (`Recall@5`, `MRR@5`) is computed against gold document IDs, RGB abstention checks refusals on unanswerable queries, and Faithfulness + ALCE Citation Precision/Recall are scored by an independent LLM-as-judge that never sees expected answers.
+
+```bash
+cd backend
+
+# 1. Download pinned public slices (pure httpx via HuggingFace Datasets REST API)
+uv run python scripts/download_eval_datasets.py --limit-per-slice 25
+
+# 2. Run side-by-side comparison across naive_dense, selfrag_fast, selfrag_balanced, selfrag_strict
+uv run python scripts/run_benchmark.py \
+  --dataset data/benchmarks \
+  --provider openai --model gpt-4o-mini \
+  --embedding-provider openai --embedding-model text-embedding-3-small \
+  --judge-provider anthropic --judge-model claude-3-5-haiku-latest \
+  --output-json data/benchmarks/report.json \
+  --output-md data/benchmarks/report.md
+
+# Optional: compare with opt-in Contextual Retrieval enabled
+uv run python scripts/run_benchmark.py --dataset data/benchmarks --contextual --no-judge
+```
+
+> **Note:** CI runs fast offline contract & schema smoke checks (`.github/workflows/pipeline-contract-smoke` / `phase4-evals.yml`) against the 12-case fixture in `backend/tests/evals/benchmark_smoke_fixture.json`; run the live commands above with real LLM & embedding keys to generate publishable quality metrics.
+
 ---
 
 ## 📚 Docs & Contributing
