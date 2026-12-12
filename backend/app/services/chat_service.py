@@ -267,9 +267,31 @@ async def prepare_chat_turn(
     )
     await session.flush()
 
+    resolved_runtime = runtime
+    if resolved_runtime is None:
+        if isinstance(session, AsyncSession):
+            from app.services.ai_settings import resolve_effective_ai_config
+
+            try:
+                async with session.begin_nested():
+                    eff_settings, eff_config, has_override = await resolve_effective_ai_config(
+                        session,
+                        user_id=current_user.id,
+                        workspace_id=getattr(chat_session, "workspace_id", None),
+                    )
+                if has_override:
+                    resolved_runtime = build_graph_runtime(
+                        settings=eff_settings,
+                        pipeline_config=eff_config,
+                    )
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed to resolve DB AI provider settings; falling back to default runtime", exc_info=True)
+        if resolved_runtime is None:
+            resolved_runtime = build_graph_runtime()
+
     return PreparedChatTurn(
         chat_session=chat_session,
-        graph_runtime=runtime or build_graph_runtime(),
+        graph_runtime=resolved_runtime,
         selected_bin_ids=selected_bin_ids,
         selected_bins=selected_bins,
         conversation_history=conversation_history,

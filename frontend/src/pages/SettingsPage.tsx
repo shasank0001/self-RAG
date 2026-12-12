@@ -20,11 +20,17 @@ const DigestsPanel = lazy(() =>
 const MemoriesPanel = lazy(() =>
   import("@/components/MemoriesPanel").then((m) => ({ default: m.MemoriesPanel })),
 );
+const ModelsRagSettingsPanel = lazy(() =>
+  import("@/components/ModelsRagSettingsPanel").then((m) => ({
+    default: m.ModelsRagSettingsPanel,
+  })),
+);
 
 export type { Group, Member };
 
 const SETTINGS_TAB_SLUGS: Record<string, string> = {
   workspace: "Workspace",
+  "models-rag": "Models & RAG",
   sources: "Sources",
   "api-mcp": "API & MCP",
   a2a: "Agents (A2A)",
@@ -197,7 +203,7 @@ export function SettingsPage() {
               },
               {
                 heading: "Knowledge & AI",
-                items: ["Sources", "Memories", "Digests"],
+                items: ["Models & RAG", "Sources", "Memories", "Digests"],
               },
               {
                 heading: "Developer & Integrations",
@@ -247,6 +253,7 @@ export function SettingsPage() {
               </div>
             }
           >
+            {tab === "Models & RAG" ? <ModelsRagSettingsPanel /> : null}
             {tab === "Sources" ? <ConnectorSourcesPanel /> : null}
             {tab === "API & MCP" ? <ApiKeysMcpPanel /> : null}
             {tab === "Agents (A2A)" ? <A2APeersPanel /> : null}

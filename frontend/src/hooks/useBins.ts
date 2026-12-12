@@ -36,6 +36,7 @@ export function useCreateBin() {
       title: string;
       description?: string | null;
       visibility?: "private" | "workspace" | "restricted";
+      contextual_retrieval_enabled?: boolean;
     }) =>
       apiFetch<BinRecord>("/api/v1/bins", {
         method: "POST",
@@ -43,6 +44,9 @@ export function useCreateBin() {
           title: payload.title,
           description: payload.description || null,
           visibility: payload.visibility ?? "private",
+          contextual_retrieval_enabled: Boolean(
+            payload.contextual_retrieval_enabled,
+          ),
         },
       }),
     onSuccess: async () => {

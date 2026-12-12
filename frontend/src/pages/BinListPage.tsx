@@ -59,6 +59,7 @@ export function BinListPage() {
   const [selectedBinId, setSelectedBinId] = useState<string | null>(null);
   const [binTitle, setBinTitle] = useState("");
   const [binDescription, setBinDescription] = useState("");
+  const [contextualRetrieval, setContextualRetrieval] = useState(false);
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [uploadErrors, setUploadErrors] = useState<string[]>([]);
@@ -135,9 +136,11 @@ export function BinListPage() {
         title,
         description: binDescription.trim() || null,
         visibility,
+        contextual_retrieval_enabled: contextualRetrieval,
       });
       setBinTitle("");
       setBinDescription("");
+      setContextualRetrieval(false);
       setSelectedBinId(created.id);
       setShowCreate(false);
     } catch {
@@ -269,6 +272,19 @@ export function BinListPage() {
                       </select>
                     </label>
                   ) : null}
+                  <label className="bin-checkbox-label">
+                    <input
+                      type="checkbox"
+                      checked={contextualRetrieval}
+                      onChange={(event) =>
+                        setContextualRetrieval(event.target.checked)
+                      }
+                    />
+                    <span>
+                      Enable Contextual Retrieval (adds LLM context prefix per
+                      chunk at ingest)
+                    </span>
+                  </label>
                   <button
                     type="submit"
                     className="bins-primary-button"

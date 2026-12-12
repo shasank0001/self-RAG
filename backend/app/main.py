@@ -8,6 +8,7 @@ from app.api.middleware.request_context import RequestContextMiddleware
 from app.a2a.server import router as a2a_router
 from app.api.dependencies.security import BodySizeLimitMiddleware
 from app.api.v1.routes.a2a_peers import router as a2a_peers_router
+from app.api.v1.routes.ai_settings import router as ai_settings_router
 from app.api.v1.routes.api_keys import router as api_keys_router
 from app.api.v1.routes.auth import router as auth_router
 from app.api.v1.routes.bins import router as bins_router
@@ -93,6 +94,7 @@ def create_app() -> FastAPI:
     api_v1.include_router(health_router)
     api_v1.include_router(auth_router)
     api_v1.include_router(api_keys_router)
+    api_v1.include_router(ai_settings_router)
     api_v1.include_router(a2a_peers_router)
     api_v1.include_router(bins_router)
     api_v1.include_router(connectors_router)
