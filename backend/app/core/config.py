@@ -79,6 +79,10 @@ class Settings(BaseSettings):
     local_folder_connector_roots: str = Field(default="", alias="LOCAL_FOLDER_CONNECTOR_ROOTS")
     google_oauth_client_id: str = Field(default="", alias="GOOGLE_OAUTH_CLIENT_ID")
     google_oauth_client_secret: str = Field(default="", alias="GOOGLE_OAUTH_CLIENT_SECRET")
+    notion_oauth_client_id: str = Field(default="", alias="NOTION_OAUTH_CLIENT_ID")
+    notion_oauth_client_secret: str = Field(default="", alias="NOTION_OAUTH_CLIENT_SECRET")
+    oauth_redirect_base_url: str = Field(default="", alias="OAUTH_REDIRECT_BASE_URL")
+    frontend_base_url: str = Field(default="http://localhost:5173", alias="FRONTEND_BASE_URL")
     a2a_allowed_internal_hosts: str = Field(default="", alias="A2A_ALLOWED_INTERNAL_HOSTS")
 
     pipeline_config_path: str = Field(default="config.yaml", alias="PIPELINE_CONFIG_PATH")

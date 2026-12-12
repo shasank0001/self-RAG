@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useBins } from "@/hooks/useBins";
@@ -9,6 +9,7 @@ import type {
   ConnectorProvider,
   ConnectorRecord,
   ConnectorSchedule,
+  OAuthProvidersStatus,
   SyncRunRecord,
 } from "@/types/connectors";
 
@@ -16,6 +17,8 @@ const PROVIDER_LABELS: Record<ConnectorProvider, string> = {
   web: "Web crawler",
   notion: "Notion",
   gdrive: "Google Drive",
+  github: "GitHub repository",
+  local_folder: "Local folder",
 };
 
 const SCHEDULE_LABELS: Record<ConnectorSchedule, string> = {
@@ -112,14 +115,63 @@ export function ConnectorSourcesPanel() {
   const [notionToken, setNotionToken] = useState("");
   const [notionQuery, setNotionQuery] = useState("");
 
+  const oauthProvidersQuery = useQuery({
+    queryKey: ["connector-oauth-providers"],
+    queryFn: async () => {
+      try {
+        const res = await apiFetch<OAuthProvidersStatus>("/api/v1/connectors/oauth/providers");
+        return { google: Boolean(res?.google), notion: Boolean(res?.notion) };
+      } catch {
+        return { google: false, notion: false };
+      }
+    },
+    staleTime: 60_000,
+  });
+
   // Google Drive fields
   const [gdriveToken, setGdriveToken] = useState("");
   const [gdriveRefreshToken, setGdriveRefreshToken] = useState("");
   const [gdriveFolderId, setGdriveFolderId] = useState("");
 
+  // GitHub fields
+  const [githubRepo, setGithubRepo] = useState("");
+  const [githubBranch, setGithubBranch] = useState("");
+  const [githubPathPrefix, setGithubPathPrefix] = useState("");
+  const [githubToken, setGithubToken] = useState("");
+
+  // Local folder fields
+  const [localFolderPath, setLocalFolderPath] = useState("");
+
   const [expandedRunsId, setExpandedRunsId] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<ConnectorRecord | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const oauthState = params.get("oauth");
+    if (oauthState === "connected") {
+      const oauthProv = params.get("provider") || "OAuth";
+      setNotice(`Connected ${oauthProv} via OAuth2. Trigger a sync whenever you are ready.`);
+      void client.invalidateQueries({ queryKey: ["connectors", workspaceKey] });
+    } else if (oauthState === "error") {
+      const reason = params.get("reason") || "authorization cancelled";
+      setNotice(`OAuth2 connection did not complete: ${reason}`);
+    }
+  }, [client, workspaceKey]);
+
+  const oauthStartMutation = useMutation({
+    mutationFn: ({ oauthProvider, body }: { oauthProvider: "google" | "notion"; body: Record<string, unknown> }) =>
+      apiFetch<{ authorization_url: string; state: string }>(
+        `/api/v1/connectors/oauth/${oauthProvider}/authorize`,
+        { method: "POST", body },
+      ),
+    onSuccess: (data) => {
+      if (data.authorization_url && typeof window !== "undefined") {
+        window.location.assign(data.authorization_url);
+      }
+    },
+  });
 
   const selectedBinId = editableBins.some((bin) => bin.id === binId)
     ? binId
@@ -137,6 +189,11 @@ export function ConnectorSourcesPanel() {
       setGdriveToken("");
       setGdriveRefreshToken("");
       setGdriveFolderId("");
+      setGithubRepo("");
+      setGithubBranch("");
+      setGithubPathPrefix("");
+      setGithubToken("");
+      setLocalFolderPath("");
       setNotice("Source connected. Trigger a sync whenever you are ready.");
       void client.invalidateQueries({ queryKey: ["connectors", workspaceKey] });
     },
@@ -185,6 +242,7 @@ export function ConnectorSourcesPanel() {
     updateMutation.error ||
     deleteMutation.error ||
     syncMutation.error ||
+    oauthStartMutation.error ||
     connectorsQuery.error;
 
   const isCreateValid =
@@ -194,7 +252,11 @@ export function ConnectorSourcesPanel() {
       ? Boolean(webUrl.trim())
       : provider === "notion"
         ? Boolean(notionToken.trim())
-        : Boolean(gdriveToken.trim() || gdriveRefreshToken.trim()));
+        : provider === "gdrive"
+          ? Boolean(gdriveToken.trim() || gdriveRefreshToken.trim())
+          : provider === "github"
+            ? Boolean(githubRepo.trim())
+            : Boolean(localFolderPath.trim()));
 
   const onCreate = (event: FormEvent) => {
     event.preventDefault();
@@ -219,7 +281,7 @@ export function ConnectorSourcesPanel() {
         ...(notionQuery.trim() ? { query: notionQuery.trim() } : {}),
       };
       credentials = { token: notionToken.trim() };
-    } else {
+    } else if (provider === "gdrive") {
       config = {
         ...(gdriveFolderId.trim() ? { folder_id: gdriveFolderId.trim() } : {}),
       };
@@ -228,6 +290,20 @@ export function ConnectorSourcesPanel() {
         ...(gdriveRefreshToken.trim()
           ? { refresh_token: gdriveRefreshToken.trim() }
           : {}),
+      };
+    } else if (provider === "github") {
+      config = {
+        repo: githubRepo.trim(),
+        ...(githubBranch.trim() ? { branch: githubBranch.trim() } : {}),
+        ...(githubPathPrefix.trim() ? { path_prefix: githubPathPrefix.trim() } : {}),
+      };
+      if (githubToken.trim()) {
+        credentials = { token: githubToken.trim() };
+      }
+    } else {
+      config = {
+        path: localFolderPath.trim(),
+        recursive: true,
       };
     }
 
@@ -406,6 +482,8 @@ export function ConnectorSourcesPanel() {
                 }}
               >
                 <option value="web">Web crawler (URL or sitemap)</option>
+                <option value="github">GitHub repository</option>
+                <option value="local_folder">Local folder (allowlisted server path)</option>
                 <option value="notion">Notion</option>
                 <option value="gdrive">Google Drive</option>
               </select>
@@ -421,9 +499,13 @@ export function ConnectorSourcesPanel() {
                 placeholder={
                   provider === "web"
                     ? "Example: FastAPI Docs"
-                    : provider === "notion"
-                      ? "Example: Engineering Wiki"
-                      : "Example: Architecture RFCs"
+                    : provider === "github"
+                      ? "Example: Atlas Docs Repo"
+                      : provider === "local_folder"
+                        ? "Example: Engineering Runbooks"
+                        : provider === "notion"
+                          ? "Example: Engineering Wiki"
+                          : "Example: Architecture RFCs"
                 }
               />
             </label>
@@ -505,6 +587,31 @@ export function ConnectorSourcesPanel() {
 
             {provider === "notion" ? (
               <>
+                {oauthProvidersQuery.data?.notion ? (
+                  <div className="oauth-connect-box">
+                    <button
+                      type="button"
+                      className="bins-secondary-button"
+                      disabled={!selectedBinId || oauthStartMutation.isPending}
+                      onClick={() =>
+                        oauthStartMutation.mutate({
+                          oauthProvider: "notion",
+                          body: {
+                            bin_id: selectedBinId,
+                            name: name.trim() || "Notion Workspace",
+                            config: notionQuery.trim() ? { query: notionQuery.trim() } : {},
+                            sync_schedule: schedule,
+                          },
+                        })
+                      }
+                    >
+                      {oauthStartMutation.isPending
+                        ? "Redirecting…"
+                        : "Connect with Notion (OAuth2)"}
+                    </button>
+                    <span className="bin-panel-copy">or enter an integration token manually below</span>
+                  </div>
+                ) : null}
                 <label>
                   Notion integration token
                   <input
@@ -529,6 +636,31 @@ export function ConnectorSourcesPanel() {
 
             {provider === "gdrive" ? (
               <>
+                {oauthProvidersQuery.data?.google ? (
+                  <div className="oauth-connect-box">
+                    <button
+                      type="button"
+                      className="bins-secondary-button"
+                      disabled={!selectedBinId || oauthStartMutation.isPending}
+                      onClick={() =>
+                        oauthStartMutation.mutate({
+                          oauthProvider: "google",
+                          body: {
+                            bin_id: selectedBinId,
+                            name: name.trim() || "Google Drive",
+                            config: gdriveFolderId.trim() ? { folder_id: gdriveFolderId.trim() } : {},
+                            sync_schedule: schedule,
+                          },
+                        })
+                      }
+                    >
+                      {oauthStartMutation.isPending
+                        ? "Redirecting…"
+                        : "Connect with Google Drive (OAuth2)"}
+                    </button>
+                    <span className="bin-panel-copy">or enter tokens manually below</span>
+                  </div>
+                ) : null}
                 <label>
                   Google Drive access token
                   <input
@@ -559,6 +691,58 @@ export function ConnectorSourcesPanel() {
                   />
                 </label>
               </>
+            ) : null}
+
+            {provider === "github" ? (
+              <>
+                <label>
+                  Repository (owner/repo)
+                  <input
+                    required
+                    value={githubRepo}
+                    onChange={(event) => setGithubRepo(event.target.value)}
+                    placeholder="fastapi/fastapi"
+                  />
+                </label>
+                <label>
+                  Branch (optional — defaults to repository default branch)
+                  <input
+                    value={githubBranch}
+                    onChange={(event) => setGithubBranch(event.target.value)}
+                    placeholder="main"
+                  />
+                </label>
+                <label>
+                  Path prefix (optional)
+                  <input
+                    value={githubPathPrefix}
+                    onChange={(event) => setGithubPathPrefix(event.target.value)}
+                    placeholder="docs"
+                  />
+                </label>
+                <label>
+                  Personal Access Token (optional for public repos)
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={githubToken}
+                    onChange={(event) => setGithubToken(event.target.value)}
+                    placeholder="ghp_..."
+                  />
+                </label>
+              </>
+            ) : null}
+
+            {provider === "local_folder" ? (
+              <label>
+                Allowlisted server folder path
+                <input
+                  required
+                  value={localFolderPath}
+                  onChange={(event) => setLocalFolderPath(event.target.value)}
+                  placeholder="/data/synced-docs"
+                />
+              </label>
             ) : null}
 
             <button

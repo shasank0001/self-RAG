@@ -1,4 +1,9 @@
-export type ConnectorProvider = "web" | "notion" | "gdrive";
+export type ConnectorProvider = "web" | "notion" | "gdrive" | "github" | "local_folder";
+
+export type OAuthProvidersStatus = {
+  google: boolean;
+  notion: boolean;
+};
 
 export type ConnectorSchedule = "manual" | "hourly" | "daily";
 

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Any
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Response, status
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,6 +32,15 @@ from app.services.authorization import bin_access_clause, require_bin_access, re
 from app.services.connectors.base import ConnectorError
 from app.services.connectors.github import validate_github_repo_slug
 from app.services.connectors.local_folder import parse_allowed_local_roots, resolve_and_validate_local_folder
+from app.services.connectors.oauth import (
+    OAuthStateError,
+    build_oauth_authorization_url,
+    create_signed_oauth_state,
+    exchange_oauth_code,
+    get_oauth_provider_status,
+    normalize_oauth_provider,
+    verify_signed_oauth_state,
+)
 from app.services.connectors.sync_engine import dispatch_connector_sync, is_connector_sync_in_flight
 from app.services.connectors.web_crawler import validate_public_http_url
 from app.services.workspaces import audit
@@ -193,6 +204,218 @@ def _serialize_connector(
         can_edit=can_edit,
         created_at=connector.created_at,
         updated_at=connector.updated_at,
+    )
+
+
+class OAuthAuthorizeRequest(BaseModel):
+    bin_id: UUID
+    name: ConnectorName | None = None
+    config: dict[str, Any] = Field(default_factory=dict)
+    sync_schedule: ConnectorSchedule = ConnectorSchedule.MANUAL
+
+
+class OAuthAuthorizeResponse(BaseModel):
+    authorization_url: str
+    state: str
+
+
+class OAuthProvidersResponse(BaseModel):
+    google: bool = False
+    notion: bool = False
+
+
+@router.get("/oauth/providers", response_model=OAuthProvidersResponse)
+async def list_oauth_providers(
+    _current_user: User = Depends(get_current_user),
+) -> OAuthProvidersResponse:
+    status_map = get_oauth_provider_status(get_settings())
+    return OAuthProvidersResponse(google=status_map["google"], notion=status_map["notion"])
+
+
+@router.post("/oauth/{provider}/authorize", response_model=OAuthAuthorizeResponse)
+async def authorize_oauth_connector(
+    provider: str,
+    payload: OAuthAuthorizeRequest,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+    workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
+) -> OAuthAuthorizeResponse:
+    try:
+        oauth_provider = normalize_oauth_provider(provider)
+    except ConnectorError as exc:
+        raise BadRequestError(code="unsupported_oauth_provider", message=str(exc)) from exc
+
+    if workspace_id is not None:
+        member = await require_workspace_member(session, workspace_id, current_user.id)
+        if member.role == "viewer":
+            raise ForbiddenError(message="Workspace viewers cannot configure connectors.")
+
+    target_bin = await require_bin_access(
+        session,
+        bin_id=payload.bin_id,
+        user_id=current_user.id,
+        write=True,
+    )
+    if target_bin.workspace_id != workspace_id:
+        raise ForbiddenError(message="Selected bin does not belong to the active workspace")
+
+    default_name = "Google Drive" if oauth_provider == "google" else "Notion Workspace"
+    connector_name = (payload.name or default_name).strip()
+    settings = get_settings()
+    try:
+        state = create_signed_oauth_state(
+            user_id=current_user.id,
+            workspace_id=workspace_id,
+            provider=oauth_provider,
+            bin_id=payload.bin_id,
+            connector_name=connector_name,
+            config=payload.config,
+            sync_schedule=payload.sync_schedule.value,
+            settings=settings,
+        )
+        authorization_url = build_oauth_authorization_url(
+            provider=oauth_provider,
+            state=state,
+            settings=settings,
+        )
+    except ConnectorError as exc:
+        raise BadRequestError(code="oauth_not_configured", message=str(exc)) from exc
+
+    return OAuthAuthorizeResponse(authorization_url=authorization_url, state=state)
+
+
+@router.get("/oauth/{provider}/callback")
+async def oauth_connector_callback(
+    provider: str,
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+) -> RedirectResponse:
+    settings = get_settings()
+    frontend_base = settings.frontend_base_url.strip().rstrip("/")
+    try:
+        oauth_provider = normalize_oauth_provider(provider)
+    except ConnectorError as exc:
+        raise BadRequestError(code="unsupported_oauth_provider", message=str(exc)) from exc
+
+    if error:
+        return RedirectResponse(
+            url=f"{frontend_base}/settings?tab=sources&oauth=error&reason={quote(error[:120], safe='')}",
+            status_code=status.HTTP_302_FOUND,
+        )
+
+    if not state or not code:
+        raise BadRequestError(code="invalid_oauth_callback", message="Missing OAuth code or state parameter.")
+
+    try:
+        state_data = verify_signed_oauth_state(
+            state,
+            expected_provider=oauth_provider,
+            settings=settings,
+        )
+    except OAuthStateError as exc:
+        raise BadRequestError(code="invalid_oauth_state", message=str(exc)) from exc
+
+    user_id = UUID(str(state_data["user_id"]))
+    bin_id = UUID(str(state_data["bin_id"]))
+    ws_raw = state_data.get("workspace_id")
+    workspace_id = UUID(str(ws_raw)) if ws_raw else None
+
+    target_bin = await require_bin_access(
+        session,
+        bin_id=bin_id,
+        user_id=user_id,
+        write=True,
+    )
+    if target_bin.workspace_id != workspace_id:
+        raise ForbiddenError(message="Selected bin does not belong to the active workspace")
+
+    try:
+        token_payload = await exchange_oauth_code(
+            provider=oauth_provider,
+            code=code,
+            settings=settings,
+        )
+    except ConnectorError as exc:
+        raise BadRequestError(code="oauth_exchange_failed", message=str(exc)) from exc
+
+    connector_provider = ConnectorProvider.GDRIVE if oauth_provider == "google" else ConnectorProvider.NOTION
+    connector_name = str(state_data.get("name") or ("Google Drive" if oauth_provider == "google" else "Notion")).strip()
+    raw_config = state_data.get("config") if isinstance(state_data.get("config"), dict) else {}
+    try:
+        schedule = ConnectorSchedule(str(state_data.get("sync_schedule") or "manual"))
+    except ValueError:
+        schedule = ConnectorSchedule.MANUAL
+
+    existing = await session.scalar(
+        select(Connector)
+        .where(
+            Connector.bin_id == bin_id,
+            Connector.provider == connector_provider,
+            Connector.name == connector_name,
+        )
+        .options(selectinload(Connector.credential))
+    )
+
+    try:
+        encrypted = encrypt_secret_payload(token_payload, settings=settings)
+    except CredentialCipherError as exc:
+        raise BadRequestError(code="encryption_unavailable", message=str(exc)) from exc
+    hint = build_key_hint(token_payload)
+
+    if existing is None:
+        connector = Connector(
+            workspace_id=target_bin.workspace_id,
+            bin_id=target_bin.id,
+            created_by=user_id,
+            provider=connector_provider,
+            name=connector_name,
+            config_json=raw_config,
+            sync_schedule=schedule,
+            enabled=True,
+        )
+        session.add(connector)
+        await session.flush()
+        cred = ConnectorCredential(
+            connector_id=connector.id,
+            encrypted_payload=encrypted,
+            key_hint=hint,
+        )
+        session.add(cred)
+        connector.credential = cred
+    else:
+        connector = existing
+        if raw_config:
+            connector.config_json = {**(connector.config_json or {}), **raw_config}
+        if connector.credential is None:
+            cred = ConnectorCredential(
+                connector_id=connector.id,
+                encrypted_payload=encrypted,
+                key_hint=hint,
+            )
+            session.add(cred)
+            connector.credential = cred
+        else:
+            connector.credential.encrypted_payload = encrypted
+            connector.credential.key_hint = hint
+
+    if target_bin.workspace_id is not None:
+        audit(
+            session,
+            target_bin.workspace_id,
+            user_id,
+            "connector.oauth_connected",
+            "connector",
+            connector.id,
+            provider=connector_provider.value,
+            bin_id=str(target_bin.id),
+        )
+
+    await session.commit()
+    return RedirectResponse(
+        url=f"{frontend_base}/settings?tab=sources&oauth=connected&provider={oauth_provider}",
+        status_code=status.HTTP_302_FOUND,
     )
 
 
