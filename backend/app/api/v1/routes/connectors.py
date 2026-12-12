@@ -306,7 +306,10 @@ async def oauth_connector_callback(
         )
 
     if not state or not code:
-        raise BadRequestError(code="invalid_oauth_callback", message="Missing OAuth code or state parameter.")
+        return RedirectResponse(
+            url=f"{frontend_base}/settings?tab=sources&oauth=error&reason=missing_callback_params",
+            status_code=status.HTTP_302_FOUND,
+        )
 
     try:
         state_data = verify_signed_oauth_state(
@@ -314,22 +317,31 @@ async def oauth_connector_callback(
             expected_provider=oauth_provider,
             settings=settings,
         )
-    except OAuthStateError as exc:
-        raise BadRequestError(code="invalid_oauth_state", message=str(exc)) from exc
+    except OAuthStateError:
+        return RedirectResponse(
+            url=f"{frontend_base}/settings?tab=sources&oauth=error&reason=invalid_oauth_state",
+            status_code=status.HTTP_302_FOUND,
+        )
 
     user_id = UUID(str(state_data["user_id"]))
     bin_id = UUID(str(state_data["bin_id"]))
     ws_raw = state_data.get("workspace_id")
     workspace_id = UUID(str(ws_raw)) if ws_raw else None
 
-    target_bin = await require_bin_access(
-        session,
-        bin_id=bin_id,
-        user_id=user_id,
-        write=True,
-    )
-    if target_bin.workspace_id != workspace_id:
-        raise ForbiddenError(message="Selected bin does not belong to the active workspace")
+    try:
+        target_bin = await require_bin_access(
+            session,
+            bin_id=bin_id,
+            user_id=user_id,
+            write=True,
+        )
+        if target_bin.workspace_id != workspace_id:
+            raise ForbiddenError(message="Selected bin does not belong to the active workspace")
+    except (ForbiddenError, NotFoundError):
+        return RedirectResponse(
+            url=f"{frontend_base}/settings?tab=sources&oauth=error&reason=access_denied",
+            status_code=status.HTTP_302_FOUND,
+        )
 
     try:
         token_payload = await exchange_oauth_code(
@@ -337,8 +349,11 @@ async def oauth_connector_callback(
             code=code,
             settings=settings,
         )
-    except ConnectorError as exc:
-        raise BadRequestError(code="oauth_exchange_failed", message=str(exc)) from exc
+    except ConnectorError:
+        return RedirectResponse(
+            url=f"{frontend_base}/settings?tab=sources&oauth=error&reason=oauth_exchange_failed",
+            status_code=status.HTTP_302_FOUND,
+        )
 
     connector_provider = ConnectorProvider.GDRIVE if oauth_provider == "google" else ConnectorProvider.NOTION
     connector_name = str(state_data.get("name") or ("Google Drive" if oauth_provider == "google" else "Notion")).strip()
@@ -481,6 +496,31 @@ async def list_connectors(
     ]
 
 
+async def _require_local_folder_permission(
+    session: AsyncSession,
+    *,
+    current_user: User,
+    workspace_id: UUID | None,
+) -> None:
+    settings = get_settings()
+    if settings.app_env.strip().lower() in {"development", "dev", "local", "test"}:
+        return
+    operator_ids = {
+        item.strip()
+        for item in settings.operator_clerk_user_ids.split(",")
+        if item.strip()
+    }
+    if current_user.clerk_user_id and current_user.clerk_user_id in operator_ids:
+        return
+    if workspace_id is not None:
+        member = await require_workspace_member(session, workspace_id, current_user.id)
+        if member.role in {"owner", "admin"}:
+            return
+    raise ForbiddenError(
+        message="Local folder connectors require a workspace owner/admin or configured operator."
+    )
+
+
 @router.post("", response_model=ConnectorResponse, status_code=status.HTTP_201_CREATED)
 async def create_connector(
     payload: ConnectorCreateRequest,
@@ -488,6 +528,12 @@ async def create_connector(
     session: AsyncSession = Depends(get_db_session),
     workspace_id: UUID | None = Header(default=None, alias="X-Workspace-ID"),
 ) -> ConnectorResponse:
+    if payload.provider == ConnectorProvider.LOCAL_FOLDER:
+        await _require_local_folder_permission(
+            session,
+            current_user=current_user,
+            workspace_id=workspace_id,
+        )
     target_bin = await require_bin_access(
         session,
         bin_id=payload.bin_id,
@@ -567,6 +613,12 @@ async def update_connector(
     if payload.name is not None:
         connector.name = payload.name
     if payload.config is not None:
+        if connector.provider == ConnectorProvider.LOCAL_FOLDER:
+            await _require_local_folder_permission(
+                session,
+                current_user=current_user,
+                workspace_id=workspace_id,
+            )
         connector.config_json = _validate_connector_inputs(
             provider=connector.provider,
             config=payload.config,

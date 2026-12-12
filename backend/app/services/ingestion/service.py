@@ -309,7 +309,14 @@ def _resolve_item_storage_path(item: Item) -> str | None:
     if item.source_type == ItemSourceType.TEXT:
         return None
     if (
-        item.source_type in {ItemSourceType.WEB, ItemSourceType.NOTION, ItemSourceType.GDRIVE}
+        item.source_type
+        in {
+            ItemSourceType.WEB,
+            ItemSourceType.NOTION,
+            ItemSourceType.GDRIVE,
+            ItemSourceType.GITHUB,
+            ItemSourceType.LOCAL_FOLDER,
+        }
         and not item.storage_path
         and item.raw_text is not None
     ):
@@ -387,12 +394,27 @@ async def process_running_job(
     emb_dimensions = job.bin.embedding_dimensions
     if not emb_provider or not emb_model or not emb_dimensions:
         raise IngestionError(code="bin_embedding_unconfigured", message="Bin embedding configuration is missing", stage="embed", retriable=False)
-    embedding_provider = embedding_provider or build_embedding_provider_from_values(
-        provider_name=emb_provider,
-        model_name=emb_model,
-        dimensions=emb_dimensions,
-        settings=settings,
-    )
+    effective_settings = settings
+    if isinstance(session, AsyncSession):
+        try:
+            from app.services.ai_settings import resolve_effective_ai_config
+
+            effective_settings, _effective_config, _ = await resolve_effective_ai_config(
+                session,
+                user_id=job.user_id,
+                workspace_id=getattr(job.bin, "workspace_id", None),
+                base_settings=settings,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Using base settings for ingestion job %s", job.id)
+
+    if embedding_provider is None:
+        embedding_provider = build_embedding_provider_from_values(
+            provider_name=emb_provider,
+            model_name=emb_model,
+            dimensions=emb_dimensions,
+            settings=effective_settings,
+        )
 
     parse_start = time.perf_counter()
     file_bytes = await _load_file_bytes_async(job.item, settings=settings)
@@ -475,7 +497,7 @@ async def process_running_job(
             document_text=parsed.normalized_text,
             source_name=job.item.source_name,
             chunks=chunk_records,
-            settings=settings,
+            settings=effective_settings,
         )
         _log_stage(job, "contextualize", (time.perf_counter() - ctx_start) * 1000)
 

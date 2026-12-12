@@ -18,6 +18,7 @@ from app.models.item import Item
 from app.models.item_version import ItemVersion
 from app.models.user import User
 from app.models.workspace import BinGrant, WorkspaceGroup
+from app.services.ai_settings import resolve_effective_ai_config
 from app.services.authorization import (
     bin_access_clause,
     bin_capabilities,
@@ -125,7 +126,14 @@ async def create_bin(
             raise ForbiddenError(message="Your workspace role is read-only")
     elif payload.visibility != "private":
         raise BadRequestError(message="Create shared bins inside a company workspace")
-    pipeline_config = get_pipeline_config()
+    if isinstance(session, AsyncSession):
+        _, pipeline_config, _ = await resolve_effective_ai_config(
+            session,
+            user_id=current_user.id,
+            workspace_id=workspace_id,
+        )
+    else:
+        pipeline_config = get_pipeline_config()
     bin_record = Bin(
         user_id=current_user.id,
         workspace_id=workspace_id,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 from typing import Any
 from urllib.parse import urlparse
@@ -67,7 +68,33 @@ _PROVIDER_BASE_URL_FIELD: dict[str, str] = {
 }
 
 
-def validate_provider_base_url(raw_url: str | None) -> str | None:
+_METADATA_HOSTS: frozenset[str] = frozenset(
+    {"metadata.google.internal", "metadata.goog", "instance-data", "metadata"}
+)
+_INTERNAL_LOCAL_PROVIDERS: frozenset[str] = frozenset({"ollama", "openai_compatible"})
+
+
+def _allowed_internal_provider_hosts(settings: Settings) -> set[str]:
+    allowed: set[str] = set()
+    for raw_url in (settings.ollama_base_url, settings.openai_compatible_base_url):
+        parsed = urlparse((raw_url or "").strip())
+        if parsed.hostname:
+            allowed.add(parsed.hostname.strip().lower().rstrip("."))
+    for host in (settings.a2a_allowed_internal_hosts or "").split(","):
+        cleaned = host.strip().lower().rstrip(".")
+        if cleaned:
+            allowed.add(cleaned)
+    if settings.app_env.strip().lower() in {"development", "dev", "local", "test"}:
+        allowed.update({"localhost", "127.0.0.1", "::1", "ollama"})
+    return allowed
+
+
+def validate_provider_base_url(
+    raw_url: str | None,
+    *,
+    provider: str | None = None,
+    settings: Settings | None = None,
+) -> str | None:
     if raw_url is None:
         return None
     cleaned = raw_url.strip()
@@ -84,6 +111,54 @@ def validate_provider_base_url(raw_url: str | None) -> str | None:
             code="invalid_base_url",
             message="Base URL must not embed credentials; use the API Keys section instead.",
         )
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if host in _METADATA_HOSTS:
+        raise BadRequestError(
+            code="invalid_base_url",
+            message="Base URL cannot target cloud metadata endpoints.",
+        )
+
+    resolved = settings or get_settings()
+    normalized_provider = (provider or "").strip().lower()
+    allowed_internal = _allowed_internal_provider_hosts(resolved)
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise BadRequestError(
+                code="invalid_base_url",
+                message="Base URL cannot target link-local, multicast, or unspecified IP addresses.",
+            )
+        if ip.is_private or ip.is_loopback or ip.is_reserved:
+            if not (normalized_provider in _INTERNAL_LOCAL_PROVIDERS and host in allowed_internal):
+                raise BadRequestError(
+                    code="invalid_base_url",
+                    message=(
+                        "Base URL targeting a private or loopback IP is only permitted for allowlisted "
+                        "ollama or openai_compatible endpoints."
+                    ),
+                )
+    else:
+        is_internal_name = (
+            "." not in host
+            or host == "localhost"
+            or host.endswith((".local", ".internal", ".localhost"))
+        )
+        if is_internal_name:
+            if not (normalized_provider in _INTERNAL_LOCAL_PROVIDERS and host in allowed_internal):
+                raise BadRequestError(
+                    code="invalid_base_url",
+                    message=(
+                        "Base URL targeting a local or internal hostname is only permitted for allowlisted "
+                        "ollama or openai_compatible endpoints."
+                    ),
+                )
+
     return cleaned.rstrip("/")
 
 

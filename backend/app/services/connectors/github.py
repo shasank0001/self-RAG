@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from datetime import UTC, datetime
 import json
+import logging
 from pathlib import PurePosixPath
 import re
 from typing import Any
@@ -14,6 +15,8 @@ from app.core.http_client import managed_http_client
 from app.models.item import ItemSourceType
 from app.services.connectors.base import ConnectorError, ExternalDocument, FetchResult
 from app.services.connectors.web_crawler import validate_public_http_url
+
+logger = logging.getLogger(__name__)
 
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9_./-]{1,200}$")
@@ -61,7 +64,13 @@ class GitHubConnector:
     ) -> None:
         self._repo = validate_github_repo_slug(str(config.get("repo") or ""))
         raw_branch = str(config.get("branch") or "").strip()
-        if raw_branch and not _BRANCH_RE.match(raw_branch):
+        if raw_branch and (
+            not _BRANCH_RE.match(raw_branch)
+            or ".." in raw_branch
+            or raw_branch.startswith("/")
+            or raw_branch.endswith("/")
+            or "//" in raw_branch
+        ):
             raise ConnectorError("Invalid GitHub branch name.")
         self._branch = raw_branch or None
 
@@ -163,7 +172,7 @@ class GitHubConnector:
                 )
                 return commit_sha, files
         except ValueError:
-            pass
+            logger.debug("Ignoring malformed GitHub connector cursor; triggering fresh scan")
         return None, {}
 
     async def fetch_changes(self, cursor: str | None = None) -> FetchResult:
@@ -171,6 +180,8 @@ class GitHubConnector:
 
         async with managed_http_client(httpx.AsyncClient, timeout=20.0) as client:
             branch = self._branch
+            if branch and (".." in branch or branch.startswith("/") or branch.endswith("/") or any(ord(c) < 32 for c in branch)):
+                raise ConnectorError(f"Invalid GitHub branch name: {branch!r}")
             if not branch:
                 repo_meta = await self._request_json(client, f"/repos/{self._repo}")
                 branch = str(repo_meta.get("default_branch") or "main")
@@ -197,12 +208,12 @@ class GitHubConnector:
             tree_entries = tree_meta.get("tree")
             if not isinstance(tree_entries, list):
                 raise ConnectorError("GitHub git tree response missing entries")
+            tree_truncated = bool(tree_meta.get("truncated", False))
 
             current_files: dict[str, str] = {}
             blobs_to_fetch: list[tuple[str, str]] = []
+            hit_max_files = False
             for entry in tree_entries:
-                if len(current_files) >= self._max_files:
-                    break
                 if not isinstance(entry, dict) or entry.get("type") != "blob":
                     continue
                 path = str(entry.get("path") or "").strip()
@@ -212,6 +223,9 @@ class GitHubConnector:
                     continue
                 if not self._matches_filters(path, size):
                     continue
+                if len(current_files) >= self._max_files:
+                    hit_max_files = True
+                    break
                 current_files[path] = blob_sha
                 if prev_files.get(path) != blob_sha:
                     blobs_to_fetch.append((path, blob_sha))
@@ -253,13 +267,19 @@ class GitHubConnector:
                     )
                 )
 
-            deleted_external_ids = [
-                f"github:{self._repo}:{old_path}"
-                for old_path in sorted(prev_files.keys())
-                if old_path not in current_files
-            ]
+            # Only tombstone removed paths if the repository tree scan was complete (never on truncated/capped scans).
+            if tree_truncated or hit_max_files:
+                deleted_external_ids = []
+                merged_cursor_files = {**prev_files, **current_files}
+            else:
+                deleted_external_ids = [
+                    f"github:{self._repo}:{old_path}"
+                    for old_path in sorted(prev_files.keys())
+                    if old_path not in current_files
+                ]
+                merged_cursor_files = current_files
             next_cursor = json.dumps(
-                {"commit_sha": head_sha, "files": current_files},
+                {"commit_sha": head_sha, "files": merged_cursor_files},
                 separators=(",", ":"),
                 sort_keys=True,
             )

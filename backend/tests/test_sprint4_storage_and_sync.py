@@ -192,3 +192,119 @@ async def test_local_folder_connector_fail_closed_symlink_escape_and_delta(tmp_p
     res3 = await conn.fetch_changes(cursor=res2.next_cursor)
     assert res3.documents == []
     assert res3.deleted_external_ids == ["local:intro.md"]
+
+
+@pytest.mark.asyncio
+async def test_github_and_local_folder_ingestion_parsers_and_truncation_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.api.v1.routes.documents import download_document
+    from app.services.ingestion.parsers import ParserFactory
+    from app.services.ingestion.service import _resolve_item_storage_path
+
+    # 1. Both GITHUB and LOCAL_FOLDER raw_text items resolve cleanly without a file path
+    for source_type in (ItemSourceType.GITHUB, ItemSourceType.LOCAL_FOLDER):
+        item = SimpleNamespace(
+            source_type=source_type,
+            storage_path=None,
+            raw_text="# Synced Heading\n\nBody text.",
+            source_name="README.md",
+            media_type="text/markdown",
+            file_bytes=None,
+            metadata_json={},
+        )
+        assert _resolve_item_storage_path(item) is None
+        parser = ParserFactory.create_parser(item)
+        parsed = parser.parse(item)
+        assert "Synced Heading" in parsed.normalized_text
+
+    # 2. GitHubConnector rejects traversal/invalid branch names
+    with pytest.raises(ConnectorError, match="branch"):
+        GitHubConnector(config={"repo": "acme/atlas", "branch": "../other"})
+    with pytest.raises(ConnectorError, match="branch"):
+        GitHubConnector(config={"repo": "acme/atlas", "branch": "/main"})
+
+    # 3. GitHubConnector skips tombstoning when tree response is truncated
+    def truncated_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/atlas/commits/main":
+            return httpx.Response(200, json={"sha": "commit-trunc"})
+        if path == "/repos/acme/atlas/git/trees/commit-trunc":
+            return httpx.Response(
+                200,
+                json={
+                    "truncated": True,
+                    "tree": [
+                        {"path": "README.md", "type": "blob", "sha": "blob-1", "size": 20},
+                    ],
+                },
+            )
+        if path == "/repos/acme/atlas/git/blobs/blob-1":
+            return httpx.Response(
+                200,
+                json={"encoding": "base64", "content": base64.b64encode(b"# Hi").decode("ascii")},
+            )
+        return httpx.Response(404)
+
+    orig_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "app.services.connectors.github.httpx.AsyncClient",
+        lambda *a, **kw: orig_client(*a, transport=httpx.MockTransport(truncated_handler), **kw),
+    )
+    gh = GitHubConnector(config={"repo": "acme/atlas", "branch": "main"})
+    import json
+
+    prev_cursor = json.dumps(
+        {
+            "commit_sha": "commit-old",
+            "blobs": {"README.md": "blob-1", "docs/kept.md": "blob-kept"},
+        }
+    )
+    trunc_res = await gh.fetch_changes(cursor=prev_cursor)
+    assert trunc_res.deleted_external_ids == []
+
+    # 4. LocalFolderConnector skips tombstoning when max_files cap is hit
+    allowed_root = tmp_path / "cap-root"
+    allowed_root.mkdir()
+    (allowed_root / "a.md").write_text("# A", encoding="utf-8")
+    (allowed_root / "b.md").write_text("# B", encoding="utf-8")
+    capped_conn = LocalFolderConnector(
+        config={"path": str(allowed_root), "max_files": 1},
+        allowed_roots_csv=str(allowed_root),
+    )
+    prev_local_cursor = json.dumps({"files": {"a.md": "sig-a", "c.md": "sig-c"}})
+    capped_res = await capped_conn.fetch_changes(cursor=prev_local_cursor)
+    assert capped_res.deleted_external_ids == []
+
+    # 5. download_document falls back to store.get_async when using S3ObjectStore
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    fake_s3_client = _FakeS3Client()
+    s3_store = S3ObjectStore(bucket="atlas-bucket", key_prefix="uploads", client=fake_s3_client)
+    s3_key = await s3_store.put_async(source_name="report.pdf", content=b"%PDF-1.7-s3-bytes")
+    fake_item = SimpleNamespace(
+        id=uuid4(),
+        bin_id=uuid4(),
+        raw_text=None,
+        storage_path=s3_key,
+        source_name="report.pdf",
+        media_type="application/pdf",
+    )
+    monkeypatch.setattr("app.api.v1.routes.documents.require_bin_access", AsyncMock())
+    monkeypatch.setattr("app.api.v1.routes.documents.build_object_store", lambda _s: s3_store)
+    fake_session = SimpleNamespace(scalar=AsyncMock(return_value=fake_item))
+    fake_user = SimpleNamespace(id=uuid4())
+
+    resp = await download_document(
+        bin_id=fake_item.bin_id,
+        item_id=fake_item.id,
+        session=fake_session,  # type: ignore[arg-type]
+        current_user=fake_user,  # type: ignore[arg-type]
+    )
+    assert resp.body == b"%PDF-1.7-s3-bytes"
+    assert resp.media_type == "application/octet-stream"
+    assert 'filename="report.pdf"' in resp.headers.get("content-disposition", "")

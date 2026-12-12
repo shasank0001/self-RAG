@@ -209,3 +209,47 @@ def test_ai_settings_workspace_rbac_and_validation(monkeypatch: pytest.MonkeyPat
     assert audit_kwargs["action"] == "ai_settings.updated"
     assert audit_kwargs["updated_key_providers"] == ["openai_compatible"]
     assert "local-secret" not in str(audit_kwargs)
+
+
+def test_validate_provider_base_url_blocks_ssrf_and_metadata() -> None:
+    from app.core.errors import BadRequestError
+    from app.services.ai_settings import validate_provider_base_url
+
+    prod_settings = Settings(
+        APP_ENV="production",
+        OLLAMA_BASE_URL="http://ollama-internal:11434",
+        OPENAI_COMPATIBLE_BASE_URL="http://vllm.local:8001/v1",
+    )
+
+    # Cloud metadata endpoints always rejected (even for ollama/openai_compatible)
+    for meta_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fe80::1]/v1",
+    ):
+        with pytest.raises(BadRequestError):
+            validate_provider_base_url(meta_url, provider="ollama", settings=prod_settings)
+
+    # Arbitrary private IP rejected even for openai_compatible
+    with pytest.raises(BadRequestError):
+        validate_provider_base_url("http://10.0.0.5:8080/v1", provider="openai_compatible", settings=prod_settings)
+
+    # Internal host rejected for cloud providers like openai/anthropic
+    with pytest.raises(BadRequestError):
+        validate_provider_base_url("http://ollama-internal:11434", provider="openai", settings=prod_settings)
+
+    # Configured local/internal host allowed for ollama & openai_compatible
+    assert (
+        validate_provider_base_url("http://ollama-internal:11434/", provider="ollama", settings=prod_settings)
+        == "http://ollama-internal:11434"
+    )
+    assert (
+        validate_provider_base_url("http://vllm.local:8001/v1/", provider="openai_compatible", settings=prod_settings)
+        == "http://vllm.local:8001/v1"
+    )
+
+    # Public HTTPS proxy allowed for any provider
+    assert (
+        validate_provider_base_url("https://proxy.example.com/v1/", provider="openai", settings=prod_settings)
+        == "https://proxy.example.com/v1"
+    )

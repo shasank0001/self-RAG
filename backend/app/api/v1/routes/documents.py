@@ -152,9 +152,27 @@ async def download_document(
             media_type="text/plain",
             headers={**headers, "Content-Disposition": "attachment; filename=document.txt"},
         )
-    return FileResponse(
-        stored_path(item),
+    if not item.storage_path:
+        raise NotFoundError(message="Document file not found")
+
+    store = build_object_store(get_settings())
+    local_path = store.resolve_local_path(item.storage_path)
+    if local_path is not None:
+        if not local_path.exists():
+            raise NotFoundError(message="Document file not found")
+        return FileResponse(
+            local_path,
+            media_type="application/octet-stream",
+            filename=Path(item.source_name).name,
+            headers=headers,
+        )
+    try:
+        raw_bytes = await store.get_async(item.storage_path)
+    except FileNotFoundError as exc:
+        raise NotFoundError(message="Document file not found") from exc
+    safe_filename = Path(item.source_name).name.replace('"', "").replace("\r", "").replace("\n", "") or "document.bin"
+    return Response(
+        content=raw_bytes,
         media_type="application/octet-stream",
-        filename=Path(item.source_name).name,
-        headers=headers,
+        headers={**headers, "Content-Disposition": f'attachment; filename="{safe_filename}"'},
     )

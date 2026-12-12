@@ -4,12 +4,15 @@ import asyncio
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
+import logging
 import mimetypes
 from pathlib import Path
 from typing import Any
 
 from app.models.item import ItemSourceType
 from app.services.connectors.base import ConnectorError, ExternalDocument, FetchResult
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_LOCAL_EXTENSIONS: tuple[str, ...] = (
     ".md",
@@ -124,7 +127,7 @@ class LocalFolderConnector:
             if isinstance(files, dict):
                 return {str(k): v for k, v in files.items() if isinstance(v, dict)}
         except ValueError:
-            pass
+            logger.debug("Ignoring malformed local folder connector cursor; triggering fresh scan")
         return {}
 
     def _scan_sync(self, cursor: str | None) -> FetchResult:
@@ -137,10 +140,9 @@ class LocalFolderConnector:
         iterator = base_dir.rglob("*") if self._recursive else base_dir.glob("*")
         current_files: dict[str, dict[str, Any]] = {}
         documents: list[ExternalDocument] = []
+        hit_max_files = False
 
         for entry in sorted(iterator):
-            if len(current_files) >= self._max_files:
-                break
             if entry.is_dir():
                 continue
 
@@ -165,6 +167,10 @@ class LocalFolderConnector:
                 continue
             if stat.st_size == 0 or stat.st_size > self._max_file_bytes:
                 continue
+
+            if len(current_files) >= self._max_files:
+                hit_max_files = True
+                break
 
             rel_key = entry.relative_to(base_dir).as_posix()
             mtime_ns = int(stat.st_mtime_ns)
@@ -217,12 +223,17 @@ class LocalFolderConnector:
                     )
                 )
 
-        deleted_external_ids = [
-            f"local:{old_rel}"
-            for old_rel in sorted(prev_files.keys())
-            if old_rel not in current_files
-        ]
-        next_cursor = json.dumps({"files": current_files}, separators=(",", ":"), sort_keys=True)
+        if hit_max_files:
+            deleted_external_ids = []
+            merged_files = {**prev_files, **current_files}
+        else:
+            deleted_external_ids = [
+                f"local:{old_rel}"
+                for old_rel in sorted(prev_files.keys())
+                if old_rel not in current_files
+            ]
+            merged_files = current_files
+        next_cursor = json.dumps({"files": merged_files}, separators=(",", ":"), sort_keys=True)
         return FetchResult(
             documents=documents,
             deleted_external_ids=deleted_external_ids,

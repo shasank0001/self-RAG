@@ -99,6 +99,10 @@ def test_signed_oauth_state_roundtrip_tamper_and_expiry() -> None:
     with pytest.raises(OAuthStateError, match="expired"):
         verify_signed_oauth_state(token, expected_provider="google", now_ts=1_700_001_000, settings=settings)
 
+    # Replaying the exact same valid state token a second time is rejected
+    with pytest.raises(OAuthStateError, match="already been used"):
+        verify_signed_oauth_state(token, expected_provider="google", now_ts=1_700_000_105, settings=settings)
+
 
 def test_oauth_authorize_rbac_and_google_notion_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_session = _FakeOAuthSession()
@@ -175,6 +179,15 @@ def test_oauth_authorize_rbac_and_google_notion_callbacks(monkeypatch: pytest.Mo
     )
     assert cb_resp.status_code == 302
     assert cb_resp.headers["location"] == "http://localhost:3000/settings?tab=sources&oauth=connected&provider=google"
+
+    # Replaying the exact same Google callback redirects cleanly with error reason
+    replay_resp = client.get(
+        "/api/v1/connectors/oauth/google/callback",
+        params={"code": "auth-code-goog", "state": auth_body["state"]},
+        follow_redirects=False,
+    )
+    assert replay_resp.status_code == 302
+    assert replay_resp.headers["location"] == "http://localhost:3000/settings?tab=sources&oauth=error&reason=invalid_oauth_state"
 
     creds = [obj for obj in fake_session.added if isinstance(obj, ConnectorCredential)]
     assert len(creds) == 1

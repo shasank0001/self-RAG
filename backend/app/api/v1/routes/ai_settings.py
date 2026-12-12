@@ -199,15 +199,27 @@ async def update_ai_settings(
                 message=f"Unsupported reranker provider. Allowed: {', '.join(sorted(ALLOWED_RERANKER_PROVIDERS))}",
             )
 
-    validated_base_url = (
-        validate_provider_base_url(payload.llm_base_url) if "llm_base_url" in fields else None
-    )
-
     record = await get_ai_settings_record(
         session,
         user_id=current_user.id,
         workspace_id=workspace_id,
     )
+
+    effective_provider = (
+        llm_provider
+        if "llm_provider" in fields
+        else (record.llm_provider if record is not None else None)
+    )
+    validated_base_url = (
+        validate_provider_base_url(
+            payload.llm_base_url,
+            provider=effective_provider,
+            settings=get_settings(),
+        )
+        if "llm_base_url" in fields
+        else None
+    )
+
     if record is None:
         record = AIProviderSettings(
             user_id=current_user.id,

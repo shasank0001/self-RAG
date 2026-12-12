@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import base64
 import hashlib
 import hmac
@@ -25,6 +26,21 @@ _GOOGLE_SCOPES = "https://www.googleapis.com/auth/drive.readonly"
 
 _NOTION_AUTH_URL = "https://api.notion.com/v1/oauth/authorize"
 _NOTION_TOKEN_URL = "https://api.notion.com/v1/oauth/token"
+_MAX_CONSUMED_NONCES = 4096
+_CONSUMED_OAUTH_NONCES: OrderedDict[str, int] = OrderedDict()
+
+
+def _prune_consumed_nonces(now_ts: int) -> None:
+    expired = [nonce for nonce, exp in _CONSUMED_OAUTH_NONCES.items() if exp < now_ts]
+    for nonce in expired:
+        _CONSUMED_OAUTH_NONCES.pop(nonce, None)
+    while len(_CONSUMED_OAUTH_NONCES) > _MAX_CONSUMED_NONCES:
+        _CONSUMED_OAUTH_NONCES.popitem(last=False)
+
+
+def reset_consumed_oauth_nonces() -> None:
+    """Clear the in-process OAuth nonce replay cache (for tests)."""
+    _CONSUMED_OAUTH_NONCES.clear()
 
 
 class OAuthStateError(ConnectorError):
@@ -112,6 +128,7 @@ def verify_signed_oauth_state(
     expected_provider: OAuthProviderKey,
     now_ts: int | None = None,
     settings: Settings | None = None,
+    consume_nonce: bool = True,
 ) -> dict[str, Any]:
     resolved = settings or get_settings()
     key = _resolve_state_signing_key(resolved)
@@ -145,6 +162,13 @@ def verify_signed_oauth_state(
     for required_key in ("user_id", "bin_id", "nonce"):
         if not payload.get(required_key):
             raise OAuthStateError(f"OAuth state missing required field: {required_key}")
+
+    if consume_nonce:
+        nonce = str(payload["nonce"])
+        _prune_consumed_nonces(current)
+        if nonce in _CONSUMED_OAUTH_NONCES:
+            raise OAuthStateError("OAuth state token has already been used; please restart authorization.")
+        _CONSUMED_OAUTH_NONCES[nonce] = exp
 
     return payload
 

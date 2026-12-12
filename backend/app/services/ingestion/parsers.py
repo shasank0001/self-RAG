@@ -925,7 +925,13 @@ class ParserFactory:
     def create_parser(cls, payload: ParsePayload, *, settings: Settings | None = None) -> BaseParser:
         if payload.source_type == ItemSourceType.TEXT:
             return RawTextParser()
-        if payload.source_type in {ItemSourceType.WEB, ItemSourceType.NOTION, ItemSourceType.GDRIVE}:
+        if payload.source_type in {
+            ItemSourceType.WEB,
+            ItemSourceType.NOTION,
+            ItemSourceType.GDRIVE,
+            ItemSourceType.GITHUB,
+            ItemSourceType.LOCAL_FOLDER,
+        }:
             if payload.raw_text is not None:
                 return RawTextParser()
 
