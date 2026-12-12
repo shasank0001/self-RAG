@@ -232,6 +232,63 @@ export function ChatPage() {
     }
   };
 
+  const isBusy =
+    status === "connecting" || status === "streaming" || status === "reconnecting";
+
+  const onRegenerateLatest = async (assistantIndex: number) => {
+    const targetSessionId = sessionId ?? activeSessionId;
+    if (!targetSessionId || isBusy) return;
+    let promptText = "";
+    for (let i = assistantIndex - 1; i >= 0; i -= 1) {
+      if (messages[i]?.role === "user" && messages[i].content.trim()) {
+        promptText = messages[i].content.trim();
+        break;
+      }
+    }
+    if (!promptText) return;
+    try {
+      await sendMessage({
+        sessionId: targetSessionId,
+        message: promptText,
+        binIds: selectedBinIds,
+        retrievalFilters: activeRetrievalFilters,
+        verificationMode,
+        delegatePeerId: selectedPeerId || undefined,
+      });
+    } catch (error) {
+      useChatStore.getState().markError(toStreamError(error));
+    }
+  };
+
+  const onExportMarkdown = () => {
+    if (!messages.length) return;
+    const title = sessionQuery.data?.title || "Atlas Chat Transcript";
+    const lines: string[] = [`# ${title}`, ""];
+    for (const msg of messages) {
+      lines.push(`## ${msg.role === "assistant" ? "Assistant" : "User"}`, "");
+      lines.push(msg.content.trim(), "");
+      if (msg.role === "assistant" && msg.citationsNormalized.length > 0) {
+        lines.push("**Sources:**");
+        msg.citationsNormalized.forEach((cit, idx) => {
+          const num = cit.citation_index ?? idx + 1;
+          lines.push(`- [${num}] ${cit.bin_title} — ${cit.item_name}: ${cit.chunk_excerpt}`);
+        });
+        lines.push("");
+      }
+    }
+    const markdown = lines.join("\n");
+    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    const safeSlug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "conversation";
+    link.download = `${safeSlug}.md`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const connectionLabel = useMemo(() => {
     if (status === "reconnecting") {
       return "Reconnecting stream...";
@@ -414,8 +471,19 @@ export function ChatPage() {
 
       <section className="chat-main" aria-label="Chat conversation">
         <header className="chat-thread-header">
-          <p className="chat-thread-kicker">Conversation</p>
-          <h3>{sessionQuery.data?.title ?? (sessionId ? "Loading conversation…" : "New conversation")}</h3>
+          <div>
+            <p className="chat-thread-kicker">Conversation</p>
+            <h3>{sessionQuery.data?.title ?? (sessionId ? "Loading conversation…" : "New conversation")}</h3>
+          </div>
+          {messages.length > 0 ? (
+            <button
+              type="button"
+              className="chat-export-button"
+              onClick={onExportMarkdown}
+            >
+              Export Markdown
+            </button>
+          ) : null}
         </header>
         <div ref={messageListRef} className="message-list" onScroll={onTranscriptScroll}>
           {sessionQuery.error || messagesQuery.error ? (
@@ -443,7 +511,9 @@ export function ChatPage() {
               <p>Use selected bins for grounded answers, or leave them empty for parametric mode.</p>
             </section>
           ) : null}
-          {messages.map((message) => {
+          {messages.map((message, messageIndex) => {
+            const isLatestAssistant =
+              message.role === "assistant" && messageIndex === messages.length - 1;
             const meta = (message.provider_metadata ?? {}) as {
               grounded?: boolean;
               abstained?: boolean;
@@ -523,6 +593,16 @@ export function ChatPage() {
                     ) : null}
                     {message.role === "assistant" && message.content ? (
                       <CopyTextButton text={message.content} />
+                    ) : null}
+                    {isLatestAssistant && (sessionId || activeSessionId) ? (
+                      <button
+                        type="button"
+                        className="message-copy-button"
+                        disabled={isBusy}
+                        onClick={() => void onRegenerateLatest(messageIndex)}
+                      >
+                        Regenerate
+                      </button>
                     ) : null}
                   </div>
                 </header>

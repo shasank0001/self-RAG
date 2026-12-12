@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type FormEvent } from "react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { SourcePreviewDrawer } from "@/components/SourcePreviewDrawer";
+import { useDeleteBin, useIngestBinText, useUpdateBin } from "@/hooks/useBins";
 import { apiDownload, apiFetch, apiUpload } from "@/lib/api/client";
 import { useWorkspace } from "@/lib/workspace/context";
 import type { BinRecord, DocumentRecord } from "@/types/chat";
@@ -330,6 +331,30 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
   const [changeNote, setChangeNote] = useState("");
   const [docNotice, setDocNotice] = useState("");
 
+  // Paste text ingestion state
+  const [pasteSourceName, setPasteSourceName] = useState("");
+  const [pasteText, setPasteText] = useState("");
+
+  // Bin rename / settings / delete state
+  const [editTitle, setEditTitle] = useState(bin.title);
+  const [editDescription, setEditDescription] = useState(bin.description ?? "");
+  const [editContextual, setEditContextual] = useState(
+    Boolean(bin.contextual_retrieval_enabled),
+  );
+  const [confirmDeleteBin, setConfirmDeleteBin] = useState(false);
+
+  useEffect(() => {
+    setEditTitle(bin.title);
+    setEditDescription(bin.description ?? "");
+    setEditContextual(Boolean(bin.contextual_retrieval_enabled));
+    setConfirmDeleteBin(false);
+    setDocNotice("");
+  }, [bin.id, bin.title, bin.description, bin.contextual_retrieval_enabled]);
+
+  const updateBin = useUpdateBin();
+  const deleteBin = useDeleteBin();
+  const ingestBinText = useIngestBinText();
+
   const documents = useQuery({
     queryKey: ["documents", bin.id, offset],
     queryFn: () =>
@@ -436,6 +461,24 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
         >
           Documents
         </button>
+        {bin.can_edit !== false ? (
+          <button
+            className={tab === "Paste text" ? "active" : ""}
+            aria-pressed={tab === "Paste text"}
+            onClick={() => setTab("Paste text")}
+          >
+            Paste text
+          </button>
+        ) : null}
+        {bin.can_edit !== false || bin.can_manage !== false ? (
+          <button
+            className={tab === "Settings" ? "active" : ""}
+            aria-pressed={tab === "Settings"}
+            onClick={() => setTab("Settings")}
+          >
+            Bin settings
+          </button>
+        ) : null}
         {bin.workspace_id && bin.can_manage ? (
           <button
             className={tab === "Access" ? "active" : ""}
@@ -607,6 +650,145 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
           </div>
         </>
       ) : null}
+      {tab === "Paste text" && bin.can_edit !== false ? (
+        <form
+          className="bin-form bin-paste-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!pasteText.trim()) return;
+            setDocNotice("");
+            void ingestBinText
+              .mutateAsync({
+                binId: bin.id,
+                text: pasteText.trim(),
+                sourceName: pasteSourceName.trim() || undefined,
+              })
+              .then(() => {
+                setPasteSourceName("");
+                setPasteText("");
+                setDocNotice("Pasted text queued for ingestion.");
+                setTab("Documents");
+              });
+          }}
+        >
+          {ingestBinText.error ? (
+            <p role="alert" className="bins-inline-error">
+              {ingestBinText.error.message}
+            </p>
+          ) : null}
+          <label>
+            Document title (optional)
+            <input
+              type="text"
+              maxLength={255}
+              value={pasteSourceName}
+              onChange={(event) => setPasteSourceName(event.target.value)}
+              placeholder="e.g. Incident Runbook Notes"
+            />
+          </label>
+          <label>
+            Text or Markdown content
+            <textarea
+              rows={8}
+              required
+              value={pasteText}
+              onChange={(event) => setPasteText(event.target.value)}
+              placeholder="Paste notes, RFC excerpts, or Markdown directly into this bin…"
+            />
+          </label>
+          <button
+            type="submit"
+            className="bins-primary-button"
+            disabled={!pasteText.trim() || ingestBinText.isPending}
+          >
+            {ingestBinText.isPending ? "Queueing…" : "Ingest pasted text"}
+          </button>
+        </form>
+      ) : null}
+      {tab === "Settings" ? (
+        <div className="bin-settings-panel">
+          {updateBin.error || deleteBin.error ? (
+            <p role="alert" className="bins-inline-error">
+              {(updateBin.error ?? deleteBin.error)?.message}
+            </p>
+          ) : null}
+          {docNotice ? (
+            <p role="status" className="company-notice">
+              {docNotice}
+            </p>
+          ) : null}
+          <form
+            className="bin-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!editTitle.trim()) return;
+              setDocNotice("");
+              void updateBin
+                .mutateAsync({
+                  binId: bin.id,
+                  title: editTitle.trim(),
+                  description: editDescription.trim() || null,
+                  contextual_retrieval_enabled: editContextual,
+                })
+                .then(() => {
+                  setDocNotice("Bin settings updated.");
+                });
+            }}
+          >
+            <label>
+              Bin name
+              <input
+                aria-label="Edit bin name"
+                type="text"
+                required
+                maxLength={80}
+                value={editTitle}
+                onChange={(event) => setEditTitle(event.target.value)}
+              />
+            </label>
+            <label>
+              Description
+              <textarea
+                aria-label="Edit bin description"
+                rows={3}
+                maxLength={240}
+                value={editDescription}
+                onChange={(event) => setEditDescription(event.target.value)}
+              />
+            </label>
+            <label className="bin-checkbox-label">
+              <input
+                type="checkbox"
+                checked={editContextual}
+                onChange={(event) => setEditContextual(event.target.checked)}
+              />
+              <span>
+                Enable Contextual Retrieval (prepends LLM document summary to
+                new chunks at ingest)
+              </span>
+            </label>
+            <div className="company-row-actions">
+              <button
+                type="submit"
+                className="bins-primary-button"
+                disabled={!editTitle.trim() || updateBin.isPending}
+              >
+                {updateBin.isPending ? "Saving…" : "Save bin"}
+              </button>
+              {bin.can_manage !== false ? (
+                <button
+                  type="button"
+                  className="company-danger"
+                  disabled={deleteBin.isPending}
+                  onClick={() => setConfirmDeleteBin(true)}
+                >
+                  Delete bin
+                </button>
+              ) : null}
+            </div>
+          </form>
+        </div>
+      ) : null}
       {tab === "Access" && bin.can_manage && bin.workspace_id ? (
         <BinAccess bin={bin} />
       ) : null}
@@ -625,6 +807,20 @@ export function BinDetails({ bin }: { bin: BinRecord }) {
         onCancel={() => setDeletingDoc(null)}
         onConfirm={() => {
           if (deletingDoc) removeDocument.mutate(deletingDoc);
+        }}
+      />
+      <ConfirmDialog
+        open={confirmDeleteBin}
+        title={`Delete bin "${bin.title}"?`}
+        description="This permanently deletes the bin, all of its documents, and every indexed vector chunk. This action cannot be undone."
+        confirmLabel="Delete bin"
+        destructive
+        pending={deleteBin.isPending}
+        onCancel={() => setConfirmDeleteBin(false)}
+        onConfirm={() => {
+          void deleteBin.mutateAsync(bin.id).finally(() => {
+            setConfirmDeleteBin(false);
+          });
         }}
       />
     </section>

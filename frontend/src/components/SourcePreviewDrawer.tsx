@@ -2,6 +2,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
 import { apiDownload, apiFetch } from "@/lib/api/client";
+import { trapFocusKeyDown } from "@/lib/focusTrap";
 import type { DocumentPreviewResponse } from "@/types/chat";
 
 type SourcePreviewDrawerProps = {
@@ -19,6 +20,7 @@ export function SourcePreviewDrawer({
 }: SourcePreviewDrawerProps) {
   const open = Boolean(binId && itemId);
   const [showVersions, setShowVersions] = useState(false);
+  const drawerRef = useRef<HTMLElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const highlightedRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
@@ -55,7 +57,11 @@ export function SourcePreviewDrawer({
     setShowVersions(false);
     closeButtonRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onCloseRef.current();
+      if (event.key === "Escape") {
+        onCloseRef.current();
+        return;
+      }
+      trapFocusKeyDown(drawerRef.current, event);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
@@ -83,6 +89,7 @@ export function SourcePreviewDrawer({
       }}
     >
       <aside
+        ref={drawerRef}
         className="source-drawer"
         role="dialog"
         aria-modal="true"

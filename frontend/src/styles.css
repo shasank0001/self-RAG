@@ -1,9 +1,9 @@
-@import "tailwindcss";
-
 :root {
+  color-scheme: light;
   --bg: radial-gradient(circle at 0% 0%, #fff2e8 0%, #f6f4ec 35%, #edf6f5 100%);
   --surface: rgba(255, 255, 255, 0.88);
   --surface-strong: #ffffff;
+  --surface-elevated: #f8fafc;
   --text: #1f2933;
   --muted: #5f7080;
   --border: #d9e1ea;
@@ -11,6 +11,33 @@
   --accent-soft: #d7f4ef;
   --danger: #c2410c;
   --danger-soft: #ffedd5;
+  --code-bg: #161d26;
+  --code-text: #e6edf3;
+  --tok-keyword: #ff7b72;
+  --tok-string: #a5d6ff;
+  --tok-comment: #8b949e;
+  --tok-number: #79c0ff;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: radial-gradient(circle at 0% 0%, #101d24 0%, #0d141b 45%, #0c171b 100%);
+  --surface: rgba(20, 29, 38, 0.9);
+  --surface-strong: #17222d;
+  --surface-elevated: #1e2c3a;
+  --text: #e8eef4;
+  --muted: #98a9ba;
+  --border: #2a3b4c;
+  --accent: #38c2b2;
+  --accent-soft: rgba(56, 194, 178, 0.16);
+  --danger: #f97316;
+  --danger-soft: rgba(249, 115, 22, 0.18);
+  --code-bg: #0b1117;
+  --code-text: #e6edf3;
+  --tok-keyword: #ff8b82;
+  --tok-string: #a5d6ff;
+  --tok-comment: #8b949e;
+  --tok-number: #79c0ff;
 }
 
 * {
@@ -2310,4 +2337,259 @@ button.bin-card:hover {
   padding: 0.3rem 0.7rem;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+/* --- Sprint 4: Theme toggle, Dark Mode polish, Code Highlighting, Settings & UX --- */
+
+.theme-toggle-button,
+.chat-export-button {
+  padding: 0.42rem 0.82rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-strong);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.theme-toggle-button:hover,
+.chat-export-button:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.chat-thread-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.code-block-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.35rem 0.65rem;
+  background: rgba(0, 0, 0, 0.28);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px 10px 0 0;
+}
+
+.code-lang-badge {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #9fb3c8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.code-block-wrap pre {
+  margin-top: 0;
+  background: var(--code-bg);
+  color: var(--code-text);
+  border-radius: 0 0 10px 10px;
+}
+
+.code-block-toolbar .code-copy-button {
+  position: static;
+}
+
+.tok-keyword {
+  color: var(--tok-keyword);
+  font-weight: 600;
+}
+
+.tok-string {
+  color: var(--tok-string);
+}
+
+.tok-comment {
+  color: var(--tok-comment);
+  font-style: italic;
+}
+
+.tok-number {
+  color: var(--tok-number);
+}
+
+.ai-keys-fieldset {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 0.9rem 1rem;
+  margin: 0.4rem 0;
+}
+
+.ai-keys-fieldset legend {
+  font-weight: 700;
+  padding: 0 0.4rem;
+}
+
+.ai-keys-grid {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 0.65rem;
+}
+
+.ai-key-row {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.ai-key-row-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.ai-key-pills {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.ai-key-row-inputs {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.ai-key-row-inputs input {
+  flex: 1;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.status-pill--ok {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.status-pill--warn {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+}
+
+.ai-summary-list {
+  display: grid;
+  gap: 0.7rem;
+  margin: 0.75rem 0 0;
+}
+
+.ai-summary-list > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.ai-summary-list dt {
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.ai-summary-list dd {
+  margin: 0;
+  font-size: 0.86rem;
+}
+
+.oauth-connect-box {
+  display: grid;
+  gap: 0.4rem;
+  padding: 0.75rem;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.bin-checkbox-label {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: flex-start;
+  gap: 0.6rem;
+  cursor: pointer;
+}
+
+.bin-checkbox-label input[type="checkbox"] {
+  width: auto !important;
+  margin-top: 0.2rem;
+}
+
+.bin-paste-form,
+.bin-settings-panel {
+  margin-top: 0.9rem;
+}
+
+/* Dark theme overrides for components with explicit light backgrounds */
+[data-theme="dark"] .page-card,
+[data-theme="dark"] .bin-workbench-card,
+[data-theme="dark"] .bins-section,
+[data-theme="dark"] .bin-card,
+[data-theme="dark"] .chat-sidebar,
+[data-theme="dark"] .chat-main,
+[data-theme="dark"] .message-row.is-assistant,
+[data-theme="dark"] .confirm-dialog,
+[data-theme="dark"] .source-drawer,
+[data-theme="dark"] .connector-card,
+[data-theme="dark"] .settings-rail,
+[data-theme="dark"] .auth-card {
+  background: var(--surface-strong);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+[data-theme="dark"] .message-row.is-user {
+  background: var(--surface-elevated);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+[data-theme="dark"] input,
+[data-theme="dark"] textarea,
+[data-theme="dark"] select {
+  background: var(--surface-elevated);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+[data-theme="dark"] .company-tabs button,
+[data-theme="dark"] .bins-secondary-button,
+[data-theme="dark"] .message-copy-button {
+  background: var(--surface-elevated);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+[data-theme="dark"] .company-tabs button.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+[data-theme="dark"] .source-chunk,
+[data-theme="dark"] .company-list article,
+[data-theme="dark"] .thinking-panel,
+[data-theme="dark"] .citation-item {
+  background: var(--surface-elevated);
+  color: var(--text);
+  border-color: var(--border);
 }

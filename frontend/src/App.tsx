@@ -5,6 +5,7 @@ import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { WorkspaceSwitcher } from "@/components/WorkspaceSwitcher";
 import { useOptionalLocalAuth } from "@/lib/auth/localAuth";
 import { getAuthProvider, isBypassAuth } from "@/lib/config";
+import { useTheme } from "@/lib/theme";
 import { useChatStore } from "@/store/chatStore";
 
 const navItems = [
@@ -74,6 +75,7 @@ export default function App() {
   const isChatRoute = pathname.startsWith("/chat");
   const activeSessionId = useChatStore((state) => state.activeSessionId);
   const chatPath = activeSessionId ? `/chat/${activeSessionId}` : "/chat";
+  const { theme, toggleTheme } = useTheme();
 
   return (
     <div className={isChatRoute ? "app-shell is-chat-route" : "app-shell"}>
@@ -106,6 +108,16 @@ export default function App() {
           ))}
         </nav>
         <div className="auth-cta">
+          <button
+            type="button"
+            className="theme-toggle-button"
+            onClick={toggleTheme}
+            aria-pressed={theme === "dark"}
+            aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+            title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+          >
+            {theme === "dark" ? "Light" : "Dark"}
+          </button>
           <HeaderAuthControls />
         </div>
       </header>

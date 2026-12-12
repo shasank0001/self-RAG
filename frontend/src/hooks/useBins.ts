@@ -70,3 +70,68 @@ export function useUploadBinFile() {
       client.invalidateQueries({ queryKey: ["documents", result.bin_id] }),
   });
 }
+
+export function useUpdateBin() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      binId,
+      title,
+      description,
+      contextual_retrieval_enabled,
+    }: {
+      binId: string;
+      title?: string;
+      description?: string | null;
+      contextual_retrieval_enabled?: boolean;
+    }) =>
+      apiFetch<BinRecord>(`/api/v1/bins/${binId}`, {
+        method: "PATCH",
+        body: {
+          ...(title !== undefined ? { title } : {}),
+          ...(description !== undefined ? { description } : {}),
+          ...(contextual_retrieval_enabled !== undefined
+            ? { contextual_retrieval_enabled }
+            : {}),
+        },
+      }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["bins"] });
+    },
+  });
+}
+
+export function useDeleteBin() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (binId: string) =>
+      apiFetch<void>(`/api/v1/bins/${binId}`, { method: "DELETE" }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["bins"] });
+    },
+  });
+}
+
+export function useIngestBinText() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      binId,
+      text,
+      sourceName,
+    }: {
+      binId: string;
+      text: string;
+      sourceName?: string;
+    }) =>
+      apiFetch<IngestionAcceptedResponse>(`/api/v1/bins/${binId}/items/text`, {
+        method: "POST",
+        body: {
+          text,
+          ...(sourceName?.trim() ? { source_name: sourceName.trim() } : {}),
+        },
+      }),
+    onSuccess: (result) =>
+      client.invalidateQueries({ queryKey: ["documents", result.bin_id] }),
+  });
+}

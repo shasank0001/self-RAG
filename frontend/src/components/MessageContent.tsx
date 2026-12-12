@@ -127,13 +127,58 @@ function renderInlineCitations(
   return node;
 }
 
+const CODE_TOKEN_RE =
+  /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:async|await|break|case|catch|class|const|continue|def|default|elif|else|enum|export|extends|false|finally|fn|for|from|func|function|if|impl|import|in|interface|let|match|new|None|null|pass|pub|raise|return|SELECT|FROM|WHERE|JOIN|INSERT|UPDATE|DELETE|CREATE|TABLE|struct|switch|throw|true|True|False|try|type|typeof|undefined|var|while|with|yield)\b|\b\d+(?:\.\d+)?\b)/g;
+
+function highlightCode(source: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let keyIdx = 0;
+  CODE_TOKEN_RE.lastIndex = 0;
+  while ((match = CODE_TOKEN_RE.exec(source)) !== null) {
+    if (match.index > lastIndex) {
+      out.push(source.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    let cls = "tok-keyword";
+    if (token.startsWith("//") || token.startsWith("#") || token.startsWith("/*")) {
+      cls = "tok-comment";
+    } else if (token.startsWith('"') || token.startsWith("'") || token.startsWith("`")) {
+      cls = "tok-string";
+    } else if (/^\d/.test(token)) {
+      cls = "tok-number";
+    }
+    out.push(
+      <span key={`tok-${keyIdx++}`} className={cls}>
+        {token}
+      </span>,
+    );
+    lastIndex = CODE_TOKEN_RE.lastIndex;
+  }
+  if (lastIndex < source.length) {
+    out.push(source.slice(lastIndex));
+  }
+  return out;
+}
+
+function extractLanguageFromPre(children: ReactNode): string | null {
+  if (isValidElement<{ className?: string }>(children)) {
+    const cls = children.props.className || "";
+    const m = /language-([a-zA-Z0-9_+-]+)/.exec(cls);
+    if (m) return m[1];
+  }
+  return null;
+}
+
 function CodeBlockPre({ children, ...props }: React.ComponentPropsWithoutRef<"pre">) {
   const [copied, setCopied] = useState(false);
+  const language = extractLanguageFromPre(children);
+  const rawCode = extractPlainText(children).replace(/\n$/, "");
 
   const onCopy = () => {
-    const text = extractPlainText(children).replace(/\n$/, "");
-    if (!text || !navigator.clipboard?.writeText) return;
-    void navigator.clipboard.writeText(text).then(() => {
+    if (!rawCode || !navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(rawCode).then(() => {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     });
@@ -141,15 +186,22 @@ function CodeBlockPre({ children, ...props }: React.ComponentPropsWithoutRef<"pr
 
   return (
     <div className="code-block-wrap">
-      <button
-        type="button"
-        className="code-copy-button"
-        onClick={onCopy}
-        aria-label="Copy code block"
-      >
-        {copied ? "Copied" : "Copy"}
-      </button>
-      <pre {...props}>{children}</pre>
+      <div className="code-block-toolbar">
+        {language ? <span className="code-lang-badge">{language}</span> : <span />}
+        <button
+          type="button"
+          className="code-copy-button"
+          onClick={onCopy}
+          aria-label="Copy code block"
+        >
+          {copied ? "Copied" : "Copy"}
+        </button>
+      </div>
+      <pre {...props}>
+        <code className={language ? `language-${language}` : undefined}>
+          {highlightCode(rawCode)}
+        </code>
+      </pre>
     </div>
   );
 }
