@@ -167,8 +167,11 @@ class SelfRagConfig(BaseModel):
 DEFAULT_LLM_MODELS: dict[str, str] = {
     "openrouter": "openai/gpt-5.4-mini",
     "openai": "gpt-4o-mini",
+    "anthropic": "claude-3-5-haiku-latest",
+    "gemini": "gemini-2.5-flash",
     "cerebras": "llama-3.3-70b",
     "ollama": "llama3.2",
+    "openai_compatible": "default",
 }
 
 DEFAULT_EMBEDDING_SPECS: dict[str, tuple[str, int]] = {
@@ -190,11 +193,17 @@ DEFAULT_RERANKER_MODELS: dict[str, str] = {
 }
 
 _DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
+_DEFAULT_OPENAI_COMPATIBLE_BASE_URL = "http://localhost:8001/v1"
 
 
 def _has_custom_ollama_url(settings: Settings) -> bool:
     configured = settings.ollama_base_url.strip().rstrip("/")
     return bool(configured) and configured != _DEFAULT_OLLAMA_BASE_URL
+
+
+def _has_custom_openai_compatible_url(settings: Settings) -> bool:
+    configured = settings.openai_compatible_base_url.strip().rstrip("/")
+    return bool(configured) and configured != _DEFAULT_OPENAI_COMPATIBLE_BASE_URL
 
 
 def _apply_env_overrides(config: SelfRagConfig, settings: Settings) -> SelfRagConfig:
@@ -205,8 +214,14 @@ def _apply_env_overrides(config: SelfRagConfig, settings: Settings) -> SelfRagCo
     if target_llm_provider is None and not settings.openrouter_api_key.strip():
         if settings.openai_api_key.strip():
             target_llm_provider = "openai"
+        elif settings.anthropic_api_key.strip():
+            target_llm_provider = "anthropic"
+        elif settings.gemini_api_key.strip():
+            target_llm_provider = "gemini"
         elif settings.cerebras_api_key.strip():
             target_llm_provider = "cerebras"
+        elif settings.openai_compatible_api_key.strip() or _has_custom_openai_compatible_url(settings):
+            target_llm_provider = "openai_compatible"
         elif _has_custom_ollama_url(settings):
             target_llm_provider = "ollama"
 

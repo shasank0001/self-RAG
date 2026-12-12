@@ -278,15 +278,25 @@ class OpenAICompatibleAdapter:
         *,
         provider_name: str,
         base_url: str,
-        api_key: str,
+        api_key: str = "",
         extra_headers: dict[str, str] | None = None,
+        require_api_key: bool = True,
+        include_stream_usage: bool = True,
     ) -> None:
         self._provider_name = provider_name
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._extra_headers = extra_headers or {}
+        self._require_api_key = require_api_key
+        self._include_stream_usage = include_stream_usage
 
-    def _build_payload(self, request: ProviderRequest, *, stream: bool) -> dict[str, Any]:
+    def _build_payload(
+        self,
+        request: ProviderRequest,
+        *,
+        stream: bool,
+        include_stream_usage: bool | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": request.model,
             "messages": [_serialize_openai_message(item) for item in request.messages],
@@ -300,19 +310,22 @@ class OpenAICompatibleAdapter:
             payload["tool_choice"] = request.tool_choice
         if request.response_format is not None:
             payload["response_format"] = request.response_format
-        if stream:
+        use_stream_opts = self._include_stream_usage if include_stream_usage is None else include_stream_usage
+        if stream and use_stream_opts:
             payload["stream_options"] = {"include_usage": True}
         return payload
 
     def _headers(self) -> dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self._api_key}",
+        headers: dict[str, str] = {
             "Content-Type": "application/json",
             **self._extra_headers,
         }
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
 
     async def generate(self, request: ProviderRequest) -> ProviderResponse:
-        if not self._api_key:
+        if self._require_api_key and not self._api_key:
             raise RouterCallError(
                 error_type=RouterErrorType.AUTH,
                 message=f"{self._provider_name} API key is missing",
@@ -394,14 +407,13 @@ class OpenAICompatibleAdapter:
         )
 
     async def stream_generate(self, request: ProviderRequest) -> AsyncIterator[ProviderStreamChunk]:
-        if not self._api_key:
+        if self._require_api_key and not self._api_key:
             raise RouterCallError(
                 error_type=RouterErrorType.AUTH,
                 message=f"{self._provider_name} API key is missing",
                 retryable=False,
             )
 
-        payload = self._build_payload(request, stream=True)
         timeout_seconds = max(request.timeout_ms, 1) / 1000
         headers = self._headers()
 
@@ -410,77 +422,95 @@ class OpenAICompatibleAdapter:
         finish_reason: str | None = None
         tool_call_accumulators: dict[int, dict[str, str]] = {}
 
+        # Some local OpenAI-compatible servers (older vLLM / LM Studio) reject `stream_options`.
+        stream_usage_attempts = [True, False] if self._include_stream_usage else [False]
+
         try:
             async with managed_http_client(httpx.AsyncClient, timeout=timeout_seconds) as client:
-                async with client.stream(
-                    "POST",
-                    f"{self._base_url}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                ) as response:
-                    if response.status_code >= 400:
-                        await response.aread()
-                        error_type, retryable = _classify_http_error(response.status_code)
-                        detail = _response_error_detail(response)
-                        message = f"{self._provider_name} returned HTTP {response.status_code}"
-                        if detail:
-                            message = f"{message}: {detail}"
-                        raise RouterCallError(
-                            error_type=error_type,
-                            message=message,
-                            retryable=retryable,
-                            status_code=response.status_code,
-                        )
+                for attempt_idx, use_stream_usage in enumerate(stream_usage_attempts):
+                    payload = self._build_payload(
+                        request,
+                        stream=True,
+                        include_stream_usage=use_stream_usage,
+                    )
+                    async with client.stream(
+                        "POST",
+                        f"{self._base_url}/chat/completions",
+                        json=payload,
+                        headers=headers,
+                    ) as response:
+                        if response.status_code >= 400:
+                            await response.aread()
+                            detail = _response_error_detail(response)
+                            if (
+                                response.status_code == 400
+                                and use_stream_usage
+                                and attempt_idx + 1 < len(stream_usage_attempts)
+                                and detail
+                                and "stream_options" in detail.lower()
+                            ):
+                                continue
+                            error_type, retryable = _classify_http_error(response.status_code)
+                            message = f"{self._provider_name} returned HTTP {response.status_code}"
+                            if detail:
+                                message = f"{message}: {detail}"
+                            raise RouterCallError(
+                                error_type=error_type,
+                                message=message,
+                                retryable=retryable,
+                                status_code=response.status_code,
+                            )
 
-                    async for raw_line in response.aiter_lines():
-                        line = raw_line.strip()
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk_json = json.loads(data_str)
-                        except ValueError:
-                            continue
-                        if not isinstance(chunk_json, dict):
-                            continue
-                        if isinstance(chunk_json.get("usage"), dict):
-                            usage_payload = chunk_json["usage"]
-                        choices = chunk_json.get("choices")
-                        if not isinstance(choices, list) or not choices:
-                            continue
-                        choice = choices[0]
-                        if not isinstance(choice, dict):
-                            continue
-                        if choice.get("finish_reason"):
-                            finish_reason = str(choice["finish_reason"])
-                        delta = choice.get("delta")
-                        if not isinstance(delta, dict):
-                            continue
-                        raw_content = delta.get("content")
-                        if raw_content:
-                            delta_text = _normalize_message_content(raw_content)
-                            if delta_text:
-                                text_parts.append(delta_text)
-                                yield ProviderStreamChunk(delta_text=delta_text)
-                        raw_tool_deltas = delta.get("tool_calls")
-                        if isinstance(raw_tool_deltas, list):
-                            for item in raw_tool_deltas:
-                                if not isinstance(item, dict):
-                                    continue
-                                idx = int(item.get("index", 0) or 0)
-                                acc = tool_call_accumulators.setdefault(
-                                    idx, {"id": f"call_{idx}", "name": "", "arguments": ""}
-                                )
-                                if item.get("id"):
-                                    acc["id"] = str(item["id"])
-                                fn = item.get("function")
-                                if isinstance(fn, dict):
-                                    if fn.get("name"):
-                                        acc["name"] += str(fn["name"])
-                                    if fn.get("arguments"):
-                                        acc["arguments"] += str(fn["arguments"])
+                        async for raw_line in response.aiter_lines():
+                            line = raw_line.strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk_json = json.loads(data_str)
+                            except ValueError:
+                                continue
+                            if not isinstance(chunk_json, dict):
+                                continue
+                            if isinstance(chunk_json.get("usage"), dict):
+                                usage_payload = chunk_json["usage"]
+                            choices = chunk_json.get("choices")
+                            if not isinstance(choices, list) or not choices:
+                                continue
+                            choice = choices[0]
+                            if not isinstance(choice, dict):
+                                continue
+                            if choice.get("finish_reason"):
+                                finish_reason = str(choice["finish_reason"])
+                            delta = choice.get("delta")
+                            if not isinstance(delta, dict):
+                                continue
+                            raw_content = delta.get("content")
+                            if raw_content:
+                                delta_text = _normalize_message_content(raw_content)
+                                if delta_text:
+                                    text_parts.append(delta_text)
+                                    yield ProviderStreamChunk(delta_text=delta_text)
+                            raw_tool_deltas = delta.get("tool_calls")
+                            if isinstance(raw_tool_deltas, list):
+                                for item in raw_tool_deltas:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    idx = int(item.get("index", 0) or 0)
+                                    acc = tool_call_accumulators.setdefault(
+                                        idx, {"id": f"call_{idx}", "name": "", "arguments": ""}
+                                    )
+                                    if item.get("id"):
+                                        acc["id"] = str(item["id"])
+                                    fn = item.get("function")
+                                    if isinstance(fn, dict):
+                                        if fn.get("name"):
+                                            acc["name"] += str(fn["name"])
+                                        if fn.get("arguments"):
+                                            acc["arguments"] += str(fn["arguments"])
+                        break
         except RouterCallError:
             raise
         except httpx.TimeoutException as exc:
@@ -671,6 +701,587 @@ class OllamaAdapter:
         )
 
 
+class AnthropicAdapter:
+    """Native Anthropic Messages API adapter (non-streaming + SSE content_block_delta streaming)."""
+
+    _ANTHROPIC_VERSION = "2023-06-01"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str = "https://api.anthropic.com",
+        max_tokens: int = 4096,
+    ) -> None:
+        self._api_key = api_key
+        self._base_url = base_url.rstrip("/")
+        self._max_tokens = max_tokens
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "x-api-key": self._api_key,
+            "anthropic-version": self._ANTHROPIC_VERSION,
+            "Content-Type": "application/json",
+        }
+
+    def _build_payload(self, request: ProviderRequest, *, stream: bool) -> dict[str, Any]:
+        system_parts: list[str] = []
+        messages: list[dict[str, Any]] = []
+        for item in request.messages:
+            if item.role == "system":
+                if item.content.strip():
+                    system_parts.append(item.content.strip())
+                continue
+            role = "user" if item.role in {"user", "tool"} else "assistant"
+            text = item.content
+            if item.role == "tool" and item.tool_call_id:
+                content_block: Any = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": item.tool_call_id,
+                        "content": text,
+                    }
+                ]
+            elif item.tool_calls:
+                blocks: list[dict[str, Any]] = []
+                if text:
+                    blocks.append({"type": "text", "text": text})
+                for call in item.tool_calls:
+                    blocks.append(
+                        {
+                            "type": "tool_use",
+                            "id": call.id,
+                            "name": call.name,
+                            "input": call.arguments if isinstance(call.arguments, dict) else {},
+                        }
+                    )
+                content_block = blocks
+            else:
+                content_block = text
+
+            if messages and messages[-1]["role"] == role and isinstance(messages[-1]["content"], str) and isinstance(content_block, str):
+                messages[-1]["content"] = f"{messages[-1]['content']}\n\n{content_block}"
+            else:
+                messages.append({"role": role, "content": content_block})
+
+        if not messages:
+            messages.append({"role": "user", "content": "Respond to the system instructions."})
+
+        if request.response_format is not None:
+            fmt_type = str(request.response_format.get("type") or "").strip().lower()
+            if fmt_type in {"json_object", "json_schema", "json"}:
+                system_parts.append("Return ONLY a valid JSON object with no surrounding markdown fences or prose.")
+
+        payload: dict[str, Any] = {
+            "model": request.model,
+            "max_tokens": self._max_tokens,
+            "temperature": request.temperature,
+            "messages": messages,
+            "stream": stream,
+        }
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.parameters,
+                }
+                for tool in request.tools
+            ]
+        return payload
+
+    def _endpoint(self) -> str:
+        if self._base_url.endswith("/v1"):
+            return f"{self._base_url}/messages"
+        return f"{self._base_url}/v1/messages"
+
+    async def generate(self, request: ProviderRequest) -> ProviderResponse:
+        if not self._api_key:
+            raise RouterCallError(
+                error_type=RouterErrorType.AUTH,
+                message="anthropic API key is missing",
+                retryable=False,
+            )
+
+        payload = self._build_payload(request, stream=False)
+        timeout_seconds = max(request.timeout_ms, 1) / 1000
+
+        try:
+            async with managed_http_client(httpx.AsyncClient, timeout=timeout_seconds) as client:
+                response = await client.post(self._endpoint(), json=payload, headers=self._headers())
+        except httpx.TimeoutException as exc:
+            raise RouterCallError(
+                error_type=RouterErrorType.TIMEOUT,
+                message="anthropic request timed out",
+                retryable=True,
+            ) from exc
+        except httpx.RequestError as exc:
+            raise RouterCallError(
+                error_type=RouterErrorType.NETWORK,
+                message="anthropic request failed",
+                retryable=True,
+            ) from exc
+
+        if response.status_code >= 400:
+            error_type, retryable = _classify_http_error(response.status_code)
+            detail = _response_error_detail(response)
+            message = f"anthropic returned HTTP {response.status_code}"
+            if detail:
+                message = f"{message}: {detail}"
+            raise RouterCallError(
+                error_type=error_type,
+                message=message,
+                retryable=retryable,
+                status_code=response.status_code,
+            )
+
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise RouterCallError(
+                error_type=RouterErrorType.SCHEMA_ERROR,
+                message="anthropic returned malformed JSON payload",
+                retryable=False,
+            ) from exc
+
+        if not isinstance(body, dict) or not isinstance(body.get("content"), list):
+            raise RouterCallError(
+                error_type=RouterErrorType.SCHEMA_ERROR,
+                message="anthropic returned malformed payload",
+                retryable=False,
+            )
+
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        for idx, block in enumerate(body["content"]):
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type == "text" and isinstance(block.get("text"), str):
+                text_parts.append(block["text"])
+            elif block_type == "tool_use" and block.get("name"):
+                tool_calls.append(
+                    ToolCall(
+                        id=str(block.get("id") or f"toolu_{idx}"),
+                        name=str(block["name"]),
+                        arguments=_parse_tool_arguments(block.get("input")),
+                    )
+                )
+
+        usage_raw_obj = body.get("usage")
+        usage_raw: dict[str, Any] = usage_raw_obj if isinstance(usage_raw_obj, dict) else {}
+        prompt_tokens = int(usage_raw.get("input_tokens") or 0)
+        completion_tokens = int(usage_raw.get("output_tokens") or 0)
+        return ProviderResponse(
+            provider=request.provider,
+            model=request.model,
+            content="".join(text_parts),
+            raw_payload=body,
+            usage={
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+            tool_calls=tool_calls,
+            finish_reason=str(body.get("stop_reason")) if body.get("stop_reason") else None,
+        )
+
+    async def stream_generate(self, request: ProviderRequest) -> AsyncIterator[ProviderStreamChunk]:
+        if not self._api_key:
+            raise RouterCallError(
+                error_type=RouterErrorType.AUTH,
+                message="anthropic API key is missing",
+                retryable=False,
+            )
+
+        payload = self._build_payload(request, stream=True)
+        timeout_seconds = max(request.timeout_ms, 1) / 1000
+        text_parts: list[str] = []
+        prompt_tokens = 0
+        completion_tokens = 0
+        finish_reason: str | None = None
+        tool_blocks: dict[int, dict[str, str]] = {}
+
+        try:
+            async with managed_http_client(httpx.AsyncClient, timeout=timeout_seconds) as client:
+                async with client.stream(
+                    "POST",
+                    self._endpoint(),
+                    json=payload,
+                    headers=self._headers(),
+                ) as response:
+                    if response.status_code >= 400:
+                        await response.aread()
+                        error_type, retryable = _classify_http_error(response.status_code)
+                        detail = _response_error_detail(response)
+                        message = f"anthropic returned HTTP {response.status_code}"
+                        if detail:
+                            message = f"{message}: {detail}"
+                        raise RouterCallError(
+                            error_type=error_type,
+                            message=message,
+                            retryable=retryable,
+                            status_code=response.status_code,
+                        )
+
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
+                        try:
+                            event = json.loads(data_str)
+                        except ValueError:
+                            continue
+                        if not isinstance(event, dict):
+                            continue
+                        ev_type = event.get("type")
+                        if ev_type == "message_start":
+                            msg = event.get("message")
+                            if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                                prompt_tokens = int(msg["usage"].get("input_tokens") or 0)
+                        elif ev_type == "content_block_start":
+                            block = event.get("content_block")
+                            idx = int(event.get("index", 0) or 0)
+                            if isinstance(block, dict) and block.get("type") == "tool_use":
+                                tool_blocks[idx] = {
+                                    "id": str(block.get("id") or f"toolu_{idx}"),
+                                    "name": str(block.get("name") or ""),
+                                    "arguments": "",
+                                }
+                        elif ev_type == "content_block_delta":
+                            delta = event.get("delta")
+                            idx = int(event.get("index", 0) or 0)
+                            if isinstance(delta, dict):
+                                if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                                    chunk_text = delta["text"]
+                                    if chunk_text:
+                                        text_parts.append(chunk_text)
+                                        yield ProviderStreamChunk(delta_text=chunk_text)
+                                elif delta.get("type") == "input_json_delta" and idx in tool_blocks:
+                                    partial = delta.get("partial_json")
+                                    if isinstance(partial, str):
+                                        tool_blocks[idx]["arguments"] += partial
+                        elif ev_type == "message_delta":
+                            delta = event.get("delta")
+                            if isinstance(delta, dict) and delta.get("stop_reason"):
+                                finish_reason = str(delta["stop_reason"])
+                            usage = event.get("usage")
+                            if isinstance(usage, dict) and usage.get("output_tokens") is not None:
+                                completion_tokens = int(usage["output_tokens"] or 0)
+        except RouterCallError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise RouterCallError(
+                error_type=RouterErrorType.TIMEOUT,
+                message="anthropic stream timed out",
+                retryable=True,
+            ) from exc
+        except httpx.RequestError as exc:
+            raise RouterCallError(
+                error_type=RouterErrorType.NETWORK,
+                message="anthropic stream failed",
+                retryable=True,
+            ) from exc
+
+        tool_calls = [
+            ToolCall(
+                id=acc["id"],
+                name=acc["name"],
+                arguments=_parse_tool_arguments(acc["arguments"]),
+            )
+            for _, acc in sorted(tool_blocks.items())
+            if acc["name"]
+        ]
+        yield ProviderStreamChunk(
+            response=ProviderResponse(
+                provider=request.provider,
+                model=request.model,
+                content="".join(text_parts),
+                raw_payload={"streamed": True, "stop_reason": finish_reason},
+                usage={
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+                tool_calls=tool_calls,
+                finish_reason=finish_reason,
+            )
+        )
+
+
+class GeminiAdapter:
+    """Native Google Gemini GenerateContent API adapter (non-streaming + SSE alt=sse streaming)."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+    ) -> None:
+        self._api_key = api_key
+        self._base_url = base_url.rstrip("/")
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "x-goog-api-key": self._api_key,
+            "Content-Type": "application/json",
+        }
+
+    def _build_payload(self, request: ProviderRequest) -> dict[str, Any]:
+        system_parts: list[str] = []
+        contents: list[dict[str, Any]] = []
+        for item in request.messages:
+            if item.role == "system":
+                if item.content.strip():
+                    system_parts.append(item.content.strip())
+                continue
+            role = "model" if item.role == "assistant" else "user"
+            contents.append({"role": role, "parts": [{"text": item.content}]})
+
+        if not contents:
+            contents.append({"role": "user", "parts": [{"text": "Respond to the system instructions."}]})
+
+        gen_config: dict[str, Any] = {"temperature": request.temperature}
+        if request.response_format is not None:
+            fmt_type = str(request.response_format.get("type") or "").strip().lower()
+            if fmt_type in {"json_object", "json_schema", "json"}:
+                gen_config["responseMimeType"] = "application/json"
+
+        payload: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": gen_config,
+        }
+        if system_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.parameters,
+                        }
+                        for tool in request.tools
+                    ]
+                }
+            ]
+        return payload
+
+    def _endpoint(self, model: str, *, stream: bool) -> str:
+        clean_model = model.removeprefix("models/")
+        if stream:
+            return f"{self._base_url}/models/{clean_model}:streamGenerateContent?alt=sse"
+        return f"{self._base_url}/models/{clean_model}:generateContent"
+
+    @staticmethod
+    def _extract_parts(body: dict[str, Any]) -> tuple[str, list[ToolCall], str | None]:
+        candidates = body.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            return "", [], None
+        first = candidates[0]
+        if not isinstance(first, dict):
+            return "", [], None
+        finish_reason = str(first.get("finishReason")) if first.get("finishReason") else None
+        content = first.get("content")
+        if not isinstance(content, dict) or not isinstance(content.get("parts"), list):
+            return "", [], finish_reason
+        texts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        for idx, part in enumerate(content["parts"]):
+            if not isinstance(part, dict):
+                continue
+            if isinstance(part.get("text"), str):
+                texts.append(part["text"])
+            fc = part.get("functionCall")
+            if isinstance(fc, dict) and fc.get("name"):
+                tool_calls.append(
+                    ToolCall(
+                        id=f"gemini_call_{idx}",
+                        name=str(fc["name"]),
+                        arguments=_parse_tool_arguments(fc.get("args")),
+                    )
+                )
+        return "".join(texts), tool_calls, finish_reason
+
+    @staticmethod
+    def _extract_usage(body: dict[str, Any]) -> dict[str, int | float]:
+        meta = body.get("usageMetadata")
+        if not isinstance(meta, dict):
+            return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        prompt_tokens = int(meta.get("promptTokenCount") or 0)
+        completion_tokens = int(meta.get("candidatesTokenCount") or 0)
+        total_tokens = int(meta.get("totalTokenCount") or (prompt_tokens + completion_tokens))
+        return {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+        }
+
+    async def generate(self, request: ProviderRequest) -> ProviderResponse:
+        if not self._api_key:
+            raise RouterCallError(
+                error_type=RouterErrorType.AUTH,
+                message="gemini API key is missing",
+                retryable=False,
+            )
+
+        payload = self._build_payload(request)
+        timeout_seconds = max(request.timeout_ms, 1) / 1000
+
+        try:
+            async with managed_http_client(httpx.AsyncClient, timeout=timeout_seconds) as client:
+                response = await client.post(
+                    self._endpoint(request.model, stream=False),
+                    json=payload,
+                    headers=self._headers(),
+                )
+        except httpx.TimeoutException as exc:
+            raise RouterCallError(
+                error_type=RouterErrorType.TIMEOUT,
+                message="gemini request timed out",
+                retryable=True,
+            ) from exc
+        except httpx.RequestError as exc:
+            raise RouterCallError(
+                error_type=RouterErrorType.NETWORK,
+                message="gemini request failed",
+                retryable=True,
+            ) from exc
+
+        if response.status_code >= 400:
+            error_type, retryable = _classify_http_error(response.status_code)
+            detail = _response_error_detail(response)
+            message = f"gemini returned HTTP {response.status_code}"
+            if detail:
+                message = f"{message}: {detail}"
+            raise RouterCallError(
+                error_type=error_type,
+                message=message,
+                retryable=retryable,
+                status_code=response.status_code,
+            )
+
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise RouterCallError(
+                error_type=RouterErrorType.SCHEMA_ERROR,
+                message="gemini returned malformed JSON payload",
+                retryable=False,
+            ) from exc
+
+        if not isinstance(body, dict) or not isinstance(body.get("candidates"), list) or not body["candidates"]:
+            raise RouterCallError(
+                error_type=RouterErrorType.SCHEMA_ERROR,
+                message="gemini returned no candidates",
+                retryable=False,
+            )
+
+        text, tool_calls, finish_reason = self._extract_parts(body)
+        return ProviderResponse(
+            provider=request.provider,
+            model=request.model,
+            content=text,
+            raw_payload=body,
+            usage=self._extract_usage(body),
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+        )
+
+    async def stream_generate(self, request: ProviderRequest) -> AsyncIterator[ProviderStreamChunk]:
+        if not self._api_key:
+            raise RouterCallError(
+                error_type=RouterErrorType.AUTH,
+                message="gemini API key is missing",
+                retryable=False,
+            )
+
+        payload = self._build_payload(request)
+        timeout_seconds = max(request.timeout_ms, 1) / 1000
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        usage: dict[str, int | float] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        finish_reason: str | None = None
+
+        try:
+            async with managed_http_client(httpx.AsyncClient, timeout=timeout_seconds) as client:
+                async with client.stream(
+                    "POST",
+                    self._endpoint(request.model, stream=True),
+                    json=payload,
+                    headers=self._headers(),
+                ) as response:
+                    if response.status_code >= 400:
+                        await response.aread()
+                        error_type, retryable = _classify_http_error(response.status_code)
+                        detail = _response_error_detail(response)
+                        message = f"gemini returned HTTP {response.status_code}"
+                        if detail:
+                            message = f"{message}: {detail}"
+                        raise RouterCallError(
+                            error_type=error_type,
+                            message=message,
+                            retryable=retryable,
+                            status_code=response.status_code,
+                        )
+
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
+                        try:
+                            frame = json.loads(data_str)
+                        except ValueError:
+                            continue
+                        if not isinstance(frame, dict):
+                            continue
+                        if isinstance(frame.get("usageMetadata"), dict):
+                            usage = self._extract_usage(frame)
+                        delta_text, frame_tools, frame_finish = self._extract_parts(frame)
+                        if delta_text:
+                            text_parts.append(delta_text)
+                            yield ProviderStreamChunk(delta_text=delta_text)
+                        if frame_tools:
+                            tool_calls.extend(frame_tools)
+                        if frame_finish:
+                            finish_reason = frame_finish
+        except RouterCallError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise RouterCallError(
+                error_type=RouterErrorType.TIMEOUT,
+                message="gemini stream timed out",
+                retryable=True,
+            ) from exc
+        except httpx.RequestError as exc:
+            raise RouterCallError(
+                error_type=RouterErrorType.NETWORK,
+                message="gemini stream failed",
+                retryable=True,
+            ) from exc
+
+        yield ProviderStreamChunk(
+            response=ProviderResponse(
+                provider=request.provider,
+                model=request.model,
+                content="".join(text_parts),
+                raw_payload={"streamed": True, "finish_reason": finish_reason},
+                usage=usage,
+                tool_calls=tool_calls,
+                finish_reason=finish_reason,
+            )
+        )
+
+
 def _build_default_adapters(settings: Settings) -> dict[str, ProviderAdapter]:
     return {
         "openai": OpenAICompatibleAdapter(
@@ -683,6 +1294,21 @@ def _build_default_adapters(settings: Settings) -> dict[str, ProviderAdapter]:
             api_key=settings.openrouter_api_key,
             base_url=settings.openrouter_base_url,
             extra_headers=_openrouter_headers(settings),
+        ),
+        "anthropic": AnthropicAdapter(
+            api_key=settings.anthropic_api_key,
+            base_url=settings.anthropic_base_url,
+        ),
+        "gemini": GeminiAdapter(
+            api_key=settings.gemini_api_key,
+            base_url=settings.gemini_base_url,
+        ),
+        "openai_compatible": OpenAICompatibleAdapter(
+            provider_name="openai_compatible",
+            api_key=settings.openai_compatible_api_key,
+            base_url=settings.openai_compatible_base_url,
+            require_api_key=False,
+            include_stream_usage=True,
         ),
         "cerebras": OpenAICompatibleAdapter(
             provider_name="cerebras",

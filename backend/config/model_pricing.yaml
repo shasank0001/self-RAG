@@ -1,25 +1,111 @@
 models:
+  # OpenRouter
   - provider: openrouter
     model: openai/gpt-5.4-mini
     input_per_1k_tokens_usd: 0.00075
     output_per_1k_tokens_usd: 0.0045
 
   - provider: openrouter
+    model: openai/gpt-4o-mini
+    input_per_1k_tokens_usd: 0.00015
+    output_per_1k_tokens_usd: 0.0006
+
+  - provider: openrouter
+    model: anthropic/claude-3.5-haiku
+    input_per_1k_tokens_usd: 0.0008
+    output_per_1k_tokens_usd: 0.004
+
+  - provider: openrouter
+    model: anthropic/claude-3.7-sonnet
+    input_per_1k_tokens_usd: 0.003
+    output_per_1k_tokens_usd: 0.015
+
+  - provider: openrouter
+    model: google/gemini-2.5-flash
+    input_per_1k_tokens_usd: 0.00015
+    output_per_1k_tokens_usd: 0.0006
+
+  - provider: openrouter
     model: meta-llama/llama-3.1-8b-instruct:free
     input_per_1k_tokens_usd: 0.0
     output_per_1k_tokens_usd: 0.0
 
+  # OpenAI
   - provider: openai
     model: gpt-5-mini
     input_per_1k_tokens_usd: 0.00025
     output_per_1k_tokens_usd: 0.002
 
+  - provider: openai
+    model: gpt-4o-mini
+    input_per_1k_tokens_usd: 0.00015
+    output_per_1k_tokens_usd: 0.0006
+
+  - provider: openai
+    model: gpt-4o
+    input_per_1k_tokens_usd: 0.0025
+    output_per_1k_tokens_usd: 0.01
+
+  - provider: openai
+    model: gpt-4.1-mini
+    input_per_1k_tokens_usd: 0.0004
+    output_per_1k_tokens_usd: 0.0016
+
+  # Anthropic (native)
+  - provider: anthropic
+    model: claude-3-5-haiku-latest
+    input_per_1k_tokens_usd: 0.0008
+    output_per_1k_tokens_usd: 0.004
+
+  - provider: anthropic
+    model: claude-3-5-sonnet-latest
+    input_per_1k_tokens_usd: 0.003
+    output_per_1k_tokens_usd: 0.015
+
+  - provider: anthropic
+    model: claude-3-7-sonnet-latest
+    input_per_1k_tokens_usd: 0.003
+    output_per_1k_tokens_usd: 0.015
+
+  - provider: anthropic
+    model: claude-sonnet-4-20250514
+    input_per_1k_tokens_usd: 0.003
+    output_per_1k_tokens_usd: 0.015
+
+  # Google Gemini (native)
+  - provider: gemini
+    model: gemini-2.5-flash
+    input_per_1k_tokens_usd: 0.00015
+    output_per_1k_tokens_usd: 0.0006
+
+  - provider: gemini
+    model: gemini-2.5-pro
+    input_per_1k_tokens_usd: 0.00125
+    output_per_1k_tokens_usd: 0.01
+
+  - provider: gemini
+    model: gemini-2.0-flash
+    input_per_1k_tokens_usd: 0.0001
+    output_per_1k_tokens_usd: 0.0004
+
+  # Cerebras
   - provider: cerebras
     model: qwen-3-235b-a22b-instruct-2507
     input_per_1k_tokens_usd: 0.0012
     output_per_1k_tokens_usd: 0.0012
 
+  - provider: cerebras
+    model: llama-3.3-70b
+    input_per_1k_tokens_usd: 0.00085
+    output_per_1k_tokens_usd: 0.0012
+
+  # Local / OpenAI-compatible (vLLM / LM Studio / Ollama)
   - provider: ollama
     model: llama3.2
+    input_per_1k_tokens_usd: 0.0
+    output_per_1k_tokens_usd: 0.0
+
+  - provider: openai_compatible
+    model: default
     input_per_1k_tokens_usd: 0.0
     output_per_1k_tokens_usd: 0.0
